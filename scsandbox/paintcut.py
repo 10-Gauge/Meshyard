@@ -2,9 +2,10 @@
 
 A painted 3MF gives every triangle one color, so a paint line that only follows triangle
 edges comes out as a zigzag (the Stingray's red wings and cockpit outline printed with
-sawtooth edges). Here the triangles along each line are made small, the exact spot where
-the color changes is found on every edge that crosses the line, those spots are eased
-into a smooth curve, and the triangles are cut there. The mesh stays closed: every cut
+sawtooth edges). Here the triangles along each line are made small and colored from the
+source, the colors are blurred a little over the surface so ragged edges and slivers
+go, the spot where the two colors balance is found on every edge that crosses a line,
+those spots are eased into a smooth curve, and the triangles are cut there. The mesh stays closed: every cut
 is shared by both triangles on an edge.
 """
 from __future__ import annotations
@@ -16,11 +17,16 @@ import trimesh
 LINE_EDGE_MM = 0.25
 # At most this many rounds of splitting (each halves the edges along the line).
 MAX_ROUNDS = 7
+# After blurring, a vertex takes another color only if its own color's share fell below this.
+OUTVOTED = 0.3
 # Steps of halving used to find where the color changes along an edge.
 SEARCH_STEPS = 7
+# Paint lines are smoothed over about this distance (mm): ragged edges straighten, and
+# slivers and dots thinner than about a nozzle line go.
+SMOOTH_MM = 0.35
 # Color islands smaller than this (mm^2) take the color around them: overlapping hull
 # layers poke through as dots too small to print cleanly.
-MIN_ISLAND_MM2 = 0.3
+MIN_ISLAND_MM2 = 0.8
 # Rounds of easing the paint lines, and how strongly each spot keeps where it was found.
 EASE_ROUNDS = 12
 KEEP_FOUND = 0.35
@@ -135,9 +141,33 @@ def _unit(v: np.ndarray) -> np.ndarray:
     return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
 
 
-def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LINE_EDGE_MM, log=print):
+def _blurred_colors(V, edges, lab, k, smooth_mm):
+    """Each vertex's share of each color after blurring the colors over the surface by
+    about smooth_mm (repeated averaging with the neighbors)."""
+    import scipy.sparse as sp
+    n = len(V)
+    field = np.zeros((n, k), np.float32)
+    field[np.arange(n), lab] = 1.0
+    if smooth_mm <= 0 or not len(edges):
+        return field
+    length = np.linalg.norm(V[edges[:, 0]] - V[edges[:, 1]], axis=1)
+    mixed = lab[edges[:, 0]] != lab[edges[:, 1]]
+    step = float(np.median(length[mixed])) if mixed.any() else float(np.median(length))
+    # each half-strength averaging round spreads color by about half an edge squared
+    rounds = int(np.clip(round(2 * (smooth_mm / max(step, 1e-6)) ** 2), 1, 60))
+    nb = _vertex_neighbors(edges, n).astype(np.float32)
+    deg = np.maximum(np.asarray(nb.sum(axis=1)).ravel(), 1.0)
+    avg = sp.diags(1.0 / deg) @ nb
+    for _ in range(rounds):
+        field = 0.5 * field + 0.5 * (avg @ field)
+    return field
+
+
+def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LINE_EDGE_MM,
+                    smooth_mm: float = None, log=print):
     """Cut `mesh` along its paint lines. color_at(points, normals) gives the color
     (0..k-1) at each point. Returns (new mesh, color of each face)."""
+    smooth_mm = SMOOTH_MM if smooth_mm is None else smooth_mm
     V = np.asarray(mesh.vertices, float).copy()
     F = np.asarray(mesh.faces, np.int64).copy()
     N = np.asarray(mesh.vertex_normals, float).copy()
@@ -171,20 +201,38 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
 
     edges, fe = _unique_edges(F)
     lab = _clear_specks(edges, lab, k)
+
+    # 2. Blur each color's coverage over the surface by about smooth_mm and let the
+    # strongest win. Ragged edges straighten, and slivers and dots narrower than about a
+    # nozzle line (a lower hull layer peeking through) fade into the color around them.
+    field = _blurred_colors(V, edges, lab, k, smooth_mm)
+    # a vertex changes color only when the blur clearly outvotes its own (a sliver or
+    # dot); along an ordinary line the shares hover near even and nothing moves
+    raw = lab
+    own = field[np.arange(len(lab)), lab]
+    lab = np.where(own < OUTVOTED, np.argmax(field, axis=1), lab)
     a, b = edges[:, 0], edges[:, 1]
     crossing = np.nonzero(lab[a] != lab[b])[0]
     if not len(crossing):
         return trimesh.Trimesh(V, F, process=False), lab[F[:, 0]]
-
-    # 2. Find where along each crossing edge the color stops being its first end's.
     ca, cb = a[crossing], b[crossing]
     pa, pb, na, nb = V[ca], V[cb], N[ca], N[cb]
-    lo, hi = np.zeros(len(crossing)), np.ones(len(crossing))
-    for _ in range(SEARCH_STEPS):
-        t = (lo + hi) / 2
-        same = color_at(pa + t[:, None] * (pb - pa), _unit(na + t[:, None] * (nb - na))) == lab[ca]
-        lo, hi = np.where(same, t, lo), np.where(same, hi, t)
-    found = (lo + hi) / 2
+    la, lb = lab[ca], lab[cb]
+    # where the blur moved a line (a sliver or notch went), the line runs where the two
+    # colors balance after the blur...
+    da = field[ca, la] - field[ca, lb]
+    db = field[cb, la] - field[cb, lb]
+    found = np.clip(da / np.maximum(da - db, 1e-12), 0.0, 1.0)
+    # ...and where it didn't, exactly where the source's color changes along the edge
+    exact = (raw[ca] == la) & (raw[cb] == lb)
+    if exact.any():
+        ea, eb, ena, enb = pa[exact], pb[exact], na[exact], nb[exact]
+        lo, hi = np.zeros(len(ea)), np.ones(len(ea))
+        for _ in range(SEARCH_STEPS):
+            t = (lo + hi) / 2
+            same = color_at(ea + t[:, None] * (eb - ea), _unit(ena + t[:, None] * (enb - ena))) == la[exact]
+            lo, hi = np.where(same, t, lo), np.where(same, hi, t)
+        found[exact] = (lo + hi) / 2
 
     # 3. Ease the lines: each spot moves toward the middle of its neighbors along the line
     # (staying on its edge) while keeping some pull toward where it was found, so the
