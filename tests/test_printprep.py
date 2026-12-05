@@ -104,6 +104,51 @@ def test_thin_antenna_is_thickened_hull_edges_are_not(tmp_path):
     assert abs(m.volume - hull_only.volume) / hull_only.volume < 0.03
 
 
+def test_a_cage_of_thin_cables_gets_each_cable_thickened():
+    """Two cables strung from a tail tip back to a ring (the Stingray's tail) form one
+    thin feature that isn't a rod as a whole; each straight cable still gets thickened."""
+    g = printprep.Grid(np.zeros(3), np.array([40.0, 16.0, 10.0]), 0.2, 1)
+    g.v[0:25, 20:60, 10:40] = True                 # the hull the cage hangs off
+    n = 140
+    for y_end in (10, 70):                         # two cables, 1 voxel thick, fanning out
+        for i in range(n):
+            x = 25 + i
+            y = int(round(40 + (y_end - 40) * (1 - i / (n - 1))))
+            g.v[x, y, 25] = True
+    g.v[60, 14:67, 25] = True                      # a thin ring tying them together
+    before = g.v.copy()
+    r = printprep.thicken_thin_features(g, 1.2, log=lambda *_: None)
+    assert r["thickened"] >= 1
+    # halfway along, each cable is now about 1.2 mm (6 voxels) across instead of 1 voxel
+    for y in (int(round(40 + (10 - 40) * 0.5)), int(round(40 + (70 - 40) * 0.5))):
+        col = g.v[25 + n // 2, y - 6:y + 7, 25]
+        assert col.sum() >= 5, col
+    assert g.v[before].all()                       # nothing removed
+
+
+def test_a_cable_beside_a_pole_stays_apart_from_it():
+    """A cable running close beside a thick pole (a tail cable near the tail spike)
+    gets thicker on its open side but leaves the gap to the pole open, and growing it
+    raises no lump on the pole."""
+    g = printprep.Grid(np.zeros(3), np.array([40.0, 12.0, 12.0]), 0.2, 1)
+    g.v[0:200, 20:36, 20:36] = True                # the pole, 3.2 mm thick
+    g.v[0:20, 36:60, 20:36] = True                 # a ring at one end holding the cable
+    g.v[20:180, 39, 28] = True                     # the cable, 2 voxels clear of the pole
+    before = g.v.copy()
+    printprep.thicken_thin_features(g, 1.2, log=lambda *_: None)
+    assert g.v[before].all()                       # nothing removed
+    mid = slice(60, 150)
+    assert not g.v[mid, 36:38, :].any()            # the gap to the pole is still open
+    assert g.v[mid, 40, 28].all()                  # and the cable grew
+
+    def solid(idx):                                # inside the exact rods, where they're added
+        p = g.origin + (np.asarray(idx, float) + 0.5) * g.pitch
+        return any(f(np.array([[p[0]]]), np.array([[p[1]]]), p[2])[0, 0] < 0
+                   for lo, hi, f in g.add_local if np.all(p >= lo) and np.all(p <= hi))
+    assert solid((100, 40.5, 28)) and solid((100, 39, 29.5))     # round, about 0.8 mm across
+    assert not solid((100, 37, 28))                              # but not reaching the pole
+
+
 def test_peg_stand_and_socket(tmp_path):
     glb = make_gunship_glb(tmp_path / "gun.glb")
     opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.3, stand="peg", stand_height_mm=25, format="3mf")
@@ -411,6 +456,71 @@ def test_painted_faces_take_the_nearest_surfaces_color():
     down = hull.face_normals[:, 2] < -0.9
     red = colors.index("#C81E1E") + 1
     assert np.all(faces[up] == red) and np.all(faces[down] != red)
+
+
+def _disc_on_slab():
+    """A grey slab with a round red panel lying on it, and a coarse remeshed print
+    around both (big triangles, like a decimated hull)."""
+    slab = trimesh.creation.box(extents=[100, 60, 5]); slab.metadata["rgb"] = (150, 150, 155)
+    disc = trimesh.creation.cylinder(radius=15, height=0.04, sections=256)
+    disc.apply_translation([-25, 0, 2.52]); disc.metadata["rgb"] = (160, 40, 30)
+    v, f = trimesh.remesh.subdivide_to_size(*_box_arrays([100.3, 60.3, 5.6]), max_edge=2.0)
+    hull = trimesh.Trimesh(v, f)
+    top = np.isclose(hull.vertices[:, 2], 2.8) & (np.abs(hull.vertices[:, :2]) < [50, 30]).all(axis=1)
+    hull.vertices[top, :2] += np.random.default_rng(0).uniform(-0.6, 0.6, (top.sum(), 2))
+    return [("slab", slab), ("disc", disc)], hull
+
+
+def _box_arrays(extents):
+    b = trimesh.creation.box(extents=extents)
+    return b.vertices, b.faces
+
+
+def _red_edge_radii(m, faces, red):
+    """Distance from the disc's center of every vertex on the red line, on the top."""
+    up = m.face_normals[:, 2] > 0.5
+    F, L = m.faces[up], faces[up]
+    e = np.sort(F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    u, inv = np.unique(e, axis=0, return_inverse=True)
+    inv, el = inv.ravel(), np.repeat(L, 3)
+    r_side, other = np.zeros(len(u), bool), np.zeros(len(u), bool)
+    r_side[inv[el == red]], other[inv[el != red]] = True, True
+    p = m.vertices[np.unique(u[r_side & other])][:, :2]
+    return np.hypot(p[:, 0] + 25, p[:, 1])
+
+
+def test_paint_lines_are_cut_smooth_through_the_triangles():
+    parts, hull = _disc_on_slab()
+    old, colors = printprep.paint_faces(hull, parts, 4, log=lambda *_: None)
+    cut, faces, colors2 = printprep.paint_mesh(hull, parts, 4, log=lambda *_: None)
+    assert colors2 == colors and len(faces) == len(cut.faces)
+    assert cut.is_watertight and cut.is_winding_consistent      # still prints as one closed body
+    assert abs(cut.volume - hull.volume) < 1e-6 * hull.volume   # cut, not reshaped
+    red = colors.index("#A0281E") + 1
+    before = _red_edge_radii(hull, old, red)
+    after = _red_edge_radii(cut, faces, red)
+    # whole triangles zigzag around the circle by a millimeter or more; the cut line is
+    # a clean circle within a fraction of a nozzle width
+    assert np.ptp(before) > 1.5
+    assert np.ptp(after) < 0.3 and abs(np.median(after) - 15) < 0.3
+
+
+def test_painted_3mf_export_cuts_the_paint_lines(tmp_path):
+    import zipfile
+    slab = trimesh.creation.box(extents=[10, 6, 0.5])
+    slab.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        name="grey", baseColorFactor=[80, 80, 85, 255]))
+    disc = trimesh.creation.cylinder(radius=1.5, height=0.01, sections=128)
+    disc.apply_translation([-2.5, 0, 0.255])
+    disc.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        name="red", baseColorFactor=[150, 10, 5, 255]))
+    path = tmp_path / "plate.glb"
+    trimesh.Scene({"slab": slab, "disc": disc}).export(path)
+    r = printprep.prepare(path, tmp_path / "plate", printprep.PrintOptions(
+        size_mm=60, voxel_mm=0.4, paint_colors=2, thicken=False), log=lambda *_: None)
+    assert len(r["colors"]) == 2 and r["watertight"]
+    model = zipfile.ZipFile(r["files"][0]).read("3D/3dmodel.model").decode()
+    assert 'p1="0"' in model and 'p1="1"' in model
 
 
 def test_bambu_3mf_carries_paint_and_filament_colors(tmp_path):

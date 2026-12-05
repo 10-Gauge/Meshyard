@@ -50,6 +50,7 @@ public sealed partial class Inspector : UserControl
         _main = main;
         Fill(ModeBox, ("solid", "Solid, watertight"), ("parts", "Separate parts (kit)"));
         Fill(FormatBox, ("3mf", "3MF"), ("stl", "STL"), ("obj", "OBJ"), ("ply", "PLY"));
+        Fill(PaintDetailBox, ("0", "Keep all"), ("0.5", "0.5 mm"), ("1", "1 mm"), ("1.5", "1.5 mm"), ("2", "2 mm"), ("3", "3 mm"));
         Fill(ColorsBox, ("0", "Off"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16"));
         Fill(StandBox, ("none", "No stand"), ("peg", "Separate stand, pegs into a socket"),
              ("attached", "Stand printed with the model"));
@@ -131,6 +132,7 @@ public sealed partial class Inspector : UserControl
         Pick(ModeBox, p.Str("mode", "solid"));
         Pick(FormatBox, p.Str("format", "3mf"));
         Pick(ColorsBox, $"{p.Long("paint_colors")}");
+        Pick(PaintDetailBox, p.Num("paint_detail_mm", 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
         Pick(StandBox, p.Str("stand", "none"));
         Pick(ShapeBox, p.Str("stand_shape", "round"));
         Pick(PostsBox, $"{Math.Max(1, p.Long("stand_posts"))}");
@@ -212,6 +214,7 @@ public sealed partial class Inspector : UserControl
         else
         {
             _ = LoadPaints(t);
+            _ = LoadLoadout(t);
             _ = LoadModel("preview");
         }
     }
@@ -249,6 +252,88 @@ public sealed partial class Inspector : UserControl
     void Paint_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_settingPaint || _state?.Selected?.Asset == null) return;
+        _ = LoadModel(_variant);
+    }
+
+    // ---------- weapon loadout ----------
+
+    bool _settingLoadout;
+
+    /// <summary>One box per weapon slot (guns, mining lasers, missile racks), each listing the
+    /// default and every other item of the same type and size; hidden when the ship has none.</summary>
+    async Task LoadLoadout(Target t)
+    {
+        _settingLoadout = true;
+        LoadoutPanel.Children.Clear();
+        LoadoutExpander.Visibility = Visibility.Collapsed;
+        _settingLoadout = false;
+        if (t.Asset == null || (t.Asset.Category != "spaceships" && t.Asset.Category != "groundvehicles")) return;
+        try
+        {
+            var d = await _state!.Api.GetAsync($"api/assets/{t.Asset.Id}/loadout", ("channel", _state.Channel));
+            if (_state.Selected != t) return;
+            var slots = d.Items("slots").ToList();
+            if (slots.Count == 0) return;
+            _settingLoadout = true;
+            foreach (var slot in slots)
+            {
+                var box = new ComboBox
+                {
+                    Header = $"{slot.Str("label")} (size {slot.Long("size")} {slot.Str("kind")})",
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Tag = slot.Str("id"),
+                };
+                box.Items.Add(new ComboBoxItem { Content = $"{slot["default"].Str("name")} (default)", Tag = "" });
+                foreach (var o in slot.Items("options"))
+                    box.Items.Add(new ComboBoxItem { Content = o.Str("name"), Tag = o.Str("record") });
+                box.SelectedIndex = 0;
+                box.SelectionChanged += Loadout_Changed;
+                LoadoutPanel.Children.Add(box);
+            }
+            _settingLoadout = false;
+            UpdateLoadoutSummary();
+            LoadoutExpander.Visibility = Visibility.Visible;
+        }
+        catch { _settingLoadout = false; /* no slots: the section stays hidden */ }
+    }
+
+    /// <summary>The swapped slots: {slot id: item record}; empty for the default loadout.</summary>
+    JsonObject LoadoutPicks()
+    {
+        var picks = new JsonObject();
+        if (LoadoutExpander.Visibility != Visibility.Visible) return picks;
+        foreach (var box in LoadoutPanel.Children.OfType<ComboBox>())
+            if (box.Tag is string id && box.SelectedItem is ComboBoxItem { Tag: string rec } && rec.Length > 0)
+                picks[id] = rec;
+        return picks;
+    }
+
+    void UpdateLoadoutSummary()
+    {
+        var n = LoadoutPicks().Count;
+        LoadoutSummary.Text = n == 0 ? "Default weapons. Swap them for others of the same size"
+                                     : $"{n} weapon{(n == 1 ? "" : "s")} swapped";
+        LoadoutReset.Visibility = n == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void Loadout_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_settingLoadout || _state?.Selected?.Asset == null) return;
+        UpdateLoadoutSummary();
+        PrintResult.IsOpen = false;
+        ExportResult.IsOpen = false;
+        _ = LoadModel(_variant);
+    }
+
+    void LoadoutReset_Click(object sender, RoutedEventArgs e)
+    {
+        if (LoadoutPicks().Count == 0) return;
+        _settingLoadout = true;
+        foreach (var box in LoadoutPanel.Children.OfType<ComboBox>()) box.SelectedIndex = 0;
+        _settingLoadout = false;
+        UpdateLoadoutSummary();
+        PrintResult.IsOpen = false;
+        ExportResult.IsOpen = false;
         _ = LoadModel(_variant);
     }
 
@@ -291,6 +376,7 @@ public sealed partial class Inspector : UserControl
                 ["channel"] = s.Channel, ["id"] = t.Asset.Id, ["variant"] = variant, ["spawn"] = spawn,
                 ["gear"] = gearUp ? "up" : "down", ["weapons"] = weaponsOut ? "out" : "", ["vtol"] = vtol, ["flight"] = flight,
                 ["paint"] = variant == "animated" ? "" : PaintId,
+                ["loadout"] = variant == "animated" ? new JsonObject() : LoadoutPicks(),
             });
             var r = await s.Jobs.RunAsync(job);
             if (!spawn && seq == _loadSeq && r.Str("url") is { Length: > 0 } url)
@@ -521,6 +607,7 @@ public sealed partial class Inspector : UserControl
         // the stand's colors go into a painted 3MF only
         var painted = Picked(FormatBox) == "3mf" && Picked(ColorsBox) is var c && c != "" && c != "0";
         BaseColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
+        PaintDetailBox.IsEnabled = painted;
     }
 
     void Paint_Toggled(object sender, SelectionChangedEventArgs e) => UpdateStand();
@@ -542,6 +629,8 @@ public sealed partial class Inspector : UserControl
             ["stand_forward_mm"] = Safe(PegFwdBox.Value), ["stand_side_mm"] = Safe(PegSideBox.Value),
             ["tilt_deg"] = Safe(TiltBox.Value), ["roll_deg"] = Safe(RollBox.Value), ["hollow_mm"] = Safe(HollowBox.Value),
             ["paint_colors"] = Picked(FormatBox) == "3mf" && int.TryParse(Picked(ColorsBox), out var nc) ? nc : 0,
+            ["paint_detail_mm"] = double.TryParse(Picked(PaintDetailBox), System.Globalization.NumberStyles.Float,
+                                                  System.Globalization.CultureInfo.InvariantCulture, out var pd) ? pd : 1.0,
             ["stand_posts"] = int.TryParse(Picked(PostsBox), out var np) ? np : 1,
             ["stand_base_w_mm"] = Safe(BaseWBox.Value), ["stand_base_d_mm"] = Safe(BaseDBox.Value),
             ["stand_base_color"] = Picked(BaseColorBox), ["stand_logo_color"] = Picked(LogoColorBox),
@@ -569,6 +658,7 @@ public sealed partial class Inspector : UserControl
         if (VtolOn) body["vtol"] = true;
         if (FlightOn) body["flight"] = true;
         if (PaintId is { Length: > 0 } paint) body["paint"] = paint;
+        if (LoadoutPicks() is { Count: > 0 } picks) body["loadout"] = picks;
         return body;
     }
 

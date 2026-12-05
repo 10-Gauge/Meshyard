@@ -40,6 +40,8 @@ The pages down the left side are **Browse**, **Characters**, **Blender sandbox**
 
 Search for anything by name, filter by category, and click a result to load it in the 3D view. Vehicles that come with liveries get a **Paint** list: pick one and the viewer, and anything you export from there, shows it in that paint. Liveries come through whole: each panel takes the color the livery gives it, metallic paints look metallic, and camo and stripe patterns show on the hull. The first time you pick a paint on a vehicle the app reads its liveries from the game, which takes a few seconds. A few liveries that use unusual material setups aren't supported yet. Drag to orbit, scroll to zoom, double-click to reset the camera. **Preview** loads a quick, lighter version; **Full detail** loads the real thing with all its textures.
 
+Vehicles with guns, mining lasers or missile racks also get a **Weapon loadout** section. It has a list for each weapon on the vehicle, including the ones on gimbals and turrets, and each list offers every other item of the same type and size from the game. Swap one and the viewer shows it, and prints and exports use it too. **Back to the default loadout** puts the stock weapons back. The first swap of each weapon takes a few seconds while the app exports it.
+
 If you have more than one build of a game installed (a live build and a test build, say), switch between them with the box at the top. They're indexed separately, so they never get mixed up.
 
 For vehicles there are four switches in the panel on the right:
@@ -63,7 +65,7 @@ Click **Export printable file** and you get a single watertight 3MF or STL that 
 
 - Removes collision meshes, low-detail copies, shields and decals.
 - Seals the gaps between hull panels and fills the inside so you get one solid body, no matter how messy the game mesh is.
-- Thickens anything too thin to print, like antennas, gun barrels and fins. The default minimum is three nozzle widths. **Find thin parts…** lists them at your chosen size, in case you'd rather make one thicker or leave it off and use brass rod instead.
+- Thickens anything too thin to print, like antennas, gun barrels and fins. The default minimum is three nozzle widths. Cables and struts become smooth round rods, and where one runs close beside another part it thins out instead of filling the gap, so the two stay apart as far as they do on the real ship. **Find thin parts…** lists them at your chosen size, in case you'd rather make one thicker or leave it off and use brass rod instead.
 - Places it on the bed, Z up.
 
 ![A ship exported at 300 mm with a separate peg stand and name plate, opened in 3D Builder](docs/images/print-export.png)
@@ -73,6 +75,8 @@ Click **Export printable file** and you get a single watertight 3MF or STL that 
 **Detail** is the mesh resolution: 0.2 mm is a good default, 0.1 mm suits resin, and 0.3 to 0.4 mm is fine for a quick FDM print. Very large models keep up to 4 million triangles so panel lines and edges stay sharp.
 
 **Paint colors** (3MF only) paints the print for a multi-color printer. Pick how many filaments you have, from 2 to 16, and the export colors every surface from the model: hull, trim, canopy and markings, reduced to that many colors. In Bambu Studio, import it into a project (File > Import, or Ctrl+I) and Bambu offers to match its colors to your filaments. Opening it as a project instead brings it in without the colors. The app lists the colors and names the closest Bambu PLA Basic color for each, so you know which spools to load. Pick a **Paint** first and the print comes out in that livery.
+
+Paint lines are cut right through the mesh where the color changes, so edges come out clean instead of following the triangles. Each line is also smoothed out over the smallest paint detail, so a canopy edge or panel line prints as one clean stroke instead of wobbling or stair-stepping. **Smallest paint detail** sets how small a color patch can be before it takes the color around it. The default of 1 mm clears specks where one hull layer peeks through another. Go up to 1.5 or 2 mm for even cleaner panels, or pick Keep all to hold on to tiny lights and decals.
 
 Some other options worth knowing:
 

@@ -140,6 +140,7 @@ class PrintOptions:
     stand_forward_mm: float = 0.0   # move the stand peg toward the nose (+) or tail (-)
     stand_side_mm: float = 0.0      # move the stand peg to the right (+) or left (-)
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
+    paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
     figure: bool = False            # character figure: the stand goes under its feet
 
     @classmethod
@@ -215,83 +216,184 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     return tuple(int(round(v * 255)) for v in np.clip(srgb, 0, 1))
 
 
+# A printed point shows the outermost source surface it sits right over: sideways offset
+# within this of the least (mm, print scale), and no farther away than OVER_MAX_MM.
+OVER_TOLERANCE_MM = 0.02
+OVER_MAX_MM = 1.5
+
+
+class SurfacePaint:
+    """The original model's paint as a dense cloud of surface samples, reduced to a few
+    filament colors, that any point on the printed surface can be looked up in."""
+
+    def __init__(self, parts, budget: int = 4_000_000):
+        from scipy.spatial import cKDTree
+        pts, nrm, cols, fids, tris = [], [], [], [], []
+        # the hull's inside faces and damage layers sit right behind the skin: leave them out
+        seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
+        # Sample every surface evenly by area, not at its triangles' centers: a big panel made
+        # of a few large triangles had almost no samples, so the dense small parts beside and
+        # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
+        rng = np.random.default_rng(7)
+        total_area = sum(float(m.area) for _, m in seen) or 1.0
+        first = 0
+        for _, m in seen:
+            area = np.asarray(m.area_faces, float)
+            if not len(area) or area.sum() <= 0:
+                continue
+            tris.append(np.asarray(m.triangles, float))
+            k = int(max(8, round(budget * area.sum() / total_area)))
+            fi = rng.choice(len(area), size=k, p=area / area.sum())
+            tri = np.asarray(m.triangles)[fi]
+            u, v = rng.random(k), rng.random(k)
+            flip = u + v > 1
+            u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+            pts.append(tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0]))
+            nrm.append(np.asarray(m.face_normals)[fi])
+            cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
+            fids.append(fi + first)
+            first += len(area)
+        self.pts, self.nrm = np.vstack(pts), np.vstack(nrm)
+        self.face_of = np.concatenate(fids)       # source triangle of each sample
+        self.tris = np.vstack(tris)
+        self.colors, self.color_of = np.unique(np.vstack(cols), axis=0, return_inverse=True)
+        self.color_of = self.color_of.ravel()
+        self.tree = cKDTree(self.pts)
+        self.slot = None      # filament index (0-based) of each distinct source color
+        self.hexes: list[str] = []
+
+    def nearest(self, points: np.ndarray, normals: np.ndarray, exact: bool = False) -> np.ndarray:
+        """Index of the source color seen at each point (one per row of points). With
+        exact, distances are measured to the source triangles themselves instead of to
+        the nearest samples, which puts paint lines exactly on the source part's edge
+        (sample spacing made them wander by half a millimeter or so)."""
+        points, normals = np.asarray(points, float), np.asarray(normals, float)
+        if not len(points):
+            return np.zeros(0, int)
+        if exact:
+            step = 100_000
+            return np.concatenate([self._pick_exact(points[i:i + step], normals[i:i + step])
+                                   for i in range(0, len(points), step)])
+        dist, idx = self.tree.query(points, k=8, workers=-1)
+        near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
+        return self.color_of[idx[np.arange(len(idx)), near]]
+
+    def _pick_exact(self, points, normals, k: int = 16):
+        _, idx = self.tree.query(points, k=k, workers=-1)
+        faces = np.sort(self.face_of[idx], axis=1)              # candidate source triangles
+        dup = np.zeros(faces.shape, bool)
+        dup[:, 1:] = faces[:, 1:] == faces[:, :-1]
+        hit = trimesh.triangles.closest_point(self.tris[faces.ravel()], np.repeat(points, k, axis=0)).reshape(-1, k, 3)
+        dist = np.linalg.norm(hit - points[:, None, :], axis=2)
+        dist[dup] = np.inf
+        sample = self._sample_of_face(faces)
+        nrm = self.nrm[sample]
+        near = self._pick(points, normals, dist, hit, nrm)
+        # A point shows the outermost surface it lies right over: the closest point on that
+        # triangle is straight below it along the triangle's own normal (no sideways
+        # offset). Beside a panel's edge the offset grows, so the panel's paint stops
+        # exactly at its edge. Distances alone let two nearly touching layers trade places
+        # back and forth along the edge (the Stingray's cockpit trim came out ragged).
+        d = points[:, None, :] - hit
+        along = np.einsum("ikj,ikj->ik", d, nrm)
+        side = np.linalg.norm(d - along[..., None] * nrm, axis=2)
+        facing = np.abs(np.einsum("ij,ikj->ik", normals, nrm))
+        valid = (facing > 0.5) & np.isfinite(dist) & (dist < OVER_MAX_MM)
+        side = np.where(valid, side, np.inf)
+        # where no surface is right below (a rounded edge), the least sideways ones count
+        over = valid & (side <= side.min(axis=1, keepdims=True) + OVER_TOLERANCE_MM)
+        outward = np.einsum("ikj,ij->ik", hit - points[:, None, :], normals)
+        top = np.argmax(np.where(over, outward, -np.inf), axis=1)
+        near = np.where(over.any(axis=1), top, near)
+        return self.color_of[sample[np.arange(len(points)), near]]
+
+    def _sample_of_face(self, faces):
+        """A sample on each source triangle (they share the triangle's color and normal)."""
+        if not hasattr(self, "_one_sample"):
+            one = np.full(len(self.tris), -1, np.int64)
+            one[self.face_of[::-1]] = np.arange(len(self.face_of))[::-1]
+            self._one_sample = one
+        return self._one_sample[faces]
+
+    @staticmethod
+    def _pick(points, normals, dist, cand_pts, cand_nrm):
+        """Which of each point's candidate surfaces it shows (column index)."""
+        # Of the nearest original surfaces, take the closest one facing the same way: on a
+        # thin wing the panel on the far side is about as near, and would speckle the paint.
+        facing = np.abs(np.einsum("ij,ikj->ik", normals, cand_nrm))   # game panels face either way
+        score = dist * (1.6 - facing)                                  # nearer and better aligned wins
+        # Hull layers often lie on top of each other (the Stingray's red paint panels over its
+        # light metal ones); of the candidates about as near as the best, take the outermost,
+        # the one you see. Picking by distance alone flipped between them triangle by triangle.
+        best = np.min(score, axis=1, keepdims=True)
+        close = (score <= best * 1.5 + 0.05) & (facing > 0.6)
+        close[np.arange(len(dist)), np.argmin(score, axis=1)] = True
+        outward = np.einsum("ikj,ij->ik", cand_pts - points[:, None, :], normals)
+        return np.argmax(np.where(close, outward, -np.inf), axis=1)
+
+    def choose_filaments(self, seen: np.ndarray, area: np.ndarray, colors: int) -> None:
+        """Reduce the source colors to `colors` filaments (k-means over the colors,
+        weighted by the printed area they cover), most used first."""
+        weight = np.bincount(seen, weights=area, minlength=len(self.colors))
+        uniq = self.colors
+        k = int(max(1, min(colors, int(np.count_nonzero(weight)))))
+        # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
+        rng = np.random.default_rng(1)
+        centers = [uniq[np.argmax(weight)]]
+        for _ in range(1, k):
+            d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
+            centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
+        centers = np.array(centers, float)
+        for _ in range(50):
+            lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
+            new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j])
+                            if weight[lab == j].sum() > 0 else centers[j] for j in range(k)])
+            if np.allclose(new, centers):
+                break
+            centers = new
+        lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
+        # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
+        # its dark secondary panels lie on top of each other, and as two filaments the wings
+        # came out blotched in both.
+        centers, lab, k = _merge_close_colors(centers, lab, weight, k)
+        order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
+        rank = np.empty(k, int)
+        rank[order] = np.arange(k)
+        self.slot = rank[lab]
+        self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
+
+    def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Filament index (0-based) of each point, measured exactly."""
+        return self.slot[self.nearest(points, normals, exact=True)]
+
+
 def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[np.ndarray, list[str]]:
     """Paint the printed surface from the original model: each output triangle takes the
     color of the nearest original surface, and the colors are reduced to `colors`
-    filaments (k-means over the colors, weighted by the area they cover). Returns
-    (filament number 1..colors per face, filament colors as #RRGGBB, most used first)."""
-    from scipy.spatial import cKDTree
-    pts, nrm, cols = [], [], []
-    # the hull's inside faces and damage layers sit right behind the skin: leave them out
-    seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
-    # Sample every surface evenly by area, not at its triangles' centers: a big panel made
-    # of a few large triangles had almost no samples, so the dense small parts beside and
-    # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
-    rng = np.random.default_rng(7)
-    total_area = sum(float(m.area) for _, m in seen) or 1.0
-    budget = 4_000_000
-    for _, m in seen:
-        area = np.asarray(m.area_faces, float)
-        if not len(area) or area.sum() <= 0:
-            continue
-        k = int(max(8, round(budget * area.sum() / total_area)))
-        fi = rng.choice(len(area), size=k, p=area / area.sum())
-        tri = np.asarray(m.triangles)[fi]
-        u, v = rng.random(k), rng.random(k)
-        flip = u + v > 1
-        u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
-        c = tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0])
-        pts.append(c)
-        nrm.append(np.asarray(m.face_normals)[fi])
-        cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
-    pts, nrm, cols = np.vstack(pts), np.vstack(nrm), np.vstack(cols)
-    # Of the nearest original surfaces, take the closest one facing the same way: on a
-    # thin wing the panel on the far side is about as near, and would speckle the paint.
-    centers, normals = np.asarray(mesh.triangles_center), np.asarray(mesh.face_normals)
-    dist, idx = cKDTree(pts).query(centers, k=8, workers=-1)
-    facing = np.abs(np.einsum("ij,ikj->ik", normals, nrm[idx]))   # game panels face either way
-    score = dist * (1.6 - facing)                                  # nearer and better aligned wins
-    # Hull layers often lie on top of each other (the Stingray's red paint panels over its
-    # light metal ones); of the candidates about as near as the best, take the outermost,
-    # the one you see. Picking by distance alone flipped between them triangle by triangle.
-    best = np.min(score, axis=1, keepdims=True)
-    close = (score <= best * 1.5 + 0.05) & (facing > 0.6)
-    close[np.arange(len(idx)), np.argmin(score, axis=1)] = True
-    outward = np.einsum("ikj,ij->ik", pts[idx] - centers[:, None, :], normals)
-    near = idx[np.arange(len(idx)), np.argmax(np.where(close, outward, -np.inf), axis=1)]
-    face_rgb = cols[near]
-    area = np.asarray(mesh.area_faces)
-    uniq, inv = np.unique(face_rgb, axis=0, return_inverse=True)
-    inv = inv.ravel()
-    weight = np.bincount(inv, weights=area, minlength=len(uniq))
-    k = int(max(1, min(colors, len(uniq))))
-    # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
-    rng = np.random.default_rng(1)
-    centers = [uniq[np.argmax(weight)]]
-    for _ in range(1, k):
-        d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
-        centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
-    centers = np.array(centers, float)
-    for _ in range(50):
-        lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-        new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j]) if np.any(lab == j) else centers[j]
-                        for j in range(k)])
-        if np.allclose(new, centers):
-            break
-        centers = new
-    lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-    # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
-    # its dark secondary panels lie on top of each other, and as two filaments the wings
-    # came out blotched in both.
-    centers, lab, k = _merge_close_colors(centers, lab, weight, k)
-    order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
-    rank = np.empty(k, int)
-    rank[order] = np.arange(k)
-    faces = rank[lab[inv]] + 1
-    faces = _smooth_labels(mesh, faces, k)
-    hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
-    log(f"  painted in {k} color(s): {', '.join(hexes)}")
-    return faces.astype(np.int32), hexes
+    filaments. Returns (filament number 1..colors per face, filament colors as #RRGGBB,
+    most used first). paint_mesh cuts the triangles along the paint lines instead."""
+    sp = SurfacePaint(parts)
+    seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
+    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
+    faces = _smooth_labels(mesh, sp.slot[seen] + 1, len(sp.hexes))
+    log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
+    return faces.astype(np.int32), sp.hexes
+
+
+def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: float = 0.0):
+    """Paint the printed surface with crisp color lines: the triangles along each paint
+    line are refined and then cut exactly where the color changes, so the line runs
+    through the triangles instead of zigzagging along their edges. Returns (cut mesh,
+    filament number 1..colors per face, filament colors as #RRGGBB, most used first).
+    detail_mm: color patches narrower than about this, or smaller than its square, take
+    the color around them (0 keeps everything a nozzle can print)."""
+    from .paintcut import cut_paint_lines
+    sp = SurfacePaint(parts)
+    seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
+    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
+    out, faces = cut_paint_lines(mesh, sp.filament, len(sp.hexes), detail_mm=detail_mm, log=log)
+    log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
+    return out, (faces + 1).astype(np.int32), sp.hexes
 
 
 # Filament colors closer than this (CIE76 delta E) are merged into one
@@ -775,6 +877,8 @@ class Grid:
         # distance in mm (negative inside): added (stand) and cut (peg socket)
         self.add_sdf: list = []
         self.cut_sdf: list = []
+        # small exact shapes added only within their box: (lo mm, hi mm, f)
+        self.add_local: list = []
 
     def index(self, pts) -> np.ndarray:
         idx = np.floor((np.asarray(pts) - self.origin) / self.pitch).astype(np.int64)
@@ -798,7 +902,7 @@ class Grid:
                 # A hard 0/1 grid meshes as voxel-sized terraces; blurring it first gives
                 # a field whose 0.5 level crosses between voxel centers.
                 ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
-        elif self.add_sdf or self.cut_sdf:
+        elif self.add_sdf or self.cut_sdf or self.add_local:
             self._apply_exact(field)
         verts, faces, _, _ = marching_cubes(field, level=level)
         del field
@@ -824,6 +928,14 @@ class Grid:
             sl = field[:, :, k]
             for f in self.add_sdf:
                 np.minimum(sl, f(X, Y, z), out=sl)
+            for lo, hi, f in self.add_local:
+                if not lo[2] <= z <= hi[2]:
+                    continue
+                i0, i1 = np.searchsorted(xs, [lo[0], hi[0]])
+                j0, j1 = np.searchsorted(ys, [lo[1], hi[1]])
+                if i1 > i0 and j1 > j0:
+                    part = sl[i0:i1, j0:j1]
+                    np.minimum(part, f(X[i0:i1, j0:j1], Y[i0:i1, j0:j1], z), out=part)
             for f in self.cut_sdf:
                 np.maximum(sl, -f(X, Y, z), out=sl)
 
@@ -1063,20 +1175,254 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
             continue
         length = max(s.stop - s.start for s in box)
         # stick-outs: long enough to be a feature, and mostly not glued along the hull
-        if length >= 2 * ri and size[i] >= 4 and contact[i] / size[i] < 0.35 and _rod_like(labels[box] == i + 1, ri):
-            chosen.append(i + 1)
+        if not (length >= 2 * ri and size[i] >= 4 and contact[i] / size[i] < 0.35):
+            continue
+        if _rod_like(labels[box] == i + 1, ri):
+            # a straight rod (an antenna, a cable) becomes an exact round rod too
+            sl = _pad_box(box, ri, g.shape)
+            runs = _rod_runs(labels[sl] == i + 1, ri)
+            chosen.append((i + 1, runs if runs is not None and runs[1] and not runs[0].any() else None))
+            continue
+        # A cage of rods (the Stingray's tail cables strung between its rings) isn't one
+        # rod, but each of its straight runs is: thicken those and leave any sheets.
+        sl = _pad_box(box, ri, g.shape)
+        comp = labels[sl] == i + 1
+        runs = _rod_runs(comp, ri)
+        if runs is not None:
+            chosen.append((i + 1, runs))
     if not chosen:
         return {"thickened": 0}
-    for lab in chosen:
-        box = boxes[lab - 1]
-        sl = tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, g.shape))
+    for lab, runs in chosen:
+        sl = _pad_box(boxes[lab - 1], ri, g.shape)
         comp = labels[sl] == lab
-        axis = skeletonize(comp).astype(bool)
-        if axis.sum() < max(2, comp.sum() // (4 * ri * ri + 1)):
-            axis = comp  # a feature only a voxel or two wide: it already is its own axis
-        g.v[sl] |= ndimage.distance_transform_edt(~axis) <= r
+        grown = np.zeros(comp.shape, bool)
+        if runs is not None:
+            axis, straight = runs
+            axis = axis.copy()
+            if axis.any():
+                # curved runs lying along the model are held up by it already, and
+                # growing them only raised lumps on its surface
+                rest = _distance_to_rest(g.v[sl], comp)
+                pieces, n = ndimage.label(axis, structure=np.ones((3, 3, 3), bool))
+                hug = ndimage.mean(rest <= ri, pieces, np.arange(1, n + 1)) > 0.5
+                axis &= ~np.isin(pieces, np.flatnonzero(hug) + 1)
+            if axis.any():
+                grown |= ndimage.distance_transform_edt(~axis) <= r
+            offset = np.array([q.start for q in sl], float)
+            for a, b in straight:
+                _grow_rod(g, sl, comp, a, b, r, ri, offset)
+        else:
+            axis = skeletonize(comp).astype(bool)
+            if axis.sum() < max(2, comp.sum() // (4 * ri * ri + 1)):
+                axis = comp  # a feature only a voxel or two wide: it already is its own axis
+            grown |= ndimage.distance_transform_edt(~axis) <= r
+        if grown.any():
+            g.v[sl] |= _keep_clear(grown, axis, _distance_to_rest(g.v[sl], comp), r)
     log(f"  thickened {len(chosen)} thin features to {min_mm:g} mm")
     return {"thickened": len(chosen)}
+
+
+def _pad_box(box, ri, shape):
+    return tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, shape))
+
+
+def _distance_to_rest(v: np.ndarray, comp: np.ndarray) -> np.ndarray:
+    """Distance (voxels) from each voxel to the solid that isn't this feature."""
+    from scipy import ndimage
+    rest = v & ~comp
+    if not rest.any():
+        return np.full(comp.shape, np.inf)
+    return ndimage.distance_transform_edt(~rest)
+
+
+def _keep_clear(grown: np.ndarray, axis: np.ndarray, rest: np.ndarray, r: float) -> np.ndarray:
+    """Trim a thickened feature so it never closes in on the rest of the model more than
+    its own centerline already does. A cable running beside a tail pole then grows away
+    from the pole and the gap between them stays open right up to where they really
+    meet, and cables strung near a ring don't fill the space around it. Where the
+    feature is rooted (its centerline touches the model) it grows freely."""
+    from scipy import ndimage
+    if not axis.any():
+        return grown
+    _, near = ndimage.distance_transform_edt(~axis, return_indices=True)
+    allowed = np.minimum(rest[tuple(near)], r)
+    return grown & (rest >= allowed - 1e-6)
+
+
+class _Rod:
+    """Signed distance (mm) to a round rod from pa to pb, for Grid.add_local."""
+
+    def __init__(self, pa, pb, rad):
+        self.pa, self.ab, self.rad = pa, pb - pa, rad
+        self.ll = max(float(self.ab @ self.ab), 1e-12)
+
+    def __call__(self, X, Y, z):
+        (ax, ay, az), (bx, by, bz) = self.pa, self.ab
+        dx, dy, dz = X - ax, Y - ay, z - az
+        t = np.clip((dx * bx + dy * by + dz * bz) / self.ll, 0.0, 1.0)
+        return (np.sqrt((dx - t * bx) ** 2 + (dy - t * by) ** 2 + (dz - t * bz) ** 2) - self.rad).astype(np.float32)
+
+
+def _capsule_shape(g: Grid, a: np.ndarray, b: np.ndarray, r: float):
+    """An exact rod for Grid.add_local, from grid-index coordinates a, b and radius r
+    (voxels): (lo mm, hi mm, signed distance in mm)."""
+    pa = g.origin + (a + 0.5) * g.pitch
+    pb = g.origin + (b + 0.5) * g.pitch
+    rad = r * g.pitch
+    lo = np.minimum(pa, pb) - rad - 2 * g.pitch
+    hi = np.maximum(pa, pb) + rad + 2 * g.pitch
+    return lo, hi, _Rod(pa, pb, rad)
+
+
+def _fill_capsule(v: np.ndarray, a: np.ndarray, b: np.ndarray, r: float) -> None:
+    """Set every voxel within r of the segment a-b (voxel coordinates): a smooth, round
+    rod rather than one grown around a stair-stepped voxel line."""
+    lo = np.maximum(np.floor(np.minimum(a, b) - r - 1).astype(int), 0)
+    hi = np.minimum(np.ceil(np.maximum(a, b) + r + 2).astype(int), v.shape)
+    if np.any(hi <= lo):
+        return
+    grid = np.stack(np.meshgrid(*[np.arange(l, h) for l, h in zip(lo, hi)], indexing="ij"), axis=-1).astype(np.float64)
+    ab = b - a
+    t = np.clip(((grid - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    near = np.linalg.norm(grid - (a + t[..., None] * ab), axis=-1) <= r
+    v[tuple(slice(l, h) for l, h in zip(lo, hi))] |= near
+
+
+def _grow_rod(g: Grid, sl, comp: np.ndarray, a: np.ndarray, b: np.ndarray, r: float, ri: int, offset) -> None:
+    """Thicken one straight run of a cage (a to b, voxel coordinates within sl) to radius
+    r, keeping clear of everything that isn't this run, the rest of its own cage
+    included (the tail spike the cables meet, the other cables)."""
+    from scipy import ndimage
+    lo = np.maximum(np.floor(np.minimum(a, b) - 2 * r - 3).astype(int), 0)
+    hi = np.minimum(np.ceil(np.maximum(a, b) + 2 * r + 4).astype(int), comp.shape)
+    if np.any(hi <= lo):
+        return
+    bx = tuple(slice(l, h) for l, h in zip(lo, hi))
+    v = g.v[sl][bx]
+    a, b = a - lo, b - lo
+    own = comp[bx] & (_segment_distance(v.shape, a, b) <= r)
+    others = v & ~own
+    rest = ndimage.distance_transform_edt(~others) if others.any() else np.full(v.shape, np.inf)
+    n = int(np.ceil(np.linalg.norm(b - a) * 2)) + 2
+    pts = a + np.linspace(0, 1, n)[:, None] * (b - a)
+    p = np.clip(np.rint(pts).astype(int), 0, np.array(v.shape) - 1)
+    near = rest[tuple(p.T)]
+    # a run lying along the model (where a cable merges into a pole) is held up by it
+    # already; growing it only raised a lump on the surface
+    if np.mean(near <= ri) > 0.5:
+        return
+    # How much room there is beside the rod, not counting what lies straight ahead of
+    # it (the ring it's rooted in at its end)
+    if others.any():
+        dist, idx = ndimage.distance_transform_edt(~others, return_indices=True)
+        q = np.stack([ix[tuple(p.T)] for ix in idx], axis=1).astype(np.float64)
+        w = q - p
+        u = (b - a) / max(np.linalg.norm(b - a), 1e-9)
+        qi = tuple(q.astype(int).T)
+        # rooted: solid straight ahead that isn't more of the thin cage (a ring, a hull)
+        ahead = (np.abs(w @ u) > 0.7 * np.maximum(np.linalg.norm(w, axis=1), 1e-9)) & ~comp[bx][qi]
+        room = np.where(ahead, np.inf, dist[tuple(p.T)])
+    else:
+        room = np.full(len(p), np.inf)
+    # Each stretch gets as thick as it can while leaving half its room open, up to r:
+    # free-standing it's a full rod, and beside a pole it thins out so the gap between
+    # them stays open right up to where they really meet. The rod is exact (a voxel rod
+    # at a slight angle to the grid meshes with a bead every few millimeters); the
+    # voxels only hold its core.
+    rad = np.clip(room / 2, 0.75, r)
+    # vary smoothly along the rod: no beads where the voxel room flickers
+    w = max(3, int(round(2 * r)) | 1)
+    rad = ndimage.uniform_filter1d(ndimage.minimum_filter1d(rad, w, mode="nearest"), w, mode="nearest")
+    rad = np.round(np.minimum(rad[:-1], rad[1:]) / 0.1) * 0.1
+    k = 0
+    while k < len(rad):
+        e = k
+        while e + 1 < len(rad) and rad[e + 1] == rad[k]:
+            e += 1
+        p0, p1 = pts[k], pts[e + 1]
+        if rad[k] > 1.0:
+            _fill_capsule(v, p0, p1, rad[k] - 0.5)
+        g.add_local.append(_capsule_shape(g, p0 + lo + offset, p1 + lo + offset, float(rad[k])))
+        k = e + 1
+
+
+def _segment_distance(shape, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    grid = np.stack(np.meshgrid(*[np.arange(s) for s in shape], indexing="ij"), axis=-1).astype(np.float64)
+    ab = b - a
+    t = np.clip(((grid - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    return np.linalg.norm(grid - (a + t[..., None] * ab), axis=-1)
+
+
+def _rod_runs(comp: np.ndarray, ri: int):
+    """The rod-shaped runs in a thin feature that isn't one rod as a whole (a cage of
+    cables between rings): (axis voxels of curved runs, [(start, end) of straight runs
+    in voxel coordinates]), or None when it has none. The medial axis is split where
+    three or more branches meet. Each straight branch is then followed along its line
+    through junctions and small spurs, so one cable becomes one run."""
+    from scipy import ndimage
+    from skimage.morphology import skeletonize
+    axis = skeletonize(comp).astype(bool)
+    if axis.sum() < 2 * ri:
+        return None
+    around = ndimage.convolve(axis.astype(np.uint8), np.ones((3, 3, 3), np.uint8), mode="constant")
+    junction = axis & (around >= 4)          # itself plus three or more neighbors
+    branches = axis & ~ndimage.binary_dilation(junction, structure=np.ones((3, 3, 3), bool))
+    lab, n = ndimage.label(branches, structure=np.ones((3, 3, 3), bool))
+    if n == 0:
+        return None
+    _, near = ndimage.distance_transform_edt(lab == 0, return_indices=True)
+    owner = np.where(comp, lab[tuple(near)], 0)
+    sk = np.argwhere(axis).astype(np.float64)
+    sk_lab = lab[axis]
+    used = np.zeros(len(sk), bool)
+    keep = np.zeros_like(axis)
+    segments = []
+    counts = np.bincount(lab.ravel(), minlength=n + 1)
+    for b in np.argsort(counts[1:])[::-1] + 1:
+        if counts[b] < 2 * ri:
+            break
+        mine = sk_lab == b
+        if used[mine].mean() > 0.5 or not _rod_like(owner == b, ri):
+            continue
+        run = sk[mine]
+        mid = run.mean(axis=0)
+        d = np.linalg.eigh(np.cov(run.T))[1][:, -1]
+        off = run - mid
+        wander = np.sqrt(np.mean(np.sum((off - np.outer(off @ d, d)) ** 2, axis=1)))
+        if wander > 1.0:
+            keep |= lab == b
+            used[mine] = True
+            continue
+        # A straight run gets a straight axis (the voxel skeleton zigzags along a
+        # diagonal, and growing that left the cables lumpy), followed along its line
+        # as long as the skeleton continues without a gap.
+        inl = mine
+        for _ in range(2):
+            off = sk - mid
+            t = off @ d
+            lat = np.linalg.norm(off - np.outer(t, d), axis=1)
+            cand = (lat <= 1.5) & (~used | inl)
+            lo, hi = t[inl].min(), t[inl].max()
+            ts = np.sort(t[cand])
+            below = ts[ts < lo][::-1]
+            for x in below:
+                if lo - x > ri:
+                    break
+                lo = x
+            for x in ts[ts > hi]:
+                if x - hi > ri:
+                    break
+                hi = x
+            inl = cand & (t >= lo) & (t <= hi)
+            if inl.sum() >= 3:
+                mid = sk[inl].mean(axis=0)
+                d = np.linalg.eigh(np.cov(sk[inl].T))[1][:, -1]
+        used |= inl
+        t = (sk[inl] - mid) @ d
+        segments.append((mid + (t.min() - 1) * d, mid + (t.max() + 1) * d))
+    if not keep.any() and not segments:
+        return None
+    return keep, segments
 
 
 def _rod_like(comp: np.ndarray, ri: int) -> bool:
@@ -1640,6 +1986,7 @@ def fuse_stand(g: Grid, s: StandSpec, height: float) -> Grid:
     new.v |= occ
     new.add_sdf = list(g.add_sdf)
     new.cut_sdf = list(g.cut_sdf)
+    new.add_local = list(g.add_local)
     text = _plate_text(s)
     tsdf = _plate_sdf(text)
     post_h = height + s.peg_depth * 0.6
@@ -1771,8 +2118,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         face_paint = {}
         if opts.paint_colors > 0 and fmt == "3mf":
             # before laying the bodies out: the model still sits where the original parts are
-            painted = paint_faces(mesh, parts, opts.paint_colors, log)
-            face_paint["model"] = painted[0]
+            mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log, opts.paint_detail_mm)
+            bodies[0] = ("model", mesh)
+            painted = (labels, hexes)
+            face_paint["model"] = labels
             if spec:
                 colors, part_slot = stand_filaments(opts, painted[1])
                 painted = (painted[0], colors)
