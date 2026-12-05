@@ -17,6 +17,16 @@ import trimesh
 LINE_EDGE_MM = 0.25
 # At most this many rounds of splitting (each halves the edges along the line).
 MAX_ROUNDS = 7
+# Rounds of averaging the surface normals used to look colors up.
+NORMAL_ROUNDS = 6
+# Most neighbors counted in each vote.
+VOTE_K = 64
+# Each paint line is smoothed like a string over at least this length (mm), or the
+# smallest paint detail when that is bigger.
+LINE_MM = 0.5
+# Each vertex on a line takes the color covering most of a disc at least this big
+# around it (radius, mm): teeth and notches narrower than about that go.
+VOTE_MM = 0.4
 # After blurring, a vertex takes another color only if its own color's share fell below this.
 OUTVOTED = 0.3
 # Steps of halving used to find where the color changes along an edge.
@@ -28,8 +38,8 @@ SMOOTH_MM = 0.35
 # layers poke through as dots too small to print cleanly.
 MIN_ISLAND_MM2 = 0.8
 # Rounds of easing the paint lines, and how strongly each spot keeps where it was found.
-EASE_ROUNDS = 12
-KEEP_FOUND = 0.35
+EASE_ROUNDS = 30
+KEEP_FOUND = 0.12
 
 
 def _unique_edges(faces: np.ndarray):
@@ -137,6 +147,67 @@ def _drop_islands(mesh: trimesh.Trimesh, labels: np.ndarray, min_area: float, pa
     return lab
 
 
+def _vk(radius):
+    """Neighbors to fetch so the disc is covered at the print mesh's vertex spacing."""
+    return int(min(400, max(VOTE_K, 40 * (radius / LINE_EDGE_MM) ** 2)))
+
+
+def _disc_vote(V, F, N, edges, lab, k, radius, passes: int = 2):
+    """Each vertex near a line takes the color covering most of the surface within
+    radius of it (by area, counting only surface facing the same way, so the far side
+    of a thin part doesn't vote)."""
+    from scipy.spatial import cKDTree
+    if radius <= 0:
+        return lab
+    tri = V[F]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 6
+    va = np.zeros(len(V))
+    for j in range(3):
+        np.add.at(va, F[:, j], area)
+    tree = cKDTree(V)
+    lab = lab.copy()
+    for _ in range(passes):
+        mixed = lab[edges[:, 0]] != lab[edges[:, 1]]
+        if not mixed.any():
+            break
+        seeds = np.unique(edges[mixed].ravel())
+        # every vertex within the radius of a line
+        _, ni = tree.query(V[seeds], k=_vk(radius), distance_upper_bound=radius, workers=-1)
+        cand = np.unique(ni[ni < len(V)])
+        votes = np.zeros((len(cand), k))
+        for c0 in range(0, len(cand), 20_000):
+            cc = cand[c0:c0 + 20_000]
+            _, nb = tree.query(V[cc], k=_vk(radius), distance_upper_bound=radius, workers=-1)
+            ok = nb < len(V)
+            nbs = np.where(ok, nb, 0)
+            w = va[nbs] * ok * (np.einsum("ij,ikj->ik", N[cc], N[nbs]) > 0.5)
+            rows = np.repeat(np.arange(len(cc)), nb.shape[1]).reshape(nb.shape)
+            np.add.at(votes[c0:c0 + 20_000], (rows.ravel(), lab[nbs].ravel()), w.ravel())
+        total = votes.sum(axis=1)
+        best = np.argmax(votes, axis=1)
+        own = votes[np.arange(len(cand)), lab[cand]]
+        flip = (best != lab[cand]) & (own < 0.35 * total)
+        if not flip.any():
+            break
+        lab[cand[flip]] = best[flip]
+    return lab
+
+
+def _smooth_normals(F: np.ndarray, N: np.ndarray, rounds: int) -> np.ndarray:
+    """Vertex normals averaged with their neighbors a few times. The remeshed surface
+    steps like a staircase on gentle slopes and rounded rims, and its raw normals tip
+    back and forth with each step, which flipped the color picked from one step to
+    the next (toothed lines along the cockpit rims)."""
+    if rounds <= 0:
+        return N
+    edges, _ = _unique_edges(F)
+    nb = _vertex_neighbors(edges, len(N))
+    deg = np.maximum(np.asarray(nb.sum(axis=1)).ravel(), 1.0)[:, None]
+    for _ in range(rounds):
+        N = _unit(N + (nb @ N) / deg)
+    return N
+
+
 def _unit(v: np.ndarray) -> np.ndarray:
     return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
 
@@ -163,6 +234,153 @@ def _blurred_colors(V, edges, lab, k, smooth_mm):
     return field
 
 
+
+def _crossing_links(fe, crossing, n_edges):
+    """Pairs of crossing edges that share a triangle: neighbors along a paint line."""
+    at = np.full(n_edges, -1, np.int64)
+    at[crossing] = np.arange(len(crossing))
+    links = at[fe]
+    pairs = []
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        ok = (links[:, i] >= 0) & (links[:, j] >= 0)
+        pairs.append(links[ok][:, [i, j]])
+    return np.unique(np.sort(np.vstack(pairs), axis=1), axis=0)
+
+
+def _straighten(V, N, edges, fe, lab, crossing, t, length, anchored=None):
+    """Smooth each paint line as a curve, then move the colors to match it.
+
+    The voxel surface wobbles around the source, so a line where one part tucks under
+    another comes out wavy, and where the source itself has small facets along an edge
+    (a canopy seal, say) it comes out sawtoothed. Here every line is smoothed like a
+    piece of string over about `length`, each line on its own so a thin strip keeps its
+    width, and the corners on the wrong side of the smoothed line change color. The cut
+    then lands exactly on the smoothed line."""
+    from scipy.spatial import cKDTree
+    a, b = edges[crossing, 0], edges[crossing, 1]
+    la, lb = lab[a], lab[b]
+    lo, hi = np.minimum(la, lb), np.maximum(la, lb)
+    d = V[b] - V[a]
+    P = V[a] + t[:, None] * d
+    # which way the higher color lies, across the line
+    D = _unit(d) * np.where(la < lb, 1.0, -1.0)[:, None]
+    Nl = _unit(N[a] + N[b])
+    pairs = _crossing_links(fe, crossing, len(edges))
+    if not len(pairs):
+        return lab, crossing, t
+    pairs = pairs[(lo[pairs[:, 0]] == lo[pairs[:, 1]]) & (hi[pairs[:, 0]] == hi[pairs[:, 1]])]
+    nb = _vertex_neighbors(pairs, len(crossing))
+    deg = np.asarray(nb.sum(axis=1)).ravel()
+    free = deg == 2          # ends and junctions where three colors meet stay put
+    # little rings (a dot of color) would shrink to nothing when smoothed; they keep
+    # their line as found and steer no colors around them
+    from scipy.sparse.csgraph import connected_components
+    _, piece = connected_components(nb, directed=False)
+    lo_c = np.full((piece.max() + 1, 3), np.inf)
+    hi_c = np.full((piece.max() + 1, 3), -np.inf)
+    np.minimum.at(lo_c, piece, P)
+    np.maximum.at(hi_c, piece, P)
+    small = (np.linalg.norm(hi_c - lo_c, axis=1) < 2 * length)[piece]
+    free &= ~small
+    # the cut points sit closer than the edge length where the lines were refined
+    gap = float(np.median(np.linalg.norm(P[pairs[:, 0]] - P[pairs[:, 1]], axis=1))) if len(pairs) else LINE_EDGE_MM
+    rounds = int(min(2000, 2 * (length / max(gap, 0.02)) ** 2))
+    reach = length / 2
+    S, E = P.copy(), D.copy()
+    if anchored is not None and anchored.any() and not anchored.all():
+        # spots found exactly where the source's color changes hold; the rest (moved by
+        # the vote, placed by guess) settle between them first
+        loose = np.nonzero(~anchored & (deg > 0))[0]
+        for _ in range(200):
+            S[loose] = (nb @ S)[loose] / deg[loose, None]
+    linked = np.nonzero(deg > 0)[0]
+    for _ in range(8):
+        E[linked] = E[linked] + (nb @ E)[linked]
+    if free.any():
+        f = np.nonzero(free)[0]
+        # plain averaging spreads each spot over about `length` along its line; it
+        # pulls a curve inward by about length^2 / (2 * radius), small at these sizes
+        for _ in range(rounds):
+            S[f] += 0.5 * ((nb @ S)[f] / 2 - S[f])
+        move = S - P
+        far = np.linalg.norm(move, axis=1)
+        S = P + move * np.minimum(1.0, reach / np.maximum(far, 1e-12))[:, None]
+    # across the smoothed line, in the surface, toward the higher color
+    # the line's direction at each spot, from the spots within a few steps along it
+    # (just the two neighbors can zigzag where the crossings double back)
+    reachable = nb.copy()
+    hop = nb
+    for _ in range(3):
+        hop = hop @ nb
+        reachable = reachable + hop
+    reachable = (reachable > 0).astype(np.float64)
+    w = np.maximum(np.asarray(reachable.sum(axis=1)).ravel(), 1.0)
+    mean = (reachable @ S) / w[:, None]
+    cov = (reachable @ (S[:, :, None] * S[:, None, :]).reshape(len(S), 9)).reshape(-1, 3, 3) / w[:, None, None]
+    cov -= mean[:, :, None] * mean[:, None, :]
+    tangent = np.linalg.eigh(cov)[1][:, :, -1]
+    across = np.cross(tangent, Nl)
+    good = np.linalg.norm(across, axis=1) > 1e-9
+    toward = _unit(E)            # the crossing edges' directions, smoothed along the line
+    E = np.where(good[:, None], _unit(across), toward)
+    # Which side is the higher color: each spot's crossing edge says so, clearly where
+    # it runs across the line and barely where it runs along it. The clear ones speak
+    # for their neighbors along the line.
+    agree = np.einsum("ij,ij->i", E, D)
+    F = E * agree[:, None]
+    for _ in range(4 * int(np.ceil(length / max(gap, 0.02))) + 8):
+        F = F + nb @ F
+        F /= max(float(np.abs(F).max()), 1e-12)
+    E *= np.where(np.einsum("ij,ij->i", E, F) < 0, -1.0, 1.0)[:, None]
+    # the colors follow the smoothed line
+    tree = cKDTree(S)
+    near = np.unique(edges[crossing].ravel())
+    grow = cKDTree(V).query_ball_point(S, reach + LINE_EDGE_MM, workers=-1)
+    near = np.unique(np.concatenate([near] + [np.asarray(g, np.int64) for g in grow]))
+    dist, q = tree.query(V[near], workers=-1)
+    side = np.einsum("ij,ij->i", V[near] - S[q], E[q])
+    mine = (lab[near] == lo[q]) | (lab[near] == hi[q])
+    facing = np.einsum("ij,ij->i", N[near], Nl[q]) > 0.5
+    ok = mine & facing & (dist < reach + LINE_EDGE_MM) & ~small[q]
+    lab = lab.copy()
+    lab[near[ok]] = np.where(side[ok] > 0, hi[q[ok]], lo[q[ok]])
+    sv = np.full(len(V), np.nan)
+    sv[near[ok]] = side[ok]
+    # cut where each edge crosses the smoothed line, by how far each end lies from it
+    old_t = np.full(len(edges), 0.5)
+    old_t[crossing] = t
+    ea, eb = edges[:, 0], edges[:, 1]
+    for _ in range(4):
+        crossing = np.nonzero(lab[ea] != lab[eb])[0]
+        ends = np.unique(edges[crossing].ravel())
+        de, qe = tree.query(V[ends], workers=-1)
+        want = np.where(np.einsum("ij,ij->i", V[ends] - S[qe], E[qe]) > 0, hi[qe], lo[qe])
+        # only close to the line: farther out, the side of the nearest spot's tangent
+        # stops saying which side of a curving line a corner is on
+        ends = ends[(de < max(length, 1.0) + 2 * LINE_EDGE_MM) & ~small[qe] & (np.isnan(sv[ends]) | (want != lab[ends]))]
+        if not len(ends):
+            break
+        # ends of crossing edges the smoothing didn't reach (long edges, a stray corner
+        # left the wrong color): measure them the same way and fix their color
+        _, qe = tree.query(V[ends], workers=-1)
+        sv[ends] = np.einsum("ij,ij->i", V[ends] - S[qe], E[qe])
+        fix = ((lab[ends] == lo[qe]) | (lab[ends] == hi[qe])) & (np.einsum("ij,ij->i", N[ends], Nl[qe]) > 0.5)
+        lab[ends[fix]] = np.where(sv[ends[fix]] > 0, hi[qe[fix]], lo[qe[fix]])
+        sv[ends[~fix]] = np.nan
+        if not fix.any():
+            break
+    # a lone corner the moves left on the wrong side goes with its neighbors
+    cleared = _clear_specks(edges, lab, int(lab.max()) + 1)
+    if (cleared != lab).any():
+        sv[cleared != lab] = np.nan
+        lab = cleared
+        crossing = np.nonzero(lab[ea] != lab[eb])[0]
+    sa, sb = sv[ea[crossing]], sv[eb[crossing]]
+    split = sa * sb < 0          # NaN (an end the smoothing didn't reach) compares False
+    t = np.where(split, sa / np.where(split, sa - sb, 1.0), old_t[crossing])
+    return lab, crossing, t
+
+
 def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LINE_EDGE_MM,
                     detail_mm: float = 0.0, log=print):
     """Cut `mesh` along its paint lines. color_at(points, normals) gives the color
@@ -171,10 +389,11 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     each face)."""
     detail_mm = max(0.0, float(detail_mm or 0.0))
     smooth_mm = max(SMOOTH_MM, detail_mm / 2)
+    vote_mm = max(VOTE_MM, detail_mm / 2)
     min_island = max(MIN_ISLAND_MM2, detail_mm ** 2)
     V = np.asarray(mesh.vertices, float).copy()
     F = np.asarray(mesh.faces, np.int64).copy()
-    N = np.asarray(mesh.vertex_normals, float).copy()
+    N = _smooth_normals(F, np.asarray(mesh.vertex_normals, float), NORMAL_ROUNDS)
     start = len(F)
     lab = color_at(V, N)
     face_lab = color_at(np.asarray(mesh.triangles_center), np.asarray(mesh.face_normals))
@@ -215,6 +434,13 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     raw = lab
     own = field[np.arange(len(lab)), lab]
     lab = np.where(own < OUTVOTED, np.argmax(field, axis=1), lab)
+    # then a vote over a disc around each vertex on a line: where two surfaces trade
+    # places along a rounded rim, the line came out toothed; teeth and notches narrower
+    # than the disc lose the vote, while a straight line splits it evenly
+    voted = _disc_vote(V, F, N, edges, lab, k, vote_mm)
+    voted = _clear_specks(edges, voted, k)
+    moved = voted != lab
+    lab = voted
     a, b = edges[:, 0], edges[:, 1]
     crossing = np.nonzero(lab[a] != lab[b])[0]
     if not len(crossing):
@@ -227,6 +453,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     da = field[ca, la] - field[ca, lb]
     db = field[cb, la] - field[cb, lb]
     found = np.clip(da / np.maximum(da - db, 1e-12), 0.0, 1.0)
+    found[moved[ca] | moved[cb]] = 0.5      # the easing below settles these
     # ...and where it didn't, exactly where the source's color changes along the edge
     exact = (raw[ca] == la) & (raw[cb] == lb)
     if exact.any():
@@ -241,14 +468,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     # 3. Ease the lines: each spot moves toward the middle of its neighbors along the line
     # (staying on its edge) while keeping some pull toward where it was found, so the
     # sampling noise smooths out but the line stays where the paint is.
-    at = np.full(len(edges), -1, np.int64)
-    at[crossing] = np.arange(len(crossing))
-    links = at[fe]
-    pairs = []
-    for i, j in ((0, 1), (1, 2), (2, 0)):
-        ok = (links[:, i] >= 0) & (links[:, j] >= 0)
-        pairs.append(links[ok][:, [i, j]])
-    pairs = np.unique(np.sort(np.vstack(pairs), axis=1), axis=0)
+    pairs = _crossing_links(fe, crossing, len(edges))
     t = found.copy()
     if len(pairs):
         nb_ = _vertex_neighbors(pairs, len(crossing))
@@ -261,6 +481,11 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
             avg = (nb_ @ p)[has] / deg[has, None]
             onto = np.einsum("ij,ij->i", avg - pa[has], d[has]) / dd[has]
             t[has] = KEEP_FOUND * found[has] + (1 - KEEP_FOUND) * np.clip(onto, 0, 1)
+    line_mm = max(LINE_MM, detail_mm)
+    lab, crossing, t = _straighten(V, N, edges, fe, lab, crossing, t, line_mm, exact)
+    a, b = edges[:, 0], edges[:, 1]
+    ca, cb = a[crossing], b[crossing]
+    pa, pb = V[ca], V[cb]
     t = np.clip(t, 0.03, 0.97)
 
     # 4. Cut every crossing edge there; each piece takes the color of the corner it holds.

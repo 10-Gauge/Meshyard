@@ -877,6 +877,8 @@ class Grid:
         # distance in mm (negative inside): added (stand) and cut (peg socket)
         self.add_sdf: list = []
         self.cut_sdf: list = []
+        # small exact shapes added only within their box: (lo mm, hi mm, f)
+        self.add_local: list = []
 
     def index(self, pts) -> np.ndarray:
         idx = np.floor((np.asarray(pts) - self.origin) / self.pitch).astype(np.int64)
@@ -900,7 +902,7 @@ class Grid:
                 # A hard 0/1 grid meshes as voxel-sized terraces; blurring it first gives
                 # a field whose 0.5 level crosses between voxel centers.
                 ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
-        elif self.add_sdf or self.cut_sdf:
+        elif self.add_sdf or self.cut_sdf or self.add_local:
             self._apply_exact(field)
         verts, faces, _, _ = marching_cubes(field, level=level)
         del field
@@ -926,6 +928,14 @@ class Grid:
             sl = field[:, :, k]
             for f in self.add_sdf:
                 np.minimum(sl, f(X, Y, z), out=sl)
+            for lo, hi, f in self.add_local:
+                if not lo[2] <= z <= hi[2]:
+                    continue
+                i0, i1 = np.searchsorted(xs, [lo[0], hi[0]])
+                j0, j1 = np.searchsorted(ys, [lo[1], hi[1]])
+                if i1 > i0 and j1 > j0:
+                    part = sl[i0:i1, j0:j1]
+                    np.minimum(part, f(X[i0:i1, j0:j1], Y[i0:i1, j0:j1], z), out=part)
             for f in self.cut_sdf:
                 np.maximum(sl, -f(X, Y, z), out=sl)
 
@@ -1168,33 +1178,100 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
         if not (length >= 2 * ri and size[i] >= 4 and contact[i] / size[i] < 0.35):
             continue
         if _rod_like(labels[box] == i + 1, ri):
-            chosen.append((i + 1, None))
+            # a straight rod (an antenna, a cable) becomes an exact round rod too
+            sl = _pad_box(box, ri, g.shape)
+            runs = _rod_runs(labels[sl] == i + 1, ri)
+            chosen.append((i + 1, runs if runs is not None and runs[1] and not runs[0].any() else None))
             continue
         # A cage of rods (the Stingray's tail cables strung between its rings) isn't one
         # rod, but each of its straight runs is: thicken those and leave any sheets.
-        sl = tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, g.shape))
-        runs = _rod_runs(labels[sl] == i + 1, ri)
+        sl = _pad_box(box, ri, g.shape)
+        comp = labels[sl] == i + 1
+        runs = _rod_runs(comp, ri)
         if runs is not None:
             chosen.append((i + 1, runs))
     if not chosen:
         return {"thickened": 0}
     for lab, runs in chosen:
-        box = boxes[lab - 1]
-        sl = tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, g.shape))
-        if runs is not None:
-            curved, straight = runs
-            if curved.any():
-                g.v[sl] |= ndimage.distance_transform_edt(~curved) <= r
-            for a, b in straight:
-                _fill_capsule(g.v[sl], a, b, r)
-            continue
+        sl = _pad_box(boxes[lab - 1], ri, g.shape)
         comp = labels[sl] == lab
-        axis = skeletonize(comp).astype(bool)
-        if axis.sum() < max(2, comp.sum() // (4 * ri * ri + 1)):
-            axis = comp  # a feature only a voxel or two wide: it already is its own axis
-        g.v[sl] |= ndimage.distance_transform_edt(~axis) <= r
+        grown = np.zeros(comp.shape, bool)
+        if runs is not None:
+            axis, straight = runs
+            axis = axis.copy()
+            if axis.any():
+                # curved runs lying along the model are held up by it already, and
+                # growing them only raised lumps on its surface
+                rest = _distance_to_rest(g.v[sl], comp)
+                pieces, n = ndimage.label(axis, structure=np.ones((3, 3, 3), bool))
+                hug = ndimage.mean(rest <= ri, pieces, np.arange(1, n + 1)) > 0.5
+                axis &= ~np.isin(pieces, np.flatnonzero(hug) + 1)
+            if axis.any():
+                grown |= ndimage.distance_transform_edt(~axis) <= r
+            offset = np.array([q.start for q in sl], float)
+            for a, b in straight:
+                _grow_rod(g, sl, comp, a, b, r, ri, offset)
+        else:
+            axis = skeletonize(comp).astype(bool)
+            if axis.sum() < max(2, comp.sum() // (4 * ri * ri + 1)):
+                axis = comp  # a feature only a voxel or two wide: it already is its own axis
+            grown |= ndimage.distance_transform_edt(~axis) <= r
+        if grown.any():
+            g.v[sl] |= _keep_clear(grown, axis, _distance_to_rest(g.v[sl], comp), r)
     log(f"  thickened {len(chosen)} thin features to {min_mm:g} mm")
     return {"thickened": len(chosen)}
+
+
+def _pad_box(box, ri, shape):
+    return tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, shape))
+
+
+def _distance_to_rest(v: np.ndarray, comp: np.ndarray) -> np.ndarray:
+    """Distance (voxels) from each voxel to the solid that isn't this feature."""
+    from scipy import ndimage
+    rest = v & ~comp
+    if not rest.any():
+        return np.full(comp.shape, np.inf)
+    return ndimage.distance_transform_edt(~rest)
+
+
+def _keep_clear(grown: np.ndarray, axis: np.ndarray, rest: np.ndarray, r: float) -> np.ndarray:
+    """Trim a thickened feature so it never closes in on the rest of the model more than
+    its own centerline already does. A cable running beside a tail pole then grows away
+    from the pole and the gap between them stays open right up to where they really
+    meet, and cables strung near a ring don't fill the space around it. Where the
+    feature is rooted (its centerline touches the model) it grows freely."""
+    from scipy import ndimage
+    if not axis.any():
+        return grown
+    _, near = ndimage.distance_transform_edt(~axis, return_indices=True)
+    allowed = np.minimum(rest[tuple(near)], r)
+    return grown & (rest >= allowed - 1e-6)
+
+
+class _Rod:
+    """Signed distance (mm) to a round rod from pa to pb, for Grid.add_local."""
+
+    def __init__(self, pa, pb, rad):
+        self.pa, self.ab, self.rad = pa, pb - pa, rad
+        self.ll = max(float(self.ab @ self.ab), 1e-12)
+
+    def __call__(self, X, Y, z):
+        (ax, ay, az), (bx, by, bz) = self.pa, self.ab
+        dx, dy, dz = X - ax, Y - ay, z - az
+        t = np.clip((dx * bx + dy * by + dz * bz) / self.ll, 0.0, 1.0)
+        return (np.sqrt((dx - t * bx) ** 2 + (dy - t * by) ** 2 + (dz - t * bz) ** 2) - self.rad).astype(np.float32)
+
+
+def _capsule_shape(g: Grid, a: np.ndarray, b: np.ndarray, r: float):
+    """An exact rod for Grid.add_local, from grid-index coordinates a, b and radius r
+    (voxels): (lo mm, hi mm, signed distance in mm)."""
+    pa = g.origin + (a + 0.5) * g.pitch
+    pb = g.origin + (b + 0.5) * g.pitch
+    rad = r * g.pitch
+    lo = np.minimum(pa, pb) - rad - 2 * g.pitch
+    hi = np.maximum(pa, pb) + rad + 2 * g.pitch
+    return lo, hi, _Rod(pa, pb, rad)
 
 
 def _fill_capsule(v: np.ndarray, a: np.ndarray, b: np.ndarray, r: float) -> None:
@@ -1211,11 +1288,77 @@ def _fill_capsule(v: np.ndarray, a: np.ndarray, b: np.ndarray, r: float) -> None
     v[tuple(slice(l, h) for l, h in zip(lo, hi))] |= near
 
 
+def _grow_rod(g: Grid, sl, comp: np.ndarray, a: np.ndarray, b: np.ndarray, r: float, ri: int, offset) -> None:
+    """Thicken one straight run of a cage (a to b, voxel coordinates within sl) to radius
+    r, keeping clear of everything that isn't this run, the rest of its own cage
+    included (the tail spike the cables meet, the other cables)."""
+    from scipy import ndimage
+    lo = np.maximum(np.floor(np.minimum(a, b) - 2 * r - 3).astype(int), 0)
+    hi = np.minimum(np.ceil(np.maximum(a, b) + 2 * r + 4).astype(int), comp.shape)
+    if np.any(hi <= lo):
+        return
+    bx = tuple(slice(l, h) for l, h in zip(lo, hi))
+    v = g.v[sl][bx]
+    a, b = a - lo, b - lo
+    own = comp[bx] & (_segment_distance(v.shape, a, b) <= r)
+    others = v & ~own
+    rest = ndimage.distance_transform_edt(~others) if others.any() else np.full(v.shape, np.inf)
+    n = int(np.ceil(np.linalg.norm(b - a) * 2)) + 2
+    pts = a + np.linspace(0, 1, n)[:, None] * (b - a)
+    p = np.clip(np.rint(pts).astype(int), 0, np.array(v.shape) - 1)
+    near = rest[tuple(p.T)]
+    # a run lying along the model (where a cable merges into a pole) is held up by it
+    # already; growing it only raised a lump on the surface
+    if np.mean(near <= ri) > 0.5:
+        return
+    # How much room there is beside the rod, not counting what lies straight ahead of
+    # it (the ring it's rooted in at its end)
+    if others.any():
+        dist, idx = ndimage.distance_transform_edt(~others, return_indices=True)
+        q = np.stack([ix[tuple(p.T)] for ix in idx], axis=1).astype(np.float64)
+        w = q - p
+        u = (b - a) / max(np.linalg.norm(b - a), 1e-9)
+        qi = tuple(q.astype(int).T)
+        # rooted: solid straight ahead that isn't more of the thin cage (a ring, a hull)
+        ahead = (np.abs(w @ u) > 0.7 * np.maximum(np.linalg.norm(w, axis=1), 1e-9)) & ~comp[bx][qi]
+        room = np.where(ahead, np.inf, dist[tuple(p.T)])
+    else:
+        room = np.full(len(p), np.inf)
+    # Each stretch gets as thick as it can while leaving half its room open, up to r:
+    # free-standing it's a full rod, and beside a pole it thins out so the gap between
+    # them stays open right up to where they really meet. The rod is exact (a voxel rod
+    # at a slight angle to the grid meshes with a bead every few millimeters); the
+    # voxels only hold its core.
+    rad = np.clip(room / 2, 0.75, r)
+    # vary smoothly along the rod: no beads where the voxel room flickers
+    w = max(3, int(round(2 * r)) | 1)
+    rad = ndimage.uniform_filter1d(ndimage.minimum_filter1d(rad, w, mode="nearest"), w, mode="nearest")
+    rad = np.round(np.minimum(rad[:-1], rad[1:]) / 0.1) * 0.1
+    k = 0
+    while k < len(rad):
+        e = k
+        while e + 1 < len(rad) and rad[e + 1] == rad[k]:
+            e += 1
+        p0, p1 = pts[k], pts[e + 1]
+        if rad[k] > 1.0:
+            _fill_capsule(v, p0, p1, rad[k] - 0.5)
+        g.add_local.append(_capsule_shape(g, p0 + lo + offset, p1 + lo + offset, float(rad[k])))
+        k = e + 1
+
+
+def _segment_distance(shape, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    grid = np.stack(np.meshgrid(*[np.arange(s) for s in shape], indexing="ij"), axis=-1).astype(np.float64)
+    ab = b - a
+    t = np.clip(((grid - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    return np.linalg.norm(grid - (a + t[..., None] * ab), axis=-1)
+
+
 def _rod_runs(comp: np.ndarray, ri: int):
     """The rod-shaped runs in a thin feature that isn't one rod as a whole (a cage of
     cables between rings): (axis voxels of curved runs, [(start, end) of straight runs
     in voxel coordinates]), or None when it has none. The medial axis is split where
-    three or more branches meet; each branch is a run, judged by the voxels closest to it."""
+    three or more branches meet. Each straight branch is then followed along its line
+    through junctions and small spurs, so one cable becomes one run."""
     from scipy import ndimage
     from skimage.morphology import skeletonize
     axis = skeletonize(comp).astype(bool)
@@ -1229,25 +1372,53 @@ def _rod_runs(comp: np.ndarray, ri: int):
         return None
     _, near = ndimage.distance_transform_edt(lab == 0, return_indices=True)
     owner = np.where(comp, lab[tuple(near)], 0)
+    sk = np.argwhere(axis).astype(np.float64)
+    sk_lab = lab[axis]
+    used = np.zeros(len(sk), bool)
     keep = np.zeros_like(axis)
     segments = []
     counts = np.bincount(lab.ravel(), minlength=n + 1)
-    for b in range(1, n + 1):
-        region = owner == b
-        if counts[b] < 2 * ri or not _rod_like(region, ri):
+    for b in np.argsort(counts[1:])[::-1] + 1:
+        if counts[b] < 2 * ri:
+            break
+        mine = sk_lab == b
+        if used[mine].mean() > 0.5 or not _rod_like(owner == b, ri):
             continue
-        # A straight run gets a straight axis: the voxel skeleton zigzags along a
-        # diagonal, and growing that left the cables lumpy.
-        run = np.argwhere(lab == b).astype(np.float64)
-        pts = np.argwhere(region).astype(np.float64)
-        mid = pts.mean(axis=0)
-        d = np.linalg.eigh(np.cov(pts.T))[1][:, -1]
+        run = sk[mine]
+        mid = run.mean(axis=0)
+        d = np.linalg.eigh(np.cov(run.T))[1][:, -1]
         off = run - mid
         wander = np.sqrt(np.mean(np.sum((off - np.outer(off @ d, d)) ** 2, axis=1)))
         if wander > 1.0:
             keep |= lab == b
+            used[mine] = True
             continue
-        t = (pts - mid) @ d
+        # A straight run gets a straight axis (the voxel skeleton zigzags along a
+        # diagonal, and growing that left the cables lumpy), followed along its line
+        # as long as the skeleton continues without a gap.
+        inl = mine
+        for _ in range(2):
+            off = sk - mid
+            t = off @ d
+            lat = np.linalg.norm(off - np.outer(t, d), axis=1)
+            cand = (lat <= 1.5) & (~used | inl)
+            lo, hi = t[inl].min(), t[inl].max()
+            ts = np.sort(t[cand])
+            below = ts[ts < lo][::-1]
+            for x in below:
+                if lo - x > ri:
+                    break
+                lo = x
+            for x in ts[ts > hi]:
+                if x - hi > ri:
+                    break
+                hi = x
+            inl = cand & (t >= lo) & (t <= hi)
+            if inl.sum() >= 3:
+                mid = sk[inl].mean(axis=0)
+                d = np.linalg.eigh(np.cov(sk[inl].T))[1][:, -1]
+        used |= inl
+        t = (sk[inl] - mid) @ d
         segments.append((mid + (t.min() - 1) * d, mid + (t.max() + 1) * d))
     if not keep.any() and not segments:
         return None
@@ -1815,6 +1986,7 @@ def fuse_stand(g: Grid, s: StandSpec, height: float) -> Grid:
     new.v |= occ
     new.add_sdf = list(g.add_sdf)
     new.cut_sdf = list(g.cut_sdf)
+    new.add_local = list(g.add_local)
     text = _plate_text(s)
     tsdf = _plate_sdf(text)
     post_h = height + s.peg_depth * 0.6

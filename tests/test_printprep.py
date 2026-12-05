@@ -126,6 +126,29 @@ def test_a_cage_of_thin_cables_gets_each_cable_thickened():
     assert g.v[before].all()                       # nothing removed
 
 
+def test_a_cable_beside_a_pole_stays_apart_from_it():
+    """A cable running close beside a thick pole (a tail cable near the tail spike)
+    gets thicker on its open side but leaves the gap to the pole open, and growing it
+    raises no lump on the pole."""
+    g = printprep.Grid(np.zeros(3), np.array([40.0, 12.0, 12.0]), 0.2, 1)
+    g.v[0:200, 20:36, 20:36] = True                # the pole, 3.2 mm thick
+    g.v[0:20, 36:60, 20:36] = True                 # a ring at one end holding the cable
+    g.v[20:180, 39, 28] = True                     # the cable, 2 voxels clear of the pole
+    before = g.v.copy()
+    printprep.thicken_thin_features(g, 1.2, log=lambda *_: None)
+    assert g.v[before].all()                       # nothing removed
+    mid = slice(60, 150)
+    assert not g.v[mid, 36:38, :].any()            # the gap to the pole is still open
+    assert g.v[mid, 40, 28].all()                  # and the cable grew
+
+    def solid(idx):                                # inside the exact rods, where they're added
+        p = g.origin + (np.asarray(idx, float) + 0.5) * g.pitch
+        return any(f(np.array([[p[0]]]), np.array([[p[1]]]), p[2])[0, 0] < 0
+                   for lo, hi, f in g.add_local if np.all(p >= lo) and np.all(p <= hi))
+    assert solid((100, 40.5, 28)) and solid((100, 39, 29.5))     # round, about 0.8 mm across
+    assert not solid((100, 37, 28))                              # but not reaching the pole
+
+
 def test_peg_stand_and_socket(tmp_path):
     glb = make_gunship_glb(tmp_path / "gun.glb")
     opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.3, stand="peg", stand_height_mm=25, format="3mf")
