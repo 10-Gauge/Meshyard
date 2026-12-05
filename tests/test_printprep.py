@@ -104,6 +104,28 @@ def test_thin_antenna_is_thickened_hull_edges_are_not(tmp_path):
     assert abs(m.volume - hull_only.volume) / hull_only.volume < 0.03
 
 
+def test_a_cage_of_thin_cables_gets_each_cable_thickened():
+    """Two cables strung from a tail tip back to a ring (the Stingray's tail) form one
+    thin feature that isn't a rod as a whole; each straight cable still gets thickened."""
+    g = printprep.Grid(np.zeros(3), np.array([40.0, 16.0, 10.0]), 0.2, 1)
+    g.v[0:25, 20:60, 10:40] = True                 # the hull the cage hangs off
+    n = 140
+    for y_end in (10, 70):                         # two cables, 1 voxel thick, fanning out
+        for i in range(n):
+            x = 25 + i
+            y = int(round(40 + (y_end - 40) * (1 - i / (n - 1))))
+            g.v[x, y, 25] = True
+    g.v[60, 14:67, 25] = True                      # a thin ring tying them together
+    before = g.v.copy()
+    r = printprep.thicken_thin_features(g, 1.2, log=lambda *_: None)
+    assert r["thickened"] >= 1
+    # halfway along, each cable is now about 1.2 mm (6 voxels) across instead of 1 voxel
+    for y in (int(round(40 + (10 - 40) * 0.5)), int(round(40 + (70 - 40) * 0.5))):
+        col = g.v[25 + n // 2, y - 6:y + 7, 25]
+        assert col.sum() >= 5, col
+    assert g.v[before].all()                       # nothing removed
+
+
 def test_peg_stand_and_socket(tmp_path):
     glb = make_gunship_glb(tmp_path / "gun.glb")
     opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.3, stand="peg", stand_height_mm=25, format="3mf")

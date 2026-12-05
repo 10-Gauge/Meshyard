@@ -140,6 +140,7 @@ class PrintOptions:
     stand_forward_mm: float = 0.0   # move the stand peg toward the nose (+) or tail (-)
     stand_side_mm: float = 0.0      # move the stand peg to the right (+) or left (-)
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
+    paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
     figure: bool = False            # character figure: the stand goes under its feet
 
     @classmethod
@@ -379,16 +380,18 @@ def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[n
     return faces.astype(np.int32), sp.hexes
 
 
-def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print):
+def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: float = 0.0):
     """Paint the printed surface with crisp color lines: the triangles along each paint
     line are refined and then cut exactly where the color changes, so the line runs
     through the triangles instead of zigzagging along their edges. Returns (cut mesh,
-    filament number 1..colors per face, filament colors as #RRGGBB, most used first)."""
+    filament number 1..colors per face, filament colors as #RRGGBB, most used first).
+    detail_mm: color patches narrower than about this, or smaller than its square, take
+    the color around them (0 keeps everything a nozzle can print)."""
     from .paintcut import cut_paint_lines
     sp = SurfacePaint(parts)
     seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
     sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
-    out, faces = cut_paint_lines(mesh, sp.filament, len(sp.hexes), log=log)
+    out, faces = cut_paint_lines(mesh, sp.filament, len(sp.hexes), detail_mm=detail_mm, log=log)
     log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
     return out, (faces + 1).astype(np.int32), sp.hexes
 
@@ -1162,13 +1165,29 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
             continue
         length = max(s.stop - s.start for s in box)
         # stick-outs: long enough to be a feature, and mostly not glued along the hull
-        if length >= 2 * ri and size[i] >= 4 and contact[i] / size[i] < 0.35 and _rod_like(labels[box] == i + 1, ri):
-            chosen.append(i + 1)
+        if not (length >= 2 * ri and size[i] >= 4 and contact[i] / size[i] < 0.35):
+            continue
+        if _rod_like(labels[box] == i + 1, ri):
+            chosen.append((i + 1, None))
+            continue
+        # A cage of rods (the Stingray's tail cables strung between its rings) isn't one
+        # rod, but each of its straight runs is: thicken those and leave any sheets.
+        sl = tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, g.shape))
+        runs = _rod_runs(labels[sl] == i + 1, ri)
+        if runs is not None:
+            chosen.append((i + 1, runs))
     if not chosen:
         return {"thickened": 0}
-    for lab in chosen:
+    for lab, runs in chosen:
         box = boxes[lab - 1]
         sl = tuple(slice(max(b.start - ri - 1, 0), min(b.stop + ri + 1, dim)) for b, dim in zip(box, g.shape))
+        if runs is not None:
+            curved, straight = runs
+            if curved.any():
+                g.v[sl] |= ndimage.distance_transform_edt(~curved) <= r
+            for a, b in straight:
+                _fill_capsule(g.v[sl], a, b, r)
+            continue
         comp = labels[sl] == lab
         axis = skeletonize(comp).astype(bool)
         if axis.sum() < max(2, comp.sum() // (4 * ri * ri + 1)):
@@ -1176,6 +1195,63 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
         g.v[sl] |= ndimage.distance_transform_edt(~axis) <= r
     log(f"  thickened {len(chosen)} thin features to {min_mm:g} mm")
     return {"thickened": len(chosen)}
+
+
+def _fill_capsule(v: np.ndarray, a: np.ndarray, b: np.ndarray, r: float) -> None:
+    """Set every voxel within r of the segment a-b (voxel coordinates): a smooth, round
+    rod rather than one grown around a stair-stepped voxel line."""
+    lo = np.maximum(np.floor(np.minimum(a, b) - r - 1).astype(int), 0)
+    hi = np.minimum(np.ceil(np.maximum(a, b) + r + 2).astype(int), v.shape)
+    if np.any(hi <= lo):
+        return
+    grid = np.stack(np.meshgrid(*[np.arange(l, h) for l, h in zip(lo, hi)], indexing="ij"), axis=-1).astype(np.float64)
+    ab = b - a
+    t = np.clip(((grid - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    near = np.linalg.norm(grid - (a + t[..., None] * ab), axis=-1) <= r
+    v[tuple(slice(l, h) for l, h in zip(lo, hi))] |= near
+
+
+def _rod_runs(comp: np.ndarray, ri: int):
+    """The rod-shaped runs in a thin feature that isn't one rod as a whole (a cage of
+    cables between rings): (axis voxels of curved runs, [(start, end) of straight runs
+    in voxel coordinates]), or None when it has none. The medial axis is split where
+    three or more branches meet; each branch is a run, judged by the voxels closest to it."""
+    from scipy import ndimage
+    from skimage.morphology import skeletonize
+    axis = skeletonize(comp).astype(bool)
+    if axis.sum() < 2 * ri:
+        return None
+    around = ndimage.convolve(axis.astype(np.uint8), np.ones((3, 3, 3), np.uint8), mode="constant")
+    junction = axis & (around >= 4)          # itself plus three or more neighbors
+    branches = axis & ~ndimage.binary_dilation(junction, structure=np.ones((3, 3, 3), bool))
+    lab, n = ndimage.label(branches, structure=np.ones((3, 3, 3), bool))
+    if n == 0:
+        return None
+    _, near = ndimage.distance_transform_edt(lab == 0, return_indices=True)
+    owner = np.where(comp, lab[tuple(near)], 0)
+    keep = np.zeros_like(axis)
+    segments = []
+    counts = np.bincount(lab.ravel(), minlength=n + 1)
+    for b in range(1, n + 1):
+        region = owner == b
+        if counts[b] < 2 * ri or not _rod_like(region, ri):
+            continue
+        # A straight run gets a straight axis: the voxel skeleton zigzags along a
+        # diagonal, and growing that left the cables lumpy.
+        run = np.argwhere(lab == b).astype(np.float64)
+        pts = np.argwhere(region).astype(np.float64)
+        mid = pts.mean(axis=0)
+        d = np.linalg.eigh(np.cov(pts.T))[1][:, -1]
+        off = run - mid
+        wander = np.sqrt(np.mean(np.sum((off - np.outer(off @ d, d)) ** 2, axis=1)))
+        if wander > 1.0:
+            keep |= lab == b
+            continue
+        t = (pts - mid) @ d
+        segments.append((mid + (t.min() - 1) * d, mid + (t.max() + 1) * d))
+    if not keep.any() and not segments:
+        return None
+    return keep, segments
 
 
 def _rod_like(comp: np.ndarray, ri: int) -> bool:
@@ -1870,7 +1946,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         face_paint = {}
         if opts.paint_colors > 0 and fmt == "3mf":
             # before laying the bodies out: the model still sits where the original parts are
-            mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log)
+            mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log, opts.paint_detail_mm)
             bodies[0] = ("model", mesh)
             painted = (labels, hexes)
             face_paint["model"] = labels

@@ -50,6 +50,7 @@ public sealed partial class Inspector : UserControl
         _main = main;
         Fill(ModeBox, ("solid", "Solid, watertight"), ("parts", "Separate parts (kit)"));
         Fill(FormatBox, ("3mf", "3MF"), ("stl", "STL"), ("obj", "OBJ"), ("ply", "PLY"));
+        Fill(PaintDetailBox, ("0", "Keep all"), ("0.5", "0.5 mm"), ("1", "1 mm"), ("1.5", "1.5 mm"), ("2", "2 mm"), ("3", "3 mm"));
         Fill(ColorsBox, ("0", "Off"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16"));
         Fill(StandBox, ("none", "No stand"), ("peg", "Separate stand, pegs into a socket"),
              ("attached", "Stand printed with the model"));
@@ -131,6 +132,7 @@ public sealed partial class Inspector : UserControl
         Pick(ModeBox, p.Str("mode", "solid"));
         Pick(FormatBox, p.Str("format", "3mf"));
         Pick(ColorsBox, $"{p.Long("paint_colors")}");
+        Pick(PaintDetailBox, p.Num("paint_detail_mm", 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
         Pick(StandBox, p.Str("stand", "none"));
         Pick(ShapeBox, p.Str("stand_shape", "round"));
         Pick(PostsBox, $"{Math.Max(1, p.Long("stand_posts"))}");
@@ -521,6 +523,7 @@ public sealed partial class Inspector : UserControl
         // the stand's colors go into a painted 3MF only
         var painted = Picked(FormatBox) == "3mf" && Picked(ColorsBox) is var c && c != "" && c != "0";
         BaseColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
+        PaintDetailBox.IsEnabled = painted;
     }
 
     void Paint_Toggled(object sender, SelectionChangedEventArgs e) => UpdateStand();
@@ -542,6 +545,8 @@ public sealed partial class Inspector : UserControl
             ["stand_forward_mm"] = Safe(PegFwdBox.Value), ["stand_side_mm"] = Safe(PegSideBox.Value),
             ["tilt_deg"] = Safe(TiltBox.Value), ["roll_deg"] = Safe(RollBox.Value), ["hollow_mm"] = Safe(HollowBox.Value),
             ["paint_colors"] = Picked(FormatBox) == "3mf" && int.TryParse(Picked(ColorsBox), out var nc) ? nc : 0,
+            ["paint_detail_mm"] = double.TryParse(Picked(PaintDetailBox), System.Globalization.NumberStyles.Float,
+                                                  System.Globalization.CultureInfo.InvariantCulture, out var pd) ? pd : 1.0,
             ["stand_posts"] = int.TryParse(Picked(PostsBox), out var np) ? np : 1,
             ["stand_base_w_mm"] = Safe(BaseWBox.Value), ["stand_base_d_mm"] = Safe(BaseDBox.Value),
             ["stand_base_color"] = Picked(BaseColorBox), ["stand_logo_color"] = Picked(LogoColorBox),

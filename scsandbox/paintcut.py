@@ -164,10 +164,14 @@ def _blurred_colors(V, edges, lab, k, smooth_mm):
 
 
 def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LINE_EDGE_MM,
-                    smooth_mm: float = None, log=print):
+                    detail_mm: float = 0.0, log=print):
     """Cut `mesh` along its paint lines. color_at(points, normals) gives the color
-    (0..k-1) at each point. Returns (new mesh, color of each face)."""
-    smooth_mm = SMOOTH_MM if smooth_mm is None else smooth_mm
+    (0..k-1) at each point. detail_mm: color patches narrower than about this, or
+    smaller than its square, take the color around them. Returns (new mesh, color of
+    each face)."""
+    detail_mm = max(0.0, float(detail_mm or 0.0))
+    smooth_mm = max(SMOOTH_MM, detail_mm / 2)
+    min_island = max(MIN_ISLAND_MM2, detail_mm ** 2)
     V = np.asarray(mesh.vertices, float).copy()
     F = np.asarray(mesh.faces, np.int64).copy()
     N = np.asarray(mesh.vertex_normals, float).copy()
@@ -273,6 +277,6 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     first = np.where(corner.any(axis=1), first, F0[parent, 0])
     faces_lab = lab[first]
     out = trimesh.Trimesh(V, F, process=False)
-    faces_lab = _drop_islands(out, faces_lab, MIN_ISLAND_MM2)
+    faces_lab = _drop_islands(out, faces_lab, min_island)
     log(f"  sharpened {len(crossing):,} paint line edges ({start:,} -> {len(F):,} triangles)")
     return out, faces_lab

@@ -142,6 +142,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <ComboBox x:Name="ModeBox" Header="Body" HorizontalAlignment="Stretch" />
                             <ComboBox x:Name="FormatBox" Grid.Column="1" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled" />
@@ -150,6 +151,8 @@
                             <NumberBox x:Name="VoxelBox" Grid.Row="1" Header="Detail (mm)" Minimum="0.05" Maximum="2" SmallChange="0.05"
                                        SpinButtonPlacementMode="Compact"
                                        ToolTipService.ToolTip="Resolution of the solid remesh: 0.1 suits resin, 0.2 to 0.4 suits FDM" />
+                            <ComboBox x:Name="PaintDetailBox" Grid.Row="2" Grid.Column="1" Header="Smallest paint detail" HorizontalAlignment="Stretch"
+                                      ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
                         </Grid>
 
                         <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />

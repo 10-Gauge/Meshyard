@@ -131,7 +131,8 @@ def cmd_print(a, s):
         tilt_deg=a.tilt, roll_deg=a.roll, stand=a.stand, stand_height_mm=a.stand_height, part_overrides=overrides or None,
         stand_shape="rect" if (a.plate is not None or a.plate_scale) else None,
         stand_text=a.plate if a.plate is not None else (stem if a.plate_scale else None),
-        stand_text2=a.plate2, stand_scale=True if a.plate_scale else None, paint_colors=a.colors)
+        stand_text2=a.plate2, stand_scale=True if a.plate_scale else None, paint_colors=a.colors,
+        paint_detail_mm=a.paint_detail)
     if a.list_thin:
         info = printprep.analyze(glb, opts)
         for d in info["slender"]:
@@ -243,6 +244,8 @@ def main(argv=None):
     pr.add_argument("--format", choices=list(printprep.PRINT_FORMATS))
     pr.add_argument("--paint", metavar="PAINT", help="print in one of the ship's paints (a Paint_... item name)")
     pr.add_argument("--colors", type=int, metavar="N", help="3MF: paint the print in N filament colors for Bambu Studio")
+    pr.add_argument("--paint-detail", type=float, metavar="MM",
+                    help="painted 3MF: color patches smaller than this take the color around them (default 1)")
     pr.add_argument("--nozzle", type=float, help="nozzle width in mm (default 0.4)")
     pr.add_argument("--min-nozzles", type=float, help="thicken features thinner than this many nozzle widths (default 3)")
     pr.add_argument("--no-thicken", action="store_true", help="leave thin parts as they are")

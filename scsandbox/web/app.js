@@ -316,6 +316,7 @@ function applyPrintDefaults(p) {
   $("p-mode").value = p.mode || "solid";
   $("p-format").value = p.format || "3mf";
   $("p-colors").value = String(p.paint_colors || 0);
+  $("p-pdetail").value = String(p.paint_detail_mm ?? 1);
   $("p-stand").value = p.stand || "none";
   $("p-posts").value = String(p.stand_posts || 1);
   for (const [k, id] of Object.entries(STAND_COLORS)) $(id).value = p[k] || "";
@@ -351,7 +352,8 @@ function printOptions() {
     stand_shape: $("p-standshape").value, stand_text: $("p-standtext").value.trim(),
     stand_text2: $("p-standtext2").value.trim(), stand_scale: $("p-standscale").checked, stand_logo: $("p-logo").value, stand_posts: +$("p-posts").value,
     ...Object.fromEntries(Object.entries(STAND_COLORS).map(([k, id]) => [k, $(id).value])),
-    paint_colors: $("p-format").value === "3mf" ? +$("p-colors").value : 0 };
+    paint_colors: $("p-format").value === "3mf" ? +$("p-colors").value : 0,
+    paint_detail_mm: +$("p-pdetail").value };
   for (const [k, id] of Object.entries(PRINT_FIELDS)) o[k] = +$(id).value;
   const overrides = {};
   for (const row of $("p-thin").querySelectorAll("tr[data-name]")) {
