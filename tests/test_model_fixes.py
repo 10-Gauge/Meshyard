@@ -121,3 +121,36 @@ def test_borrowed_part_gets_the_mesh_of_its_own_mount_size():
     rebound, dropped = models.rebind_borrowed_meshes(doc)
     assert (rebound, dropped) == (1, 0)
     assert doc["nodes"][9]["mesh"] == 1      # the S5 mount's, not the S4's
+
+
+def _decal_doc(decal_offset):
+    """A 3 m hull plate and a small decal quad, each its own node and material."""
+    import struct
+    hull = [(0, 0, 0), (3, 0, 0), (0, 0, 3), (3, 0, 3)]
+    quad = [(1, 0, 1), (1.5, 0, 1), (1, 0, 1.5), (1.5, 0, 1.5)]
+    idx = [0, 1, 2, 1, 3, 2]
+    bin_ = struct.pack("<12f", *[c for p in hull for c in p]) + struct.pack("<12f", *[c for p in quad for c in p]) \
+        + struct.pack("<6H", *idx)
+    doc = {"nodes": [{"name": "hull", "mesh": 0}, {"name": "glow", "mesh": 1, "translation": list(decal_offset)}],
+           "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 2, "material": 0}]},
+                      {"primitives": [{"attributes": {"POSITION": 1}, "indices": 2, "material": 1}]}],
+           "materials": [{"name": "ship_mtl_Panel_Paint"},
+                         {"name": "ship_mtl_Decal_Glow", "extras": {"semantic": {"authored_attributes": [
+                             {"name": "Shader", "value": "MeshDecal"}]}}}],
+           "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                         {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                         {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+           "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48},
+                           {"buffer": 0, "byteOffset": 48, "byteLength": 48},
+                           {"buffer": 0, "byteOffset": 96, "byteLength": 12}]}
+    return doc, bin_
+
+
+def test_decal_lying_on_nothing_is_found():
+    doc, bin_ = _decal_doc((0, -0.4, 0))       # 40 cm under the hull (the Alpha Wolf's headlights)
+    assert models.stray_decals(doc, bin_) == [1]
+
+
+def test_decal_on_the_hull_stays():
+    doc, bin_ = _decal_doc((0, 0.003, 0))      # a few mm proud of the plate, mid-triangle
+    assert models.stray_decals(doc, bin_) == []

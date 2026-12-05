@@ -68,6 +68,37 @@ def test_gear_up_closes_doors_and_hides_the_gear(tmp_path):
     assert "Body" in up.graph.nodes_geometry                                      # the hull stays
 
 
+def test_gear_built_from_rigid_parts_folds_up_instead_of_hiding(tmp_path):
+    """When the clip moves every mesh of a gear leg (the Alpha Wolf's legs are rigid
+    parts, not one skinned mesh), the leg is shown folded into its bay."""
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    spots = {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6], "Fin": [0, 2, 5]}
+    for name, p in spots.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=trimesh.transformations.translation_matrix(p))
+    sc.graph.update(frame_to="hardpoint_landing_gear_rear", frame_from="Body",
+                    matrix=trimesh.transformations.translation_matrix([0, -1, 3]))
+    sc.graph.update(frame_to="ship_landing_gear_rear.cga", frame_from="hardpoint_landing_gear_rear")
+    sc.add_geometry(box.copy(), node_name="geo_leg", geom_name="leg", parent_node_name="ship_landing_gear_rear.cga")
+    sc.add_geometry(box.copy(), node_name="geo_foot", geom_name="foot", parent_node_name="geo_leg",
+                    transform=trimesh.transformations.translation_matrix([0, -1, 0]))
+    glb = tmp_path / "ship.glb"
+    sc.export(glb)
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    anchors = {n: (C @ sc.graph.get(n)[0])[:3, 3].tolist() for n in [*spots, "geo_leg"]}
+    leg_b = C @ sc.graph.get("geo_leg")[0]
+    leg_up = trimesh.transformations.translation_matrix([0, 0, 0.8]) @ leg_b
+    pose = {"blender": {"anchors": anchors, "objects": {
+        "geo_leg": {"bind": leg_b.tolist(), "posed": leg_up.tolist(), "source": ""}}}}
+    out = tmp_path / "up.glb"
+    assert gear.apply_pose(glb, out, pose, log=lambda *_: None) > 0
+    up = trimesh.load(out, force="scene")
+    assert "geo_leg" in up.graph.nodes_geometry and "geo_foot" in up.graph.nodes_geometry
+    assert abs(up.graph.get("geo_leg")[0][1, 3] - (-1 + 0.8)) < 1e-6      # folded up 0.8 m
+    assert abs(up.graph.get("geo_foot")[0][1, 3] - (-2 + 0.8)) < 1e-6     # its foot with it
+
+
 def _gun_ship(tmp_path):
     """A hull with a cannon on a hinged arm and a landing gear item."""
     sc = trimesh.Scene()

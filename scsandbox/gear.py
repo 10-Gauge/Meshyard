@@ -33,7 +33,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 19
+POSE_VERSION = 20
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -224,11 +224,12 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             D = A @ posed @ np.linalg.inv(bind) @ Ainv      # the move, in GLB space
             target[k] = D @ world[k]
 
-        # The gear legs themselves can't be posed from this export: their main mesh is
-        # skinned in the game, and the bundled GLB keeps it as one rigid mesh in the
-        # down pose (only small parts are split per bone). Retracted gear sits inside
-        # the hull behind its doors, so the gear items are hidden and only the doors
-        # and other ship parts take their animated pose.
+        # Most gear legs can't be posed from this export: their main mesh is skinned in
+        # the game, and the bundled GLB keeps it as one rigid mesh in the down pose (only
+        # small parts are split per bone). Retracted gear sits inside the hull behind its
+        # doors, so those legs are hidden and only the doors and other ship parts take
+        # their animated pose. Legs built from rigid parts that all follow the clip are
+        # posed folded up instead.
         def gear_item(k):
             top = None
             while k is not None:
@@ -238,8 +239,31 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 k = parent.get(k)
             return top
 
+        def tris(k):
+            m = nodes[k].get("mesh")
+            if m is None or m >= len(doc.get("meshes", [])):
+                return 0
+            acc = doc.get("accessors", [])
+            return sum(acc[p["indices"]]["count"] // 3 for p in doc["meshes"][m].get("primitives", [])
+                       if isinstance(p.get("indices"), int) and p["indices"] < len(acc))
+
+        def posable(item):
+            # every mesh of the leg follows the clip (the Alpha Wolf's legs are rigid
+            # parts): it can be shown folded into its bay instead of hidden
+            total = moved = 0
+            todo = [(item, False)]
+            while todo:
+                k, follows = todo.pop()
+                follows = follows or k in target
+                n = tris(k)
+                total += n
+                moved += n if follows else 0
+                todo += [(c, follows) for c in nodes[k].get("children", [])]
+            return total > 0 and moved >= 0.98 * total
+
         hidden = ({gear_item(k) for k in target} - {None}) if hide_gear else set()
-        if hide_gear and not hidden and target:
+        hidden = {h for h in hidden if not posable(h)}
+        if hide_gear and not hidden and target and not any(gear_item(k) for k in target):
             # the clip only reached the doors (the F7A Mk I): every gear leg goes inside
             hidden = {k for k in order if gear_item(k) == k}
         # A leg the clip doesn't reach (the Mk I Hornets' right wing gear is one solid

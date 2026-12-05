@@ -629,17 +629,193 @@ def detached_parts(doc: dict, bin_: bytes) -> list[int]:
     return out
 
 
+# Decals are painted onto a surface. One this far from every other surface hangs in
+# the air: the Alpha Wolf carries the older Wolf's headlight glows, which sit under
+# a hull that isn't there any more.
+DECAL_GAP_M = 0.2
+
+
+def _is_decal(mat: dict) -> bool:
+    attrs = ((mat.get("extras") or {}).get("semantic") or {}).get("authored_attributes") or []
+    shader = next((str(a.get("value") or "") for a in attrs if a.get("name") == "Shader"), "")
+    if shader:
+        return "decal" in shader.lower()
+    return bool(re.search(r"(^|_)decal", mat.get("name") or "", re.I))
+
+
+def _world_matrices(doc: dict) -> dict:
+    import numpy as np
+    nodes = doc.get("nodes", [])
+    parent = {}
+    for i, nd in enumerate(nodes):
+        for c in nd.get("children", []):
+            parent.setdefault(c, i)
+    cache: dict = {}
+
+    def world(i, depth=0):
+        if i not in cache:
+            p = parent.get(i)
+            cache[i] = (world(p, depth + 1) if p is not None and depth < 200 else np.eye(4)) @ _node_matrix(nodes[i])
+        return cache[i]
+    return {i: world(i) for i, nd in enumerate(nodes) if nd.get("mesh") is not None}
+
+
+def stray_decals(doc: dict, bin_: bytes) -> list[int]:
+    """Parts made only of decals that lie on no surface of the model (most of their
+    points are over DECAL_GAP_M from anything else)."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    nodes, meshes, mats = doc.get("nodes", []), doc.get("meshes", []), doc.get("materials", [])
+    decal_mat = [_is_decal(m) for m in mats]
+    worlds = _world_matrices(doc)
+    local: dict = {}
+
+    def triangles(m):
+        if m not in local:
+            out = []
+            for p in meshes[m].get("primitives", []):
+                if "POSITION" not in p.get("attributes", {}) or p.get("mode", 4) != 4:
+                    continue
+                pos = _accessor(doc, bin_, p["attributes"]["POSITION"])   # parts share big buffers:
+                idx = _accessor(doc, bin_, p["indices"]).ravel() if "indices" in p else np.arange(len(pos))
+                idx = idx[: len(idx) // 3 * 3]                            # copy only what's used
+                out.append(pos[idx].astype(np.float32).reshape(-1, 3, 3))
+            local[m] = np.concatenate(out) if out else np.zeros((0, 3, 3), np.float32)
+        return local[m]
+
+    decals, hull = [], []
+    for i, w in worlds.items():
+        m = nodes[i]["mesh"]
+        if m >= len(meshes):
+            continue
+        prims = [p for p in meshes[m].get("primitives", []) if "POSITION" in p.get("attributes", {})]
+        if not prims:
+            continue
+        only_decals = all(isinstance(p.get("material"), int) and p["material"] < len(mats)
+                          and decal_mat[p["material"]] for p in prims)
+        (decals if only_decals else hull).append(i)
+    if not decals or not hull:
+        return []
+
+    # Decal points, a few per decal, and the 1 m cells around them
+    def cell_key(c):
+        c = c + (1 << 20)
+        return (c[..., 0] << 42) | (c[..., 1] << 21) | c[..., 2]
+    probes: dict = {}
+    for i in decals:
+        t = triangles(nodes[i]["mesh"])
+        if not len(t):
+            continue
+        w = worlds[i]
+        p = np.unique(t.reshape(-1, 3), axis=0) @ w[:3, :3].T + w[:3, 3]
+        if len(p) > 64:
+            p = p[np.linspace(0, len(p) - 1, 64).astype(int)]
+        probes[i] = p
+    if not probes:
+        return []
+    allp = np.concatenate(list(probes.values()))
+    offs = np.array([[x, y, z] for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)])
+    near_keys = np.unique(cell_key(np.floor(allp).astype(np.int64)[:, None, :] + offs).ravel())
+
+    # the other surfaces' triangles that reach those cells, filed by cell
+    tri_list, cell_of, tri_of = [], [], []
+    count = 0
+    for i in hull:
+        t = triangles(nodes[i]["mesh"])
+        if not len(t):
+            continue
+        w = worlds[i].astype(np.float32)
+        t = t @ w[:3, :3].T + w[:3, 3]
+        lo, hi = np.floor(t.min(1)).astype(np.int64), np.floor(t.max(1)).astype(np.int64)
+        small = np.all(hi - lo <= 1, axis=1)
+        keys, ids = [], []
+        # small triangles: the up to 8 cells their box touches
+        for d in offs[(offs >= 0).all(1)]:
+            c = np.minimum(lo[small] + d, hi[small])
+            keys.append(cell_key(c))
+            ids.append(np.nonzero(small)[0])
+        # big ones: every cell of their box that's near a decal
+        for k in np.nonzero(~small)[0]:
+            span = hi[k] - lo[k] + 1
+            if np.prod(span) > 2_000_000:
+                continue
+            g = np.stack(np.meshgrid(*[np.arange(x, y + 1) for x, y in zip(lo[k], hi[k])], indexing="ij"), -1).reshape(-1, 3)
+            keys.append(cell_key(g))
+            ids.append(np.full(len(g), k))
+        keys, ids = np.concatenate(keys), np.concatenate(ids)
+        hit = np.isin(keys, near_keys)
+        if not hit.any():
+            continue
+        used, inv = np.unique(ids[hit], return_inverse=True)
+        tri_list.append(t[used])
+        cell_of.append(keys[hit])
+        tri_of.append(inv + count)
+        count += len(used)
+    if not tri_list:
+        return list(probes)
+    tris_all = np.concatenate(tri_list).astype(float)
+    cell_of, tri_of = np.concatenate(cell_of), np.concatenate(tri_of)
+    order = np.argsort(cell_of)
+    cell_of, tri_of = cell_of[order], tri_of[order]
+
+    out = []
+    for i, p in probes.items():
+        cells = np.unique(cell_key(np.floor(p).astype(np.int64)))
+        lo_i, hi_i = np.searchsorted(cell_of, cells, "left"), np.searchsorted(cell_of, cells, "right")
+        cand = np.unique(np.concatenate([tri_of[x:y] for x, y in zip(lo_i, hi_i)] or [np.zeros(0, int)]))
+        if not len(cand):
+            out.append(i)
+            continue
+        on = np.zeros(len(p), bool)
+        for c in range(0, len(cand), 4096):
+            t = tris_all[cand[c:c + 4096]]
+            lo_t, hi_t = t.min(1) - DECAL_GAP_M, t.max(1) + DECAL_GAP_M
+            pi, ti = np.nonzero(np.all((p[:, None] >= lo_t[None]) & (p[:, None] <= hi_t[None]), axis=2) & ~on[:, None])
+            if len(pi):
+                close = _point_triangle_distance(p[pi], t[ti]) <= DECAL_GAP_M
+                on[pi[close]] = True
+            if on.all():
+                break
+        if on.mean() <= 0.1:
+            out.append(i)
+    return out
+
+
+def _point_triangle_distance(p, t):
+    """Distance from each point (k, 3) to its triangle (k, 3, 3)."""
+    import numpy as np
+    a, b, c = t[:, 0], t[:, 1], t[:, 2]
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+    bp, cp = p - b, p - c
+    d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+    d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    den = va + vb + vc
+    den = np.where(np.abs(den) < 1e-20, 1e-20, den)
+    q = a + ab * (vb / den)[:, None] + ac * (vc / den)[:, None]    # over the face
+
+    def seg(s0, s1):    # off the face: the nearest point of an edge
+        e = s1 - s0
+        u = np.clip(((p - s0) * e).sum(-1) / np.maximum((e * e).sum(-1), 1e-20), 0, 1)
+        return np.linalg.norm(p - (s0 + e * u[:, None]), axis=-1)
+    inside = (va >= 0) & (vb >= 0) & (vc >= 0)
+    return np.where(inside, np.linalg.norm(p - q, axis=-1), np.minimum(np.minimum(seg(a, b), seg(b, c)), seg(c, a)))
+
+
 def fix_floating_parts(glb: Path, log=print) -> int:
     """Drop parts floating free of the ship, once per model file (it reads the whole model)."""
     mark = glb.with_name(glb.name + ".floating")
     try:
-        if mark.exists() and mark.read_text().strip() == f"2:{glb.stat().st_mtime_ns}":
+        if mark.exists() and mark.read_text().strip() == f"3:{glb.stat().st_mtime_ns}":
             return 0
     except OSError:
         pass
     try:
         doc, bin_, _ = _read_glb(glb)
         drop = set(detached_parts(doc, bin_))
+        strays = set(stray_decals(doc, bin_)) - drop
+        drop |= strays
     except (OSError, ValueError, KeyError, IndexError) as e:
         log(f"couldn't check {glb.name} for floating parts: {e}")
         return 0
@@ -653,9 +829,10 @@ def fix_floating_parts(glb: Path, log=print) -> int:
         except OSError:
             glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
             return 0
-        log(f"removed {len(drop)} part(s) floating free of the ship")
+        log(f"removed {len(drop)} part(s) floating free of the ship"
+            + (f" ({len(strays)} decal(s) lying on nothing)" if strays else ""))
     try:
-        mark.write_text(f"2:{glb.stat().st_mtime_ns}")
+        mark.write_text(f"3:{glb.stat().st_mtime_ns}")
     except OSError:
         pass
     return len(drop)
