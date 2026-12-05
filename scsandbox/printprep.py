@@ -215,83 +215,121 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     return tuple(int(round(v * 255)) for v in np.clip(srgb, 0, 1))
 
 
+class SurfacePaint:
+    """The original model's paint as a dense cloud of surface samples, reduced to a few
+    filament colors, that any point on the printed surface can be looked up in."""
+
+    def __init__(self, parts, budget: int = 4_000_000):
+        from scipy.spatial import cKDTree
+        pts, nrm, cols = [], [], []
+        # the hull's inside faces and damage layers sit right behind the skin: leave them out
+        seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
+        # Sample every surface evenly by area, not at its triangles' centers: a big panel made
+        # of a few large triangles had almost no samples, so the dense small parts beside and
+        # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
+        rng = np.random.default_rng(7)
+        total_area = sum(float(m.area) for _, m in seen) or 1.0
+        for _, m in seen:
+            area = np.asarray(m.area_faces, float)
+            if not len(area) or area.sum() <= 0:
+                continue
+            k = int(max(8, round(budget * area.sum() / total_area)))
+            fi = rng.choice(len(area), size=k, p=area / area.sum())
+            tri = np.asarray(m.triangles)[fi]
+            u, v = rng.random(k), rng.random(k)
+            flip = u + v > 1
+            u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+            pts.append(tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0]))
+            nrm.append(np.asarray(m.face_normals)[fi])
+            cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
+        self.pts, self.nrm = np.vstack(pts), np.vstack(nrm)
+        self.colors, self.color_of = np.unique(np.vstack(cols), axis=0, return_inverse=True)
+        self.color_of = self.color_of.ravel()
+        self.tree = cKDTree(self.pts)
+        self.slot = None      # filament index (0-based) of each distinct source color
+        self.hexes: list[str] = []
+
+    def nearest(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Index of the source color seen at each point (one per row of points)."""
+        points, normals = np.asarray(points, float), np.asarray(normals, float)
+        if not len(points):
+            return np.zeros(0, int)
+        # Of the nearest original surfaces, take the closest one facing the same way: on a
+        # thin wing the panel on the far side is about as near, and would speckle the paint.
+        dist, idx = self.tree.query(points, k=8, workers=-1)
+        facing = np.abs(np.einsum("ij,ikj->ik", normals, self.nrm[idx]))   # game panels face either way
+        score = dist * (1.6 - facing)                                       # nearer and better aligned wins
+        # Hull layers often lie on top of each other (the Stingray's red paint panels over its
+        # light metal ones); of the candidates about as near as the best, take the outermost,
+        # the one you see. Picking by distance alone flipped between them triangle by triangle.
+        best = np.min(score, axis=1, keepdims=True)
+        close = (score <= best * 1.5 + 0.05) & (facing > 0.6)
+        close[np.arange(len(idx)), np.argmin(score, axis=1)] = True
+        outward = np.einsum("ikj,ij->ik", self.pts[idx] - points[:, None, :], normals)
+        near = idx[np.arange(len(idx)), np.argmax(np.where(close, outward, -np.inf), axis=1)]
+        return self.color_of[near]
+
+    def choose_filaments(self, seen: np.ndarray, area: np.ndarray, colors: int) -> None:
+        """Reduce the source colors to `colors` filaments (k-means over the colors,
+        weighted by the printed area they cover), most used first."""
+        weight = np.bincount(seen, weights=area, minlength=len(self.colors))
+        uniq = self.colors
+        k = int(max(1, min(colors, int(np.count_nonzero(weight)))))
+        # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
+        rng = np.random.default_rng(1)
+        centers = [uniq[np.argmax(weight)]]
+        for _ in range(1, k):
+            d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
+            centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
+        centers = np.array(centers, float)
+        for _ in range(50):
+            lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
+            new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j])
+                            if weight[lab == j].sum() > 0 else centers[j] for j in range(k)])
+            if np.allclose(new, centers):
+                break
+            centers = new
+        lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
+        # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
+        # its dark secondary panels lie on top of each other, and as two filaments the wings
+        # came out blotched in both.
+        centers, lab, k = _merge_close_colors(centers, lab, weight, k)
+        order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
+        rank = np.empty(k, int)
+        rank[order] = np.arange(k)
+        self.slot = rank[lab]
+        self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
+
+    def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Filament index (0-based) of each point."""
+        return self.slot[self.nearest(points, normals)]
+
+
 def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[np.ndarray, list[str]]:
     """Paint the printed surface from the original model: each output triangle takes the
     color of the nearest original surface, and the colors are reduced to `colors`
-    filaments (k-means over the colors, weighted by the area they cover). Returns
-    (filament number 1..colors per face, filament colors as #RRGGBB, most used first)."""
-    from scipy.spatial import cKDTree
-    pts, nrm, cols = [], [], []
-    # the hull's inside faces and damage layers sit right behind the skin: leave them out
-    seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
-    # Sample every surface evenly by area, not at its triangles' centers: a big panel made
-    # of a few large triangles had almost no samples, so the dense small parts beside and
-    # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
-    rng = np.random.default_rng(7)
-    total_area = sum(float(m.area) for _, m in seen) or 1.0
-    budget = 4_000_000
-    for _, m in seen:
-        area = np.asarray(m.area_faces, float)
-        if not len(area) or area.sum() <= 0:
-            continue
-        k = int(max(8, round(budget * area.sum() / total_area)))
-        fi = rng.choice(len(area), size=k, p=area / area.sum())
-        tri = np.asarray(m.triangles)[fi]
-        u, v = rng.random(k), rng.random(k)
-        flip = u + v > 1
-        u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
-        c = tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0])
-        pts.append(c)
-        nrm.append(np.asarray(m.face_normals)[fi])
-        cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
-    pts, nrm, cols = np.vstack(pts), np.vstack(nrm), np.vstack(cols)
-    # Of the nearest original surfaces, take the closest one facing the same way: on a
-    # thin wing the panel on the far side is about as near, and would speckle the paint.
-    centers, normals = np.asarray(mesh.triangles_center), np.asarray(mesh.face_normals)
-    dist, idx = cKDTree(pts).query(centers, k=8, workers=-1)
-    facing = np.abs(np.einsum("ij,ikj->ik", normals, nrm[idx]))   # game panels face either way
-    score = dist * (1.6 - facing)                                  # nearer and better aligned wins
-    # Hull layers often lie on top of each other (the Stingray's red paint panels over its
-    # light metal ones); of the candidates about as near as the best, take the outermost,
-    # the one you see. Picking by distance alone flipped between them triangle by triangle.
-    best = np.min(score, axis=1, keepdims=True)
-    close = (score <= best * 1.5 + 0.05) & (facing > 0.6)
-    close[np.arange(len(idx)), np.argmin(score, axis=1)] = True
-    outward = np.einsum("ikj,ij->ik", pts[idx] - centers[:, None, :], normals)
-    near = idx[np.arange(len(idx)), np.argmax(np.where(close, outward, -np.inf), axis=1)]
-    face_rgb = cols[near]
-    area = np.asarray(mesh.area_faces)
-    uniq, inv = np.unique(face_rgb, axis=0, return_inverse=True)
-    inv = inv.ravel()
-    weight = np.bincount(inv, weights=area, minlength=len(uniq))
-    k = int(max(1, min(colors, len(uniq))))
-    # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
-    rng = np.random.default_rng(1)
-    centers = [uniq[np.argmax(weight)]]
-    for _ in range(1, k):
-        d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
-        centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
-    centers = np.array(centers, float)
-    for _ in range(50):
-        lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-        new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j]) if np.any(lab == j) else centers[j]
-                        for j in range(k)])
-        if np.allclose(new, centers):
-            break
-        centers = new
-    lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-    # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
-    # its dark secondary panels lie on top of each other, and as two filaments the wings
-    # came out blotched in both.
-    centers, lab, k = _merge_close_colors(centers, lab, weight, k)
-    order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
-    rank = np.empty(k, int)
-    rank[order] = np.arange(k)
-    faces = rank[lab[inv]] + 1
-    faces = _smooth_labels(mesh, faces, k)
-    hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
-    log(f"  painted in {k} color(s): {', '.join(hexes)}")
-    return faces.astype(np.int32), hexes
+    filaments. Returns (filament number 1..colors per face, filament colors as #RRGGBB,
+    most used first). paint_mesh cuts the triangles along the paint lines instead."""
+    sp = SurfacePaint(parts)
+    seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
+    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
+    faces = _smooth_labels(mesh, sp.slot[seen] + 1, len(sp.hexes))
+    log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
+    return faces.astype(np.int32), sp.hexes
+
+
+def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print):
+    """Paint the printed surface with crisp color lines: the triangles along each paint
+    line are refined and then cut exactly where the color changes, so the line runs
+    through the triangles instead of zigzagging along their edges. Returns (cut mesh,
+    filament number 1..colors per face, filament colors as #RRGGBB, most used first)."""
+    from .paintcut import cut_paint_lines
+    sp = SurfacePaint(parts)
+    seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
+    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
+    out, faces = cut_paint_lines(mesh, sp.filament, len(sp.hexes), log=log)
+    log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
+    return out, (faces + 1).astype(np.int32), sp.hexes
 
 
 # Filament colors closer than this (CIE76 delta E) are merged into one
@@ -1771,8 +1809,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         face_paint = {}
         if opts.paint_colors > 0 and fmt == "3mf":
             # before laying the bodies out: the model still sits where the original parts are
-            painted = paint_faces(mesh, parts, opts.paint_colors, log)
-            face_paint["model"] = painted[0]
+            mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log)
+            bodies[0] = ("model", mesh)
+            painted = (labels, hexes)
+            face_paint["model"] = labels
             if spec:
                 colors, part_slot = stand_filaments(opts, painted[1])
                 painted = (painted[0], colors)

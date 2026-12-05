@@ -413,6 +413,71 @@ def test_painted_faces_take_the_nearest_surfaces_color():
     assert np.all(faces[up] == red) and np.all(faces[down] != red)
 
 
+def _disc_on_slab():
+    """A grey slab with a round red panel lying on it, and a coarse remeshed print
+    around both (big triangles, like a decimated hull)."""
+    slab = trimesh.creation.box(extents=[100, 60, 5]); slab.metadata["rgb"] = (150, 150, 155)
+    disc = trimesh.creation.cylinder(radius=15, height=0.04, sections=256)
+    disc.apply_translation([-25, 0, 2.52]); disc.metadata["rgb"] = (160, 40, 30)
+    v, f = trimesh.remesh.subdivide_to_size(*_box_arrays([100.3, 60.3, 5.6]), max_edge=2.0)
+    hull = trimesh.Trimesh(v, f)
+    top = np.isclose(hull.vertices[:, 2], 2.8) & (np.abs(hull.vertices[:, :2]) < [50, 30]).all(axis=1)
+    hull.vertices[top, :2] += np.random.default_rng(0).uniform(-0.6, 0.6, (top.sum(), 2))
+    return [("slab", slab), ("disc", disc)], hull
+
+
+def _box_arrays(extents):
+    b = trimesh.creation.box(extents=extents)
+    return b.vertices, b.faces
+
+
+def _red_edge_radii(m, faces, red):
+    """Distance from the disc's center of every vertex on the red line, on the top."""
+    up = m.face_normals[:, 2] > 0.5
+    F, L = m.faces[up], faces[up]
+    e = np.sort(F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    u, inv = np.unique(e, axis=0, return_inverse=True)
+    inv, el = inv.ravel(), np.repeat(L, 3)
+    r_side, other = np.zeros(len(u), bool), np.zeros(len(u), bool)
+    r_side[inv[el == red]], other[inv[el != red]] = True, True
+    p = m.vertices[np.unique(u[r_side & other])][:, :2]
+    return np.hypot(p[:, 0] + 25, p[:, 1])
+
+
+def test_paint_lines_are_cut_smooth_through_the_triangles():
+    parts, hull = _disc_on_slab()
+    old, colors = printprep.paint_faces(hull, parts, 4, log=lambda *_: None)
+    cut, faces, colors2 = printprep.paint_mesh(hull, parts, 4, log=lambda *_: None)
+    assert colors2 == colors and len(faces) == len(cut.faces)
+    assert cut.is_watertight and cut.is_winding_consistent      # still prints as one closed body
+    assert abs(cut.volume - hull.volume) < 1e-6 * hull.volume   # cut, not reshaped
+    red = colors.index("#A0281E") + 1
+    before = _red_edge_radii(hull, old, red)
+    after = _red_edge_radii(cut, faces, red)
+    # whole triangles zigzag around the circle by a millimeter or more; the cut line is
+    # a clean circle within a fraction of a nozzle width
+    assert np.ptp(before) > 1.5
+    assert np.ptp(after) < 0.3 and abs(np.median(after) - 15) < 0.3
+
+
+def test_painted_3mf_export_cuts_the_paint_lines(tmp_path):
+    import zipfile
+    slab = trimesh.creation.box(extents=[10, 6, 0.5])
+    slab.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        name="grey", baseColorFactor=[80, 80, 85, 255]))
+    disc = trimesh.creation.cylinder(radius=1.5, height=0.01, sections=128)
+    disc.apply_translation([-2.5, 0, 0.255])
+    disc.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        name="red", baseColorFactor=[150, 10, 5, 255]))
+    path = tmp_path / "plate.glb"
+    trimesh.Scene({"slab": slab, "disc": disc}).export(path)
+    r = printprep.prepare(path, tmp_path / "plate", printprep.PrintOptions(
+        size_mm=60, voxel_mm=0.4, paint_colors=2, thicken=False), log=lambda *_: None)
+    assert len(r["colors"]) == 2 and r["watertight"]
+    model = zipfile.ZipFile(r["files"][0]).read("3D/3dmodel.model").decode()
+    assert 'p1="0"' in model and 'p1="1"' in model
+
+
 def test_bambu_3mf_carries_paint_and_filament_colors(tmp_path):
     import json as _json
     import zipfile
