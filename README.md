@@ -40,6 +40,8 @@ The pages down the left side are **Browse**, **Characters**, **Blender sandbox**
 
 Search for anything by name, filter by category, and click a result to load it in the 3D view. Vehicles that come with liveries get a **Paint** list: pick one and the viewer, and anything you export from there, shows it in that paint. Liveries come through whole: each panel takes the color the livery gives it, metallic paints look metallic, and camo and stripe patterns show on the hull. The first time you pick a paint on a vehicle the app reads its liveries from the game, which takes a few seconds. A few liveries that use unusual material setups aren't supported yet. Drag to orbit, scroll to zoom, double-click to reset the camera. **Preview** loads a quick, lighter version; **Full detail** loads the real thing with all its textures.
 
+Vehicles with guns, mining lasers or missile racks also get a **Weapon loadout** section. It has a list for each weapon on the vehicle, including the ones on gimbals and turrets, and each list offers every other item of the same type and size from the game. Swap one and the viewer shows it, and prints and exports use it too. **Back to the default loadout** puts the stock weapons back. The first swap of each weapon takes a few seconds while the app exports it.
+
 If you have more than one build of a game installed (a live build and a test build, say), switch between them with the box at the top. They're indexed separately, so they never get mixed up.
 
 For vehicles there are four switches in the panel on the right:
