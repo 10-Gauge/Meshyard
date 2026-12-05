@@ -215,13 +215,19 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     return tuple(int(round(v * 255)) for v in np.clip(srgb, 0, 1))
 
 
+# A printed point shows the outermost source surface it sits right over: sideways offset
+# within this of the least (mm, print scale), and no farther away than OVER_MAX_MM.
+OVER_TOLERANCE_MM = 0.02
+OVER_MAX_MM = 1.5
+
+
 class SurfacePaint:
     """The original model's paint as a dense cloud of surface samples, reduced to a few
     filament colors, that any point on the printed surface can be looked up in."""
 
     def __init__(self, parts, budget: int = 4_000_000):
         from scipy.spatial import cKDTree
-        pts, nrm, cols = [], [], []
+        pts, nrm, cols, fids, tris = [], [], [], [], []
         # the hull's inside faces and damage layers sit right behind the skin: leave them out
         seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
         # Sample every surface evenly by area, not at its triangles' centers: a big panel made
@@ -229,10 +235,12 @@ class SurfacePaint:
         # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
         rng = np.random.default_rng(7)
         total_area = sum(float(m.area) for _, m in seen) or 1.0
+        first = 0
         for _, m in seen:
             area = np.asarray(m.area_faces, float)
             if not len(area) or area.sum() <= 0:
                 continue
+            tris.append(np.asarray(m.triangles, float))
             k = int(max(8, round(budget * area.sum() / total_area)))
             fi = rng.choice(len(area), size=k, p=area / area.sum())
             tri = np.asarray(m.triangles)[fi]
@@ -242,32 +250,85 @@ class SurfacePaint:
             pts.append(tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0]))
             nrm.append(np.asarray(m.face_normals)[fi])
             cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
+            fids.append(fi + first)
+            first += len(area)
         self.pts, self.nrm = np.vstack(pts), np.vstack(nrm)
+        self.face_of = np.concatenate(fids)       # source triangle of each sample
+        self.tris = np.vstack(tris)
         self.colors, self.color_of = np.unique(np.vstack(cols), axis=0, return_inverse=True)
         self.color_of = self.color_of.ravel()
         self.tree = cKDTree(self.pts)
         self.slot = None      # filament index (0-based) of each distinct source color
         self.hexes: list[str] = []
 
-    def nearest(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
-        """Index of the source color seen at each point (one per row of points)."""
+    def nearest(self, points: np.ndarray, normals: np.ndarray, exact: bool = False) -> np.ndarray:
+        """Index of the source color seen at each point (one per row of points). With
+        exact, distances are measured to the source triangles themselves instead of to
+        the nearest samples, which puts paint lines exactly on the source part's edge
+        (sample spacing made them wander by half a millimeter or so)."""
         points, normals = np.asarray(points, float), np.asarray(normals, float)
         if not len(points):
             return np.zeros(0, int)
+        if exact:
+            step = 100_000
+            return np.concatenate([self._pick_exact(points[i:i + step], normals[i:i + step])
+                                   for i in range(0, len(points), step)])
+        dist, idx = self.tree.query(points, k=8, workers=-1)
+        near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
+        return self.color_of[idx[np.arange(len(idx)), near]]
+
+    def _pick_exact(self, points, normals, k: int = 16):
+        _, idx = self.tree.query(points, k=k, workers=-1)
+        faces = np.sort(self.face_of[idx], axis=1)              # candidate source triangles
+        dup = np.zeros(faces.shape, bool)
+        dup[:, 1:] = faces[:, 1:] == faces[:, :-1]
+        hit = trimesh.triangles.closest_point(self.tris[faces.ravel()], np.repeat(points, k, axis=0)).reshape(-1, k, 3)
+        dist = np.linalg.norm(hit - points[:, None, :], axis=2)
+        dist[dup] = np.inf
+        sample = self._sample_of_face(faces)
+        nrm = self.nrm[sample]
+        near = self._pick(points, normals, dist, hit, nrm)
+        # A point shows the outermost surface it lies right over: the closest point on that
+        # triangle is straight below it along the triangle's own normal (no sideways
+        # offset). Beside a panel's edge the offset grows, so the panel's paint stops
+        # exactly at its edge. Distances alone let two nearly touching layers trade places
+        # back and forth along the edge (the Stingray's cockpit trim came out ragged).
+        d = points[:, None, :] - hit
+        along = np.einsum("ikj,ikj->ik", d, nrm)
+        side = np.linalg.norm(d - along[..., None] * nrm, axis=2)
+        facing = np.abs(np.einsum("ij,ikj->ik", normals, nrm))
+        valid = (facing > 0.5) & np.isfinite(dist) & (dist < OVER_MAX_MM)
+        side = np.where(valid, side, np.inf)
+        # where no surface is right below (a rounded edge), the least sideways ones count
+        over = valid & (side <= side.min(axis=1, keepdims=True) + OVER_TOLERANCE_MM)
+        outward = np.einsum("ikj,ij->ik", hit - points[:, None, :], normals)
+        top = np.argmax(np.where(over, outward, -np.inf), axis=1)
+        near = np.where(over.any(axis=1), top, near)
+        return self.color_of[sample[np.arange(len(points)), near]]
+
+    def _sample_of_face(self, faces):
+        """A sample on each source triangle (they share the triangle's color and normal)."""
+        if not hasattr(self, "_one_sample"):
+            one = np.full(len(self.tris), -1, np.int64)
+            one[self.face_of[::-1]] = np.arange(len(self.face_of))[::-1]
+            self._one_sample = one
+        return self._one_sample[faces]
+
+    @staticmethod
+    def _pick(points, normals, dist, cand_pts, cand_nrm):
+        """Which of each point's candidate surfaces it shows (column index)."""
         # Of the nearest original surfaces, take the closest one facing the same way: on a
         # thin wing the panel on the far side is about as near, and would speckle the paint.
-        dist, idx = self.tree.query(points, k=8, workers=-1)
-        facing = np.abs(np.einsum("ij,ikj->ik", normals, self.nrm[idx]))   # game panels face either way
-        score = dist * (1.6 - facing)                                       # nearer and better aligned wins
+        facing = np.abs(np.einsum("ij,ikj->ik", normals, cand_nrm))   # game panels face either way
+        score = dist * (1.6 - facing)                                  # nearer and better aligned wins
         # Hull layers often lie on top of each other (the Stingray's red paint panels over its
         # light metal ones); of the candidates about as near as the best, take the outermost,
         # the one you see. Picking by distance alone flipped between them triangle by triangle.
         best = np.min(score, axis=1, keepdims=True)
         close = (score <= best * 1.5 + 0.05) & (facing > 0.6)
-        close[np.arange(len(idx)), np.argmin(score, axis=1)] = True
-        outward = np.einsum("ikj,ij->ik", self.pts[idx] - points[:, None, :], normals)
-        near = idx[np.arange(len(idx)), np.argmax(np.where(close, outward, -np.inf), axis=1)]
-        return self.color_of[near]
+        close[np.arange(len(dist)), np.argmin(score, axis=1)] = True
+        outward = np.einsum("ikj,ij->ik", cand_pts - points[:, None, :], normals)
+        return np.argmax(np.where(close, outward, -np.inf), axis=1)
 
     def choose_filaments(self, seen: np.ndarray, area: np.ndarray, colors: int) -> None:
         """Reduce the source colors to `colors` filaments (k-means over the colors,
@@ -301,8 +362,8 @@ class SurfacePaint:
         self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
 
     def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
-        """Filament index (0-based) of each point."""
-        return self.slot[self.nearest(points, normals)]
+        """Filament index (0-based) of each point, measured exactly."""
+        return self.slot[self.nearest(points, normals, exact=True)]
 
 
 def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[np.ndarray, list[str]]:

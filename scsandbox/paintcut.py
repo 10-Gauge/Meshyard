@@ -18,6 +18,9 @@ LINE_EDGE_MM = 0.25
 MAX_ROUNDS = 7
 # Steps of halving used to find where the color changes along an edge.
 SEARCH_STEPS = 7
+# Color islands smaller than this (mm^2) take the color around them: overlapping hull
+# layers poke through as dots too small to print cleanly.
+MIN_ISLAND_MM2 = 0.3
 # Rounds of easing the paint lines, and how strongly each spot keeps where it was found.
 EASE_ROUNDS = 12
 KEEP_FOUND = 0.35
@@ -88,6 +91,43 @@ def _clear_specks(edges: np.ndarray, labels: np.ndarray, k: int, passes: int = 3
         if not flip.any():
             break
         lab[flip] = best[flip]
+    return lab
+
+
+def _drop_islands(mesh: trimesh.Trimesh, labels: np.ndarray, min_area: float, passes: int = 3) -> np.ndarray:
+    """Patches of one color smaller than min_area take the color they share the most
+    edges with."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    adj = np.asarray(mesh.face_adjacency)
+    if not len(adj) or min_area <= 0:
+        return labels
+    lab = labels.copy()
+    area = np.asarray(mesh.area_faces)
+    n = len(lab)
+    for _ in range(passes):
+        same = lab[adj[:, 0]] == lab[adj[:, 1]]
+        a = adj[same]
+        g = sp.coo_matrix((np.ones(len(a)), (a[:, 0], a[:, 1])), shape=(n, n))
+        _, comp = connected_components(g, directed=False)
+        comp_area = np.bincount(comp, weights=area)
+        small = comp_area[comp] < min_area
+        if not small.any():
+            break
+        # vote over the edges leaving each small patch
+        cross = adj[~same]
+        k = int(lab.max()) + 1
+        votes = np.zeros((comp.max() + 1, k))
+        for x, y in ((0, 1), (1, 0)):
+            src = cross[:, x]
+            keep = small[src]
+            np.add.at(votes, (comp[src[keep]], lab[cross[keep, y]]), 1)
+        has = votes.sum(axis=1) > 0
+        new = np.argmax(votes, axis=1)
+        flip = small & has[comp]
+        if not flip.any():
+            break
+        lab[flip] = new[comp[flip]]
     return lab
 
 
@@ -185,5 +225,6 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     first = np.where(corner.any(axis=1), first, F0[parent, 0])
     faces_lab = lab[first]
     out = trimesh.Trimesh(V, F, process=False)
+    faces_lab = _drop_islands(out, faces_lab, MIN_ISLAND_MM2)
     log(f"  sharpened {len(crossing):,} paint line edges ({start:,} -> {len(F):,} triangles)")
     return out, faces_lab
