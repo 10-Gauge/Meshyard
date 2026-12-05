@@ -20,8 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import (blendertools, catalog, characters, config, exporters, gear, installs, logos, models, paints, printlog,
-               printprep, rig, sandbox, tools)
+from . import (blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
+               printlog, printprep, rig, sandbox, tools)
 
 WEB = Path(__file__).parent / "web"
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -100,15 +100,18 @@ class App:
         return self.submit(f"Index {inst.channel} {inst.version}", fn)
 
     def job_model(self, channel: str, asset_id: int, variant: str, spawn: bool, gear_up: bool = False,
-                  weapons: str | None = None, vtol: bool = False, flight: bool = False, paint: str = ""):
+                  weapons: str | None = None, vtol: bool = False, flight: bool = False, paint: str = "",
+                  picks: dict | None = None):
         inst = self.install(channel)
         asset = catalog.get(self.con(inst), asset_id)
         if not asset:
             raise LookupError("asset not found")
+        picks = loadout.check(inst, asset, picks) if variant != "animated" else {}
 
         def fn(log):
             if (gear_up or weapons or vtol or flight or _shape_pending(inst, asset, self.settings)) and variant != "animated":
                 glb = _posed(inst, self.settings, asset, variant, gear_up, weapons, log, vtol, flight)
+                glb = loadout.loadout_glb(inst, self.settings, asset, glb, variant, picks, log)
                 glb = paints.painted_glb(inst, self.settings, asset, glb, paint, log)
                 if spawn:
                     sandbox.add(asset["record"], asset["name"], glb, inst.channel, inst.build_id)
@@ -123,6 +126,7 @@ class App:
                     log("queued for the Blender sandbox")
                 return {"url": None, "path": str(pkg)}
             glb = models.glb_for(inst, self.settings, asset, variant, log=log)
+            glb = loadout.loadout_glb(inst, self.settings, asset, glb, variant, picks, log)
             glb = paints.painted_glb(inst, self.settings, asset, glb, paint, log)
             if spawn:
                 sandbox.add(asset["record"], asset["name"], glb, inst.channel, inst.build_id)
@@ -218,7 +222,11 @@ class App:
         else:
             shaped = lambda variant, log: models.glb_for(inst, self.settings, asset, variant, log=log)  # noqa: E731
         paint = str(b.get("paint") or "")  # the livery picked in the viewer (painted 3MF prints, exports)
-        getter = lambda variant, log: paints.painted_glb(inst, self.settings, asset, shaped(variant, log), paint, log)  # noqa: E731
+        picks = loadout.check(inst, asset, _picks(b))  # weapons swapped in the viewer
+
+        def getter(variant, log):
+            glb = loadout.loadout_glb(inst, self.settings, asset, shaped(variant, log), variant, picks, log)
+            return paints.painted_glb(inst, self.settings, asset, glb, paint, log)
         return asset["name"], getter, False, asset.get("manufacturer") or ""
 
     def job_print(self, channel: str, b: dict, opts: dict):
@@ -359,6 +367,12 @@ def _shape_pending(inst, asset, settings) -> bool:
         return True
     unknown = gear.landed_unknown(inst, asset) or not gear._shape_known(inst, asset, "closed")
     return unknown and gear.blender_available(settings)
+
+
+def _picks(b: dict) -> dict:
+    """Weapon swaps the page sent: {slot id: item record}."""
+    lo = b.get("loadout")
+    return {str(k): str(v) for k, v in lo.items() if v} if isinstance(lo, dict) else {}
 
 
 def _weapons(b: dict) -> str | None:
@@ -533,6 +547,13 @@ def make_handler(app: App):
                     if not a:
                         return self.json({"error": "not found"}, 404)
                     return self.json({"items": paints.ship_paints(inst, app.settings, a, log=lambda *_: None)})
+                m = re.fullmatch(r"/api/assets/(\d+)/loadout", p)
+                if m:  # the weapon slots and what fits each
+                    inst = app.install(q.get("channel"))
+                    a = catalog.get(app.con(inst), int(m.group(1)))
+                    if not a:
+                        return self.json({"error": "not found"}, 404)
+                    return self.json({"slots": loadout.slots(inst, a) if a.get("kind") == "entity" else []})
                 m = re.fullmatch(r"/api/jobs/(\w+)", p)
                 if m:
                     job = app.jobs.get(m.group(1))
@@ -570,7 +591,7 @@ def make_handler(app: App):
                                                            b.get("variant", "preview"), bool(b.get("spawn")),
                                                            gear_up=b.get("gear") == "up", weapons=_weapons(b),
                                                            vtol=bool(b.get("vtol")), flight=bool(b.get("flight")),
-                                                           paint=str(b.get("paint") or ""))})
+                                                           paint=str(b.get("paint") or ""), picks=_picks(b))})
                 if p == "/api/character/build":
                     return self.json({"job": app.job_character(b.get("channel"), b)})
                 if p == "/api/print":
