@@ -70,6 +70,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 drop_empty_meshes(out, log)
                 fix_borrowed_meshes(out, log)
                 fix_item_meshes(out, log)
+                fix_metal_base_color(out, log)
             return out
         errors = []
         # this model's files under the old tags (with their paints and poses) are stale now
@@ -101,6 +102,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     drop_empty_meshes(out, log)
                     fix_borrowed_meshes(out, log)
                     fix_item_meshes(out, log)
+                    fix_metal_base_color(out, log)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
@@ -386,6 +388,49 @@ def _edit_glb_json(glb: Path, edit) -> bool:
             shutil.copyfileobj(f, w, 16 * 1024 * 1024)
     tmp.replace(glb)
     return True
+
+
+def _metal_layers_only(mat: dict) -> bool:
+    """Whether every layer of a material is bare metal (no diffuse, a bright spec)."""
+    layers = (((mat.get("extras") or {}).get("semantic") or {}).get("layer_manifest")) or []
+    if not layers:
+        return False
+    for lm in layers:
+        snap = lm.get("layer_snapshot") or {}
+        try:
+            diffuse = max(float(v) for v in (snap.get("diffuse") or [1.0])[:3])
+            spec = max(float(v) for v in (snap.get("specular") or [0.0])[:3])
+        except (TypeError, ValueError):
+            return False
+        if diffuse > 0.02 or spec < 0.2:
+            return False
+    return True
+
+
+def fix_metal_base_color(glb: Path, log=print) -> int:
+    """Take the diffuse picture off bare metal. A metal layer has no diffuse color in the
+    game (its color is its spec), so its diffuse map barely shows there, but the export
+    bakes it into the base color: the Alpha Wolf's gunmetal came out with its grease
+    texture as hard black blotches. Returns materials fixed."""
+    fixed = 0
+
+    def edit(doc) -> bool:
+        nonlocal fixed
+        for m in doc.get("materials", []):
+            pbr = m.get("pbrMetallicRoughness") or {}
+            if "baseColorTexture" in pbr and _metal_layers_only(m):
+                del pbr["baseColorTexture"]
+                fixed += 1
+        return fixed > 0
+
+    try:
+        _edit_glb_json(glb, edit)
+    except OSError:  # open elsewhere; fixed on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    if fixed:
+        log(f"took the baked diffuse off {fixed} bare metal material(s)")
+    return fixed
 
 
 def drop_empty_meshes(glb: Path, log=print) -> int:

@@ -242,3 +242,46 @@ def test_parts_on_hardpoints_get_their_own_copy_of_hull_materials():
     moved = doc["meshes"][1]["primitives"][0]["material"]
     assert moved in copies and doc["materials"][moved]["name"].endswith("_mounted")
     assert doc["meshes"][1]["primitives"][1]["material"] == 1          # its own material stays
+
+
+def _png_doc(pixels):
+    import io
+
+    import numpy as np
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(np.asarray(pixels, np.uint8)).save(buf, "PNG")
+    data = buf.getvalue()
+    doc = {"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}],
+           "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(data)}]}
+    return doc, data
+
+
+def test_near_black_texture_with_few_shades_goes_plain_instead_of_blotchy():
+    import numpy as np
+    px = np.zeros((32, 32, 3))
+    px[8:16, 8:16] = 2           # grease spots one or two shades off black
+    doc, bin_ = _png_doc(px)
+    pbr = {"baseColorTexture": {"index": 0}}
+    paints._neutral_base_texture(doc, bin_, pbr, {})
+    assert "baseColorTexture" not in pbr
+
+
+def test_dark_texture_with_real_detail_is_lifted():
+    import numpy as np
+    px = np.tile(np.linspace(0, 60, 32)[None, :, None], (32, 1, 3))   # a smooth dark gradient
+    doc, bin_ = _png_doc(px)
+    pbr = {"baseColorTexture": {"index": 0}}
+    paints._neutral_base_texture(doc, bin_, pbr, {})
+    assert pbr["baseColorTexture"]["index"] == 1                       # a lifted copy
+
+
+def test_bare_metal_loses_its_baked_diffuse_picture():
+    pal = _pal([255, 255, 255], [0, 0, 0], [0, 0, 0])
+    metal = {"layer_manifest": [{"layer_snapshot": {"diffuse": [0, 0, 0], "specular": [0.25] * 3, "metallic": 1.0}}]}
+    doc = {"materials": [{"name": "krig_wolf_mtl_metal_tilable_brown_086", "extras": {"source_name": "metal_tilable_brown"},
+                          "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1], "baseColorTexture": {"index": 0}}}]}
+    paints.repaint(doc, b"", pal, pal, ("krig_wolf", {"metal_tilable_brown": metal}, None))
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    assert "baseColorTexture" not in pbr
+    assert pbr["baseColorFactor"][:3] == [0.25] * 3 and pbr["metallicFactor"] == 1.0
