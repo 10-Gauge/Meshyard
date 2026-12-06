@@ -634,3 +634,47 @@ def test_colors_nobody_can_tell_apart_share_a_filament():
     assert k == 2 and list(lab2) == [0, 0, 1]
     assert round(c[0][0]) == round((64 * 3 + 42) / 4)    # area-weighted mix
     assert list(c[1]) == [191, 13, 13]                   # red stays its own
+
+
+def test_plate_text_and_logo_never_go_below_what_the_nozzle_prints(tmp_path):
+    """A small ship's plate grows instead of shrinking its lettering: both lines keep
+    strokes at least min_stroke wide, whatever the model's size."""
+    from PIL import Image, ImageDraw
+    from scipy import ndimage
+    logo = tmp_path / "badge.png"
+    im = Image.new("L", (400, 360), 0)
+    d = ImageDraw.Draw(im)
+    d.polygon([(0, 0), (399, 0), (200, 359)], outline=255, width=6)   # hairline outline
+    for x in range(120, 280, 12):
+        d.line([(x, 60), (x, 62)], fill=255, width=3)                   # specks of tiny lettering
+    im.save(logo)
+    widths = {}
+    for w, dpt in ((90, 40), (300, 200)):
+        s = printprep.StandSpec(0, 0, 10, 4, 2, 5, 30)
+        printprep._plan_rect(s, w, dpt, "L-22 Alpha Wolf", "1:100", str(logo), nozzle_mm=0.4)
+        a, px_mm, _, _, lab = printprep._plate_text(s)
+        for k in (2, 3):
+            line = lab == k
+            # the widest inscribed stroke along each line: twice the distance transform's max per column
+            dist = ndimage.distance_transform_edt(line)
+            stems = 2 * dist.max(axis=0)[line.any(axis=0)] / px_mm
+            assert np.percentile(stems, 90) >= s.min_stroke * 0.9, (w, k)
+        logo_px = lab == 1
+        assert logo_px.any()
+        # the outline survives, at least min_stroke wide; the specks inside it are gone
+        n = ndimage.label(logo_px)[1]
+        assert n <= 2
+        widths[w] = s.base_t
+    assert widths[90] >= (printprep.PLATE_LOGO_MIN_MM + 2 * printprep.PLATE_MARGIN_V) * 0.8
+
+
+def test_simplify_mask_thickens_long_lines_and_opens_hairline_gaps():
+    a = np.zeros((200, 200), bool)
+    a[20:180, 20:23] = True                  # a 3 px line, 160 px long
+    a[185:189, 100:104] = True               # a 4 px speck
+    a[40:160, 60:180] = True                 # a block split by a 2 px gap
+    a[40:160, 119:121] = False
+    out = printprep.simplify_mask(a, 12)
+    assert out[100, 15:30].sum() >= 10       # the line is now about 12 px wide
+    assert not out[180:195, 95:110].any()    # the speck went
+    assert not out[100, 116:124].all()       # the gap stayed open
