@@ -27,10 +27,12 @@ VARIANTS = {
 # Cache file tag per variant; bump when a variant's export settings change.
 # The -e tags: models cached before the part repairs matched by item could keep a part
 # without its mesh (the Idris's remote turret bodies) or with another item's.
-FILE_TAG = {"print": "print-e",     # exported with material names
-            "full": "full-e",
-            "preview": "preview-e"}  # LOD 1, eighth-size textures, no lights
-OLD_TAGS = {"print": ("print-m",), "full": ("full",), "preview": ("preview-d",)}
+# The -f tags: models from before the color variants (a gun's red or chrome version)
+# were exported with their base model's paint, and some guns' parts out of place.
+FILE_TAG = {"print": "print-f",     # exported with material names
+            "full": "full-f",
+            "preview": "preview-f"}  # LOD 1, eighth-size textures, no lights
+OLD_TAGS = {"print": ("print-m", "print-e"), "full": ("full", "full-e"), "preview": ("preview-d", "preview-e")}
 # Past this the viewer model is exported again lighter (LOD 2, sixteenth-size textures).
 PREVIEW_MAX_BYTES = 250 * 2**20
 _locks: dict[str, threading.Lock] = {}
@@ -82,13 +84,14 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     pass  # open in the viewer; it goes next time
         if asset["kind"] == "entity":
             command, lod = VARIANTS[variant]
+            tag = own_geometry_tag(_record(install, asset))
             try:
-                tools.run(settings, command, install, name=asset["record"], out=str(out), lod=lod)
+                export_entity(settings, command, install, asset, out, lod, tag, log)
                 if variant == "preview" and out.exists() and out.stat().st_size > PREVIEW_MAX_BYTES:
                     # capital ships (Idris, Javelin) at this detail are too heavy for the
                     # viewer: use the distance mesh and smaller textures ("Full detail" has all)
                     log("large ship: using a lighter viewer model")
-                    tools.run(settings, "export_entity_preview_light", install, name=asset["record"], out=str(out), lod="2")
+                    export_entity(settings, "export_entity_preview_light", install, asset, out, "2", tag, log)
                 if out.exists() and "fps_weapons" in (asset.get("subcategory") or ""):
                     complete_weapon(out, install, settings, asset, log)
                 if out.exists():
@@ -133,11 +136,79 @@ def package_for(install: Install, settings: dict, asset: dict, lod: str = "1", l
         if found:
             return found[0]
         log("exporting animated package (geometry, textures and animation clips)")
-        tools.run(settings, "export_entity_animated", install, name=asset["record"], out=str(out), lod=lod)
+        export_entity(settings, "export_entity_animated", install, asset, out, lod,
+                      own_geometry_tag(_record(install, asset)), log)
         found = sorted(out.glob("Packages/**/scene.json"))
         if not found:
             raise tools.ToolError(f"StarBreaker wrote no scene.json under {out}")
         return found[0]
+
+
+def _record(install: Install, asset: dict) -> dict | None:
+    rel = asset.get("record_path") or ""
+    p = catalog.build_dir(install) / "records" / rel
+    if not rel or not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _tag_key(tag: str) -> str:
+    return " ".join(t.lower() for t in re.split(r"[^A-Za-z0-9]+", tag or "") if t)
+
+
+def own_geometry_tag(record: object) -> str | None:
+    """The SubGeometry tag an item record picks for itself, as the record spells it, or None.
+
+    Color versions of a gun (the ParaMed's Oxide, Xanthic and chrome Amalgam) are copies
+    of the base record whose weapon component names a tag ("red01"). The game builds the
+    item from the SubGeometry entry with that tag, which brings its own material and
+    paint colors; without it the export is the base model's."""
+    if not isinstance(record, dict):
+        return None
+    wanted: list[str] = []
+    variants: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            t = o.get("geometryTags")
+            if isinstance(t, str) and t.strip():
+                wanted.append(t)
+            if o.get("_Type_") == "SGeometryResourceParams":
+                for s in (o.get("Geometry") or {}).get("SubGeometry") or []:
+                    if isinstance(s, dict) and (s.get("Tags") or "").strip():
+                        variants.append(s["Tags"])
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(record.get("_RecordValue_", record))
+    for w in wanted:
+        for v in variants:
+            if _tag_key(v) == _tag_key(w):
+                return v
+    return None
+
+
+def export_entity(settings: dict, command: str, install: Install, asset: dict, out: Path, lod: str,
+                  tag: str | None = None, log=print) -> None:
+    """Run a StarBreaker entity export, built from the item's own color version when it
+    names one. StarBreaker before 0.4.0 has no --geometry-tag: export the base model then."""
+    if tag:
+        try:
+            tools.run(settings, command, install, name=asset["record"], out=str(out), lod=lod,
+                      extra=["--geometry-tag", tag])
+            return
+        except tools.ToolError as e:
+            if "geometry-tag" not in str(e) and "geometry_tag" not in str(e):
+                raise
+            log("this StarBreaker can't pick color versions (update the tools): using the base model's paint")
+    tools.run(settings, command, install, name=asset["record"], out=str(out), lod=lod)
 
 
 def _helper_points(scene) -> dict:
