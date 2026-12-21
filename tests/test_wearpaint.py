@@ -60,8 +60,11 @@ def _colors(glb, doc, bin_):
 
 def test_each_triangle_takes_the_layer_the_blend_map_puts_there(tmp_path):
     glb, doc, bin_ = _doc(tmp_path, JACKET)
+    doc["materials"][0]["occlusionTexture"] = {"index": 0}      # the export puts the wear mask here
     bin_, n = wearpaint.paint_doc(doc, bin_, _mask)
     assert n == 1
+    used = {p["material"] for me in doc["meshes"] for p in me["primitives"]}
+    assert not any("occlusionTexture" in doc["materials"][i] for i in used)
     got = _colors(glb, doc, bin_)
     want = [(.55, .57, .57), (.01, .01, .01), (.02, .03, .02), (.03, .07, .06)]
     for i, c in enumerate(want):

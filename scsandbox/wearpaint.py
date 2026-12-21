@@ -153,6 +153,7 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None) 
             pbr["baseColorFactor"] = [*color, alpha]
             pbr["metallicFactor"] = 1.0 if metal else 0.0
             pbr.pop("baseColorTexture", None)   # the first layer's, tinted
+            m.pop("occlusionTexture", None)     # the wear mask, which isn't shading
             made[key] = len(mats)
             mats.append(m)
         return made[key]
