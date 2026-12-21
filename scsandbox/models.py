@@ -1481,7 +1481,7 @@ def unbake_wear(doc: dict, image) -> int:
         except (KeyError, IndexError, TypeError):
             return None
 
-    found = []   # (material, mask image, paint level, fit)
+    found = []   # (material, mask image, paint level, fit, layers)
     for m in doc.get("materials", []):
         ex, pbr = m.get("extras") or {}, m.get("pbrMetallicRoughness") or {}
         layers = ex.get("layers") or []
@@ -1494,10 +1494,10 @@ def unbake_wear(doc: dict, image) -> int:
             continue
         level = _paint_level(fit[0], layers[0].get("tint_color") or [1.0, 1.0, 1.0])
         if level is not None:
-            found.append((m, mask, level, fit[2]))
-    wear_masks = {mask for _, mask, _, share in found if share >= WEAR_FIT}
+            found.append((m, mask, level, fit[2], layers))
+    wear_masks = {mask for _, mask, _, share, _ in found if share >= WEAR_FIT}
     changed = 0
-    for m, mask, level, share in found:
+    for m, mask, level, share, layers in found:
         if mask not in wear_masks or share < WEAR_FIT_KNOWN:
             continue
         pbr = m["pbrMetallicRoughness"]
@@ -1505,6 +1505,12 @@ def unbake_wear(doc: dict, image) -> int:
         k = _srgb_to_linear(level)
         pbr["baseColorFactor"] = [*(float(c) * k for c in base[:3]), base[3] if len(base) > 3 else 1.0]
         del pbr["baseColorTexture"], m["occlusionTexture"]
+        # what's left is the base layer, and paint isn't metal: StarBreaker 0.4 marks every
+        # material with a white specular color fully metallic, which turned the white
+        # Colossus gray ("synthetic/painted_metal_02" under "metal/weapon_bare_01" wear)
+        path = str(layers[0].get("path") or "").replace("\\", "/").lower()
+        if path and "/metal/" not in "/" + path and "metallicRoughnessTexture" not in pbr:
+            pbr["metallicFactor"] = 0.0
         changed += 1
     return changed
 

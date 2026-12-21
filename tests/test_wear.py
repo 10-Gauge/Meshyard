@@ -22,12 +22,14 @@ def _mask():
     return np.repeat(m[..., None], 3, 2)
 
 
-def _material(tint, color, mask, **extras):
+def _material(tint, color, mask, base="synthetic/painted_metal_02", **extras):
     return {"name": "panel",
-            "extras": {"layers": [{"path": "painted_metal.mtl", "tint_color": tint},
-                                  {"path": "weapon_bare.mtl", "tint_color": [WEAR] * 3}], **extras},
+            "extras": {"layers": [{"path": f"materials/layers/{base}.mtl", "tint_color": tint},
+                                  {"path": "materials/layers/metal/weapon_bare_01.mtl", "tint_color": [WEAR] * 3}],
+                       **extras},
             "occlusionTexture": {"index": mask},
-            "pbrMetallicRoughness": {"baseColorFactor": [*tint, 1.0], "baseColorTexture": {"index": color}}}
+            "pbrMetallicRoughness": {"baseColorFactor": [*tint, 1.0], "baseColorTexture": {"index": color},
+                                     "metallicFactor": 1.0}}
 
 
 def _glb(path, images, materials):
@@ -50,11 +52,13 @@ def _materials(path):
 def test_baked_wear_comes_off_and_the_paint_color_stays(tmp_path):
     mask, white, red = _mask(), [TINT] * 3, [0.55, 0.0, 0.0]
     glb = _glb(tmp_path / "bomb.glb", [_baked(white, mask), _baked(red, mask), mask],
-               [_material(white, 0, 2), _material(red, 1, 2)])
-    assert models.clean_wear(glb, log=lambda *_: None) == 2
+               [_material(white, 0, 2), _material(red, 1, 2), _material(white, 0, 2, base="metal/aluminum_polished_01")])
+    assert models.clean_wear(glb, log=lambda *_: None) == 3
     k = models._srgb_to_linear(TEXTURE)
-    for m, tint in zip(_materials(glb), (white, red)):
+    # StarBreaker 0.4 marks them all metallic: the paint left behind isn't, bare metal is
+    for m, tint, metal in zip(_materials(glb), (white, red, white), (0.0, 0.0, 1.0)):
         assert "occlusionTexture" not in m and "baseColorTexture" not in m["pbrMetallicRoughness"]
+        assert m["pbrMetallicRoughness"]["metallicFactor"] == metal
         assert m["pbrMetallicRoughness"]["baseColorFactor"] == pytest.approx([*(c * k for c in tint), 1.0], abs=0.01)
     stamp = glb.stat().st_mtime_ns
     assert models.clean_wear(glb, log=lambda *_: None) == 0   # once per model
