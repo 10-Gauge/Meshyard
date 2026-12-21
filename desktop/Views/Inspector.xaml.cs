@@ -187,6 +187,8 @@ public sealed partial class Inspector : UserControl
         WeaponsRow.Visibility = GearRow.Visibility;
         VtolRow.Visibility = GearRow.Visibility;
         FlightRow.Visibility = GearRow.Visibility;
+        // bombs and missiles can open their stabilizer fins
+        FinsRow.Visibility = t.Asset != null && IsOrdnance(t.Asset) ? Visibility.Visible : Visibility.Collapsed;
         PrintResult.IsOpen = false;
         ExportResult.IsOpen = false;
         PlateText.Text = t.Name;
@@ -341,6 +343,14 @@ public sealed partial class Inspector : UserControl
     bool WeaponsOut => WeaponsSwitch.IsOn && WeaponsRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
     bool VtolOn => VtolSwitch.IsOn && VtolRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
     bool FlightOn => FlightSwitch.IsOn && FlightRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
+    bool FinsOut => FinsSwitch.IsOn && FinsRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
+
+    // bombs, missiles and torpedoes: the game files them under ships/weapons/missiles
+    // ("BOMB_S10_FSKI_Colossus", "MISL_S03_...", "TORP_S10_...")
+    static bool IsOrdnance(AssetItem a) =>
+        a.Category == "scitem" && (a.Subcategory.Contains("weapons/missiles", StringComparison.OrdinalIgnoreCase)
+            || System.Text.RegularExpressions.Regex.IsMatch(a.Record, "^(bomb|misl|missile|torp|torpedo)_",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase));
 
     void Gear_Toggled(object sender, RoutedEventArgs e)
     {
@@ -360,13 +370,14 @@ public sealed partial class Inspector : UserControl
         var weaponsOut = WeaponsOut && variant != "animated";
         var vtol = VtolOn && variant != "animated";
         var flight = FlightOn && variant != "animated";
+        var fins = FinsOut && variant != "animated";
         if (!spawn)
         {
             _variant = variant;
-            await s.Viewer.Clear(gearUp || weaponsOut || vtol || flight
+            await s.Viewer.Clear(gearUp || weaponsOut || vtol || flight || fins
                 ? (gearUp ? "Retracting the landing gear" : weaponsOut ? "Deploying the weapons"
-                   : vtol ? "Swinging the thrusters into VTOL mode" : "Opening the flaps")
-                  + "… the first time for each ship takes a little longer."
+                   : vtol ? "Swinging the thrusters into VTOL mode" : flight ? "Opening the flaps" : "Opening the stabilizers")
+                  + "… the first time for each model takes a little longer."
                 : "Exporting the model… big ships can take a minute or two the first time.");
         }
         try
@@ -375,6 +386,7 @@ public sealed partial class Inspector : UserControl
             {
                 ["channel"] = s.Channel, ["id"] = t.Asset.Id, ["variant"] = variant, ["spawn"] = spawn,
                 ["gear"] = gearUp ? "up" : "down", ["weapons"] = weaponsOut ? "out" : "", ["vtol"] = vtol, ["flight"] = flight,
+                ["fins"] = fins,
                 ["paint"] = variant == "animated" ? "" : PaintId,
                 ["loadout"] = variant == "animated" ? new JsonObject() : LoadoutPicks(),
             });
@@ -424,6 +436,16 @@ public sealed partial class Inspector : UserControl
                 _main!.ShowError("This ship has no flight mode flaps", LastLines(e.Message));
                 _settingGear = true;
                 FlightSwitch.IsOn = false;
+                _settingGear = false;
+                if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
+                return;
+            }
+            if (fins && e.Message.Contains("stabilizers that open", StringComparison.Ordinal))
+            {
+                // not every bomb or missile opens fins: say so, and show it as exported
+                _main!.ShowError("These stabilizers don't open", LastLines(e.Message));
+                _settingGear = true;
+                FinsSwitch.IsOn = false;
                 _settingGear = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
@@ -657,6 +679,7 @@ public sealed partial class Inspector : UserControl
         if (WeaponsOut) body["weapons"] = "out";
         if (VtolOn) body["vtol"] = true;
         if (FlightOn) body["flight"] = true;
+        if (FinsOut) body["fins"] = true;
         if (PaintId is { Length: > 0 } paint) body["paint"] = paint;
         if (LoadoutPicks() is { Count: > 0 } picks) body["loadout"] = picks;
         return body;
