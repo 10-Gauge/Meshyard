@@ -243,3 +243,17 @@ def test_stabilizers_out_poses_a_bomb_without_ship_shapes(tmp_path, monkeypatch)
     assert abs(sc.graph.get("anim_cannon_left")[0][1, 3] - 1) < 1e-6   # the fin swung out
     assert "Ship_LandingGear_Front_Anim" in sc.graph.nodes_geometry
     assert gear.posed_glb(None, {}, bomb, "preview") == glb   # stabilizers in: the export as is
+
+
+def test_stabilizers_out_keeps_covers_and_doors_shut():
+    """The Colossus's deploy clip also slides its side doors back, opening the nose. With
+    the stabilizers out only the fins and the tail they hang from move; covers, doors and
+    hatches (by name or source node) stay as exported."""
+    mv = {"bind": np.eye(4).tolist(), "posed": np.eye(4).tolist()}
+    objects = {n: dict(mv) for n in ("Body_mesh_1_back_body", "Body_mesh_2_right_door", "left_door_mesh",
+                                     "grid_top_mesh", "fine_01_mesh", "nose_cover", "tail_mesh_2_tail_anim",
+                                     "bigwing_01_mesh", "rear_fin_06_mesh", "Hatch.001", "part_7")}
+    objects["part_7"] = dict(mv, source="Bay_Panel_Left")
+    kept = gear.shut_covers(objects)
+    assert set(objects) - set(kept) == {"Body_mesh_2_right_door", "left_door_mesh", "nose_cover", "Hatch.001", "part_7"}
+    assert {"grid_top_mesh", "bigwing_01_mesh", "rear_fin_06_mesh", "Body_mesh_1_back_body"} <= set(kept)

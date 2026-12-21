@@ -34,7 +34,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 20
+POSE_VERSION = 21
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -49,6 +49,18 @@ SCRIPT = Path(__file__).parent / "blender" / "gear_pose.py"
 # "..._LandingGear_BackLeft_Anim"), not the ship's own gear doors or mount points
 GEAR_ITEM = re.compile(r"(?i)landing_?gear.*(\.cdf|\.cga|\.chr|_anim)$")
 GEAR_MOUNT = re.compile(r"(?i)^(hardpoint|helper)_|anchor|door")
+# covers, doors and hatches a bomb's or missile's deploy clip also opens (the Colossus
+# slides its side doors back as the fins swing out): they stay shut with the stabilizers
+# out, so the model shows the item in flight and prints as one closed shell
+COVER = re.compile(r"(?i)(?:^|[^a-z])(doors?|covers?|hatch(?:es)?|panels?|lids?|shutters?)(?:$|[^a-z])")
+
+
+def shut_covers(objects: dict) -> dict:
+    """The moved parts of a stabilizers pose without its covers, doors and hatches (by
+    the part's own name or its source node's); the fins and the tail they hang from keep
+    their posed place."""
+    return {n: o for n, o in objects.items()
+            if not (COVER.search(n) or COVER.search(str((o or {}).get("source") or "")))}
 
 
 class NoPose(Exception):
@@ -118,6 +130,10 @@ def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str
         result = json.loads(raw.read_text(encoding="utf-8"))
     if result.get("error"):
         raise tools.ToolError(f"The StarBreaker add-on couldn't pose the {what}:\n" + result["error"][-1500:])
+    if kind == "fins" and result.get("objects"):
+        kept = shut_covers(result["objects"])
+        result["covers_kept_shut"] = sorted(set(result["objects"]) - set(kept))
+        result["objects"] = kept
     data = {"version": POSE_VERSION, "clips": result.get("clips", []), "blender": result}
     if not result.get("objects"):
         data["reason"] = (f"this ship has no {what} animation" if not result.get("clips")
