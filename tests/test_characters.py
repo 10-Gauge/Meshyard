@@ -85,6 +85,7 @@ def test_figure_wears_the_items_own_colors(monkeypatch, tmp_path):
     monkeypatch.setattr(characters, "export_worn", export_worn)
     monkeypatch.setattr(catalog, "get", lambda con, aid: item)
     monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    monkeypatch.setattr(models, "_record", lambda install, asset: None)
     monkeypatch.setitem(characters.BODIES["male"], "body", "Objects/Characters/Human/male_v7/body/m_body.skin")
     out, _ = characters.build(None, {}, None, "male", {"arms": 7}, None, log=lambda *_: None)
     sc = trimesh.load(str(out), force="scene")
@@ -115,3 +116,16 @@ def test_points_no_face_uses_dont_stop_the_match(tmp_path):
     assert len(match) == 2
     for p, nn in match:
         assert used[nn].all() and np.allclose(rest[nn], p.vertices, atol=1e-5)
+
+
+def test_alternate_meshes_of_an_item_are_not_worn_together():
+    from scsandbox import models
+    def node(tags, path, sub=()):
+        return {"_Type_": "SGeometryNodeParams", "Tags": tags, "Geometry": {"Geometry": {"path": path}},
+                "SubGeometry": list(sub)}
+    rec = {"_RecordValue_": {"Components": [{"_Type_": "SGeometryResourceParams", "Geometry": node("", "", [
+        node("Female", "Hair\\sc\\female\\f_hair_91.skin", [node("hatHair", "Hair/sc/female/f_hair_91_casual.skin")]),
+        node("Male", "Hair/sc/male/m_hair_91.skin")])}]}}
+    assert models.worn_main_skins(rec, "female") == ["Hair/sc/female/f_hair_91.skin"]
+    assert models.worn_main_skins(rec, "male") == ["Hair/sc/male/m_hair_91.skin"]
+    assert models.worn_main_skins(None, "male") == []

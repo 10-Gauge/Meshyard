@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import catalog, models, tools
+from . import catalog, models, tools, wearpaint
 from .installs import Install
 
 BODIES = {
@@ -400,6 +400,8 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         skins = worn_skins(a, body)
         if not skins:
             raise LookupError(f"{a['name']} has no worn mesh for the {body} body")
+        main = {p.lower() for p in models.worn_main_skins(models._record(install, a), body)}
+        skins = [k for k in skins if k.lower() in main] or skins   # not its hat-hair and other alternates
         labels.append(a["name"])
         worn_items[f"{slot}_{a['record']}"] = a
         pieces += [(f"{slot}_{a['record']}", s) for s in skins]
@@ -448,7 +450,9 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         if label in painted:
             continue
         m.apply_transform(turn)
-        scene.add_geometry(m, node_name=label, geom_name=label)
+        # an item can have several meshes: a name used twice would replace the first one
+        name_ = label if label not in scene.geometry else f"{label}_{added}"
+        scene.add_geometry(m, node_name=name_, geom_name=name_)
         added += 1
     for label, parts in painted.items():
         now = np.vstack([m.vertices for l, _, m in meshes if l == label])   # posed, or at rest
@@ -463,8 +467,8 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     return out, name
 
 
-PAINT_VERSION = 1   # bump when figure colors change, so cached figures are rebuilt
-WORN_VERSION = 1    # bump to export the items' painted models again
+PAINT_VERSION = 2   # bump when figure colors change, so cached figures are rebuilt
+WORN_VERSION = 2    # bump to export the items' painted models again
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
 SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for the bare body and the head
@@ -492,7 +496,10 @@ def export_worn(install: Install, settings: dict, asset: dict, body: str, log=pr
         else:
             log(f"  no painted model for {asset['name']}: {str(e)[-200:]}")
         return None
-    return out if out.exists() and out.stat().st_size > 0 else None
+    if not (out.exists() and out.stat().st_size > 0):
+        return None
+    wearpaint.paint_worn(out, install, settings, log)
+    return out
 
 
 def _worn_parts(glb: Path) -> list:

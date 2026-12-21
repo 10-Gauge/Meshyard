@@ -84,7 +84,8 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     pass  # open in the viewer; it goes next time
         if asset["kind"] == "entity":
             command, lod = VARIANTS[variant]
-            tag = item_geometry_tag(_record(install, asset))
+            record = _record(install, asset)
+            tag = item_geometry_tag(record)
             try:
                 export_entity(settings, command, install, asset, out, lod, tag, log)
                 if variant == "preview" and out.exists() and out.stat().st_size > PREVIEW_MAX_BYTES:
@@ -104,6 +105,9 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     drop_empty_meshes(out, log)
                     fix_borrowed_meshes(out, log)
                     fix_item_meshes(out, log)
+                    if tag and tag == worn_geometry_tag(record):
+                        from . import wearpaint
+                        wearpaint.paint_worn(out, install, settings, log)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
@@ -227,6 +231,31 @@ def worn_geometry_tag(record: object, body: str = "male") -> str | None:
         if want in tags:
             return tags[want]
     return None
+
+
+def worn_main_skins(record: object, body: str) -> list[str]:
+    """The meshes a wearable's record puts on this body by default. Alternates sit a level
+    deeper under tags of their own (the same hair flattened for a hat, a stored prop)."""
+    out: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("_Type_") == "SGeometryResourceParams":
+                for s in (o.get("Geometry") or {}).get("SubGeometry") or []:
+                    if isinstance(s, dict) and (s.get("Tags") or "").strip().lower() == body.lower():
+                        path = (((s.get("Geometry") or {}).get("Geometry") or {}).get("path") or "").replace("\\", "/")
+                        if path and path not in out:
+                            out.append(path)
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    if isinstance(record, dict):
+        walk(record.get("_RecordValue_", record))
+    return out
 
 
 def item_geometry_tag(record: object, body: str = "male") -> str | None:
