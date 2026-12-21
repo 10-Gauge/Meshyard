@@ -70,6 +70,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 drop_empty_meshes(out, log)
                 fix_borrowed_meshes(out, log)
                 fix_item_meshes(out, log)
+                clean_wear(out, log)
             return out
         errors = []
         # this model's files under the old tags (with their paints and poses) are stale now
@@ -101,6 +102,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     drop_empty_meshes(out, log)
                     fix_borrowed_meshes(out, log)
                     fix_item_meshes(out, log)
+                    clean_wear(out, log)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
@@ -1422,3 +1424,132 @@ def fix_item_meshes(glb: Path, log=print) -> int:
     if _edit_glb_json(glb, edit):
         log(f"fixed {fixed} mis-bound part mesh(es) on repeated loadout items")
     return fixed
+
+
+# ---------- wear baked into paint ----------
+#
+# The game's layered materials hold a paint layer and a wear layer (bare or dark metal),
+# and a mask says where wear may show. The game shows next to none of it on a new ship or
+# item. StarBreaker blends the wear layer in at full strength wherever the mask has any
+# (the white Colossus bomb came out mottled dark gray), tints the paint twice, and hands
+# the mask over as an occlusion map too, which darkens it again. The mask is the one image
+# both slots share, so the blend can be recognized and undone from the model alone.
+
+WEAR_VERSION = 1      # bump when the rules below change: cached models are checked again
+WEAR_FIT = 0.6        # share of the color texture's variation the wear mask has to explain
+WEAR_FIT_KNOWN = 0.3  # enough once another material has shown the image to be a wear mask
+WEAR_SIZE = 64        # both images are compared at this size
+
+
+def _srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _wear_blend(color, mask):
+    """Fit color = (1 - mask) * paint + mask * wear, per channel. Returns (paint, wear,
+    share of the variation explained), or None when either image is flat."""
+    import numpy as np
+    m, c = mask.reshape(-1), color.reshape(-1, 3)
+    total = float(((c - c.mean(0)) ** 2).sum())
+    if m.std() < 0.01 or total < 1e-6:
+        return None
+    a = np.stack([1.0 - m, m], 1)
+    ends = np.linalg.lstsq(a, c, rcond=None)[0]
+    return ends[0], ends[1], 1.0 - float(((c - a @ ends) ** 2).sum()) / total
+
+
+def _paint_level(paint, tint) -> float | None:
+    """How bright the paint layer's own texture is (0 to 1, sRGB) once its tint is taken
+    out, or None when the blend's paint end isn't this layer's paint. A real occlusion map
+    fits a blend too, but one whose masked-off end is black whatever the tint."""
+    top = max(range(3), key=lambda i: tint[i])
+    if tint[top] <= 0.02:
+        return 1.0 if max(paint) <= 0.05 else None   # black paint: nothing to measure
+    level = float(paint[top]) / float(tint[top])
+    return min(level, 1.0) if 0.25 <= level <= 1.15 else None
+
+
+def unbake_wear(doc: dict, image) -> int:
+    """Give layered materials their clean paint color back; returns materials changed.
+    image(i) is image i as a small square RGB float array, or None. Materials colored by
+    the ship's palette are left alone: the paint code handles those."""
+    textures = doc.get("textures", [])
+
+    def source(ref):
+        try:
+            return textures[ref["index"]].get("source")
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    found = []   # (material, mask image, paint level, fit)
+    for m in doc.get("materials", []):
+        ex, pbr = m.get("extras") or {}, m.get("pbrMetallicRoughness") or {}
+        layers = ex.get("layers") or []
+        color, mask = source(pbr.get("baseColorTexture")), source(m.get("occlusionTexture"))
+        if not layers or ex.get("palette_tint") or color is None or mask is None or color == mask:
+            continue
+        a, b = image(color), image(mask)
+        fit = _wear_blend(a, b[..., 0]) if a is not None and b is not None else None
+        if fit is None:
+            continue
+        level = _paint_level(fit[0], layers[0].get("tint_color") or [1.0, 1.0, 1.0])
+        if level is not None:
+            found.append((m, mask, level, fit[2]))
+    wear_masks = {mask for _, mask, _, share in found if share >= WEAR_FIT}
+    changed = 0
+    for m, mask, level, share in found:
+        if mask not in wear_masks or share < WEAR_FIT_KNOWN:
+            continue
+        pbr = m["pbrMetallicRoughness"]
+        base = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+        k = _srgb_to_linear(level)
+        pbr["baseColorFactor"] = [*(float(c) * k for c in base[:3]), base[3] if len(base) > 3 else 1.0]
+        del pbr["baseColorTexture"], m["occlusionTexture"]
+        changed += 1
+    return changed
+
+
+def clean_wear(glb: Path, log=print) -> int:
+    """Take the wear pattern StarBreaker blends into painted materials back out. Rewriting
+    the model makes its posed, painted and swapped copies rebuild. Returns materials cleaned."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    mark = glb.with_name(glb.name + ".wear")
+    stamp = lambda: f"{WEAR_VERSION}:{glb.stat().st_mtime_ns}"  # noqa: E731
+    changed = 0
+    try:
+        if mark.exists() and mark.read_text().strip() == stamp():
+            return 0
+
+        def edit(doc) -> bool:
+            nonlocal changed
+            small: dict[int, object] = {}
+            with open(glb, "rb") as f:
+                f.seek(12)
+                start = 20 + struct.unpack("<I", f.read(4))[0] + 8   # the binary chunk's data
+
+                def image(i):
+                    if i not in small:
+                        small[i] = None
+                        try:
+                            view = doc["bufferViews"][doc["images"][i]["bufferView"]]
+                            f.seek(start + view.get("byteOffset", 0))
+                            img = Image.open(io.BytesIO(f.read(view["byteLength"]))).convert("RGB")
+                            small[i] = np.asarray(img.resize((WEAR_SIZE, WEAR_SIZE), Image.BOX), float) / 255.0
+                        except (KeyError, IndexError, OSError, ValueError):
+                            pass
+                    return small[i]
+
+                changed = unbake_wear(doc, image)
+            return changed > 0
+
+        _edit_glb_json(glb, edit)
+        mark.write_text(stamp())
+    except OSError:  # open elsewhere; cleaned on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    if changed:
+        log(f"took baked-in wear off {changed} painted material(s)")
+    return changed
