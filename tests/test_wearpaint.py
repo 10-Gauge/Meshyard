@@ -98,3 +98,50 @@ def test_hair_color_from_melanin_and_dye():
     assert sum(brown) < sum(blond) and brown[0] > brown[2]
     dyed = wearpaint.hair_color({"BaseMelanin": .8, "DyeAmount": 1, "DyeColor": "0.1,0.2,0.9"})
     assert dyed == pytest.approx([.1, .2, .9])
+
+
+def test_layer_textures_color_the_layer():
+    copper = _layer("BaseLayer1", 0, (1, 1, 1))
+    assert wearpaint.layer_color(copper, None, {"TexSlot1": [.4, .2, .1]}) == (pytest.approx([.4, .2, .1]), False)
+    # a white specular color scaled by a dark specular map is not metal
+    silk = _layer("BaseLayer1", 0, (.3, .3, .3), spec=(1, 1, 1))
+    assert wearpaint.layer_color(silk, None, {"TexSlot6": [.05, .05, .05]}) == (pytest.approx([.3, .3, .3]), False)
+    assert wearpaint.layer_color(silk, None)[1]
+
+
+def test_a_material_with_no_blend_map_is_all_its_first_layer(tmp_path):
+    glb, doc, bin_ = _doc(tmp_path, JACKET[1:])
+    doc["materials"][0]["extras"]["semantic"]["texture_slots"] = []
+    bin_, n = wearpaint.paint_doc(doc, bin_, _mask)
+    assert n == 1
+    assert all(np.allclose(np.array(c, float) / 255, .01, atol=1 / 255) for c in _colors(glb, doc, bin_).values())
+
+
+def test_layer_material_textures_are_read_by_slot():
+    one = '<Material Shader="Layer"><Textures><Texture Map="TexSlot1" File="a_diff.tif"/><Texture Map="TexSlot2" File="$x"/></Textures></Material>'
+    assert wearpaint.layer_textures(one) == {"TexSlot1": "a_diff.tif"}
+    many = '<Material><SubMaterials>' + one.replace("<Material ", '<Material Name="a" ') + \
+           '<Material Name="b"><Textures><Texture Map="TexSlot6" File="b_spec.tif"/></Textures></Material></SubMaterials></Material>'
+    assert wearpaint.layer_textures(many, "B") == {"TexSlot6": "b_spec.tif"}
+    assert wearpaint.layer_textures(many) == {"TexSlot1": "a_diff.tif"}
+
+
+def test_texture_colors_are_read_from_the_game_once(monkeypatch, tmp_path):
+    from PIL import Image
+    runs = []
+
+    def run(settings, command, install=None, **v):
+        runs.append(command)
+        if command == "extract_xml":
+            f = tmp_path / "masks/layers/Data/Materials/Layers/metal/copper.mtl"
+            f.parent.mkdir(parents=True)
+            f.write_text('<Material><Textures><Texture Map="TexSlot1" File="textures/copper_diff.tif"/></Textures></Material>')
+        else:
+            assert v["input"] == "Data\\textures\\copper_diff.dds"
+            Image.new("RGB", (4, 4), (255, 0, 0)).save(v["out"])
+    monkeypatch.setattr(wearpaint.tools, "run", run)
+    monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    layer = {"path": "materials/layers/metal/copper.mtl"}
+    for _ in range(2):
+        assert wearpaint._means_loader(None, {}, print)(layer) == {"TexSlot1": [1.0, 0.0, 0.0]}
+    assert runs == ["extract_xml", "decode_stencil"]

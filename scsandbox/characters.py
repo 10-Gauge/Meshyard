@@ -467,8 +467,8 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     return out, name
 
 
-PAINT_VERSION = 2   # bump when figure colors change, so cached figures are rebuilt
-WORN_VERSION = 2    # bump to export the items' painted models again
+PAINT_VERSION = 3   # bump when figure colors change, so cached figures are rebuilt
+WORN_VERSION = 3    # bump to export the items' painted models again
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
 SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for the bare body and the head

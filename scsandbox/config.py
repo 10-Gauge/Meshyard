@@ -41,6 +41,8 @@ DEFAULTS: dict = {
     "commands": {
         "list_files": ["{exe}", "p4k", "list", "--filter", "{filter}"],
         "extract_files": ["{exe}", "p4k", "extract", "-o", "{out}", "--filter", "{filter}"],
+        # material files as readable XML, by regular expression (any letter case)
+        "extract_xml": ["{exe}", "p4k", "extract", "-o", "{out}", "--regex", "{regex}", "--convert", "cryxml"],
         "extract_records": ["{exe}", "dcb", "extract", "--format", "json", "-o", "{out}", "--filter", "{filter}"],
         "export_entity": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "{lod}"],
         # viewer model: eighth-size textures and no light fixtures (the viewer drops
