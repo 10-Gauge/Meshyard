@@ -84,7 +84,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     pass  # open in the viewer; it goes next time
         if asset["kind"] == "entity":
             command, lod = VARIANTS[variant]
-            tag = own_geometry_tag(_record(install, asset))
+            tag = item_geometry_tag(_record(install, asset))
             try:
                 export_entity(settings, command, install, asset, out, lod, tag, log)
                 if variant == "preview" and out.exists() and out.stat().st_size > PREVIEW_MAX_BYTES:
@@ -137,7 +137,7 @@ def package_for(install: Install, settings: dict, asset: dict, lod: str = "1", l
             return found[0]
         log("exporting animated package (geometry, textures and animation clips)")
         export_entity(settings, "export_entity_animated", install, asset, out, lod,
-                      own_geometry_tag(_record(install, asset)), log)
+                      item_geometry_tag(_record(install, asset)), log)
         found = sorted(out.glob("Packages/**/scene.json"))
         if not found:
             raise tools.ToolError(f"StarBreaker wrote no scene.json under {out}")
@@ -193,6 +193,45 @@ def own_geometry_tag(record: object) -> str | None:
             if _tag_key(v) == _tag_key(w):
                 return v
     return None
+
+
+def _sub_geometry_tags(record: object) -> list[str]:
+    tags: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("_Type_") == "SGeometryResourceParams":
+                for s in (o.get("Geometry") or {}).get("SubGeometry") or []:
+                    if isinstance(s, dict) and (s.get("Tags") or "").strip():
+                        tags.append(s["Tags"].strip())
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    if isinstance(record, dict):
+        walk(record.get("_RecordValue_", record))
+    return tags
+
+
+def worn_geometry_tag(record: object, body: str = "male") -> str | None:
+    """The SubGeometry tag of the worn version of armor or clothing, or None.
+
+    Wearables keep a loot crate as their main geometry. The piece itself, with its
+    material and the tint palette that makes each color version, is the SubGeometry
+    tagged Male or Female. Use the body asked for, else the other one."""
+    tags = {t.lower(): t for t in _sub_geometry_tags(record)}
+    for want in (body.lower(), "female" if body.lower() == "male" else "male"):
+        if want in tags:
+            return tags[want]
+    return None
+
+
+def item_geometry_tag(record: object, body: str = "male") -> str | None:
+    """The tag to export an item with: its own color version, else its worn version."""
+    return own_geometry_tag(record) or worn_geometry_tag(record, body)
 
 
 def export_entity(settings: dict, command: str, install: Install, asset: dict, out: Path, lod: str,

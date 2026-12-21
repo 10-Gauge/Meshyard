@@ -118,3 +118,24 @@ def test_export_passes_the_tag_and_falls_back_on_an_old_starbreaker(monkeypatch,
     calls.clear()
     models.export_entity({}, "export_entity_preview", None, asset, tmp_path / "x.glb", "1", None, log=lambda m: None)
     assert calls == [None]
+
+
+def _armor(*tags):
+    """An armor record: a loot crate as the main geometry, the worn piece per body."""
+    crate = "Objects/buildingsets/human/lowtech/prop/storage/crate/crate_armor_arms_1_005x005x005.cgf"
+    sub = [{"_Type_": "SGeometryNodeParams", "Tags": t, "Geometry": {"Geometry": {"path": f"{t}.skin"}}}
+           for t in tags]
+    return {"_RecordValue_": {"Components": [{"_Type_": "SGeometryResourceParams", "Geometry": {
+        "_Type_": "SGeometryNodeParams", "Tags": "", "Geometry": {"Geometry": {"path": crate}},
+        "SubGeometry": sub}}]}}
+
+
+def test_armor_exports_its_worn_version():
+    rec = _armor("heldEntity", "Female", "Male")
+    assert models.worn_geometry_tag(rec) == "Male"
+    assert models.worn_geometry_tag(rec, "female") == "Female"
+    assert models.worn_geometry_tag(_armor("heldEntity", "Female")) == "Female"   # only made for one body
+    assert models.worn_geometry_tag(_armor("heldEntity")) is None
+    assert models.item_geometry_tag(rec) == "Male"
+    assert models.item_geometry_tag(_gun("red01")) == "red01"
+    assert models.item_geometry_tag(_gun("")) is None
