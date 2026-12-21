@@ -91,3 +91,27 @@ def test_figure_wears_the_items_own_colors(monkeypatch, tmp_path):
     colors = sorted(tuple(int(c) for c in g.visual.material.baseColorFactor[:3]) for g in sc.geometry.values())
     assert (10, 20, 160) in colors and (20, 20, 20) in colors
     assert len(colors) == 3                                     # the body, and the two painted parts
+
+
+def test_points_no_face_uses_dont_stop_the_match(tmp_path):
+    """Each part of a multi-material export carries all the item's points, and only the
+    ones its own faces use are in the right place."""
+    import numpy as np
+    import trimesh
+    worn = trimesh.creation.icosphere(subdivisions=3, radius=0.3)
+    sc = trimesh.Scene()
+    half = np.arange(len(worn.faces)) < len(worn.faces) // 2
+    for name, faces in (("plate", worn.faces[half]), ("cloth", worn.faces[~half])):
+        v = worn.vertices + [0, 5, 0]
+        used = np.unique(faces)
+        v[used] = worn.vertices[used]
+        sc.add_geometry(trimesh.Trimesh(v, faces, process=False), geom_name=name)
+    glb = tmp_path / "worn.glb"
+    sc.export(str(glb))
+    # the plain worn mesh can have such points too: never followed, never counted
+    rest = np.vstack([worn.vertices + [0, 9, 0], worn.vertices])
+    used = np.arange(len(rest)) >= len(worn.vertices)
+    match = characters.match_worn(characters._worn_parts(glb), rest, used)
+    assert len(match) == 2
+    for p, nn in match:
+        assert used[nn].all() and np.allclose(rest[nn], p.vertices, atol=1e-5)

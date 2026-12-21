@@ -421,11 +421,12 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     # each item's own export, with its materials and colors, matched onto its plain meshes
     painted = {}
     for label, a in worn_items.items():
-        rest = [m.vertices for l, _, m in meshes if l == label]
-        if not rest:
+        worn = [m for l, _, m in meshes if l == label]
+        if not worn:
             continue
         glb = export_worn(install, settings, a, body, log)
-        match = match_worn(_worn_parts(glb), np.vstack(rest)) if glb else None
+        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
+                           np.concatenate([m.referenced_vertices for m in worn])) if glb else None
         if match:
             painted[label] = match
         elif glb:
@@ -506,14 +507,17 @@ def _worn_parts(glb: Path) -> list:
         m = sc.geometry.get(g)
         if isinstance(m, trimesh.Trimesh) and len(m.faces):
             m = m.copy()
+            # every part can carry a copy of the whole item's points, most of them out of place
+            m.remove_unreferenced_vertices()
             m.apply_transform(T)
             out.append(m)
     return out
 
 
-def match_worn(parts: list, rest: np.ndarray) -> list[tuple] | None:
+def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None) -> list[tuple] | None:
     """[(part, index of the worn mesh point under each of its points)], or None when the
-    painted model doesn't cover the worn mesh.
+    painted model doesn't cover the worn mesh. used marks the worn points that belong to a
+    face; the others can lie anywhere and don't count.
 
     The painted export and the plain worn mesh come from the same game mesh in the same
     bind pose, so every painted point lies on a worn one. Posing moves the worn mesh,
@@ -522,12 +526,16 @@ def match_worn(parts: list, rest: np.ndarray) -> list[tuple] | None:
     from scipy.spatial import cKDTree
     if not parts or not len(rest):
         return None
+    index = np.arange(len(rest)) if used is None else np.flatnonzero(used)
+    if not len(index):
+        return None
+    rest = rest[index]
     tree = cKDTree(rest)
     kept, covered = [], []
     for p in parts:
         d, nn = tree.query(np.asarray(p.vertices), workers=-1)
         if np.mean(d < MATCH_M) >= 0.99:
-            kept.append((p, nn))
+            kept.append((p, index[nn]))
             covered.append(np.asarray(p.vertices))
     if not kept:
         return None
