@@ -73,16 +73,63 @@ def test_wear_lighter_than_a_dark_paint_comes_off_too(tmp_path):
     assert r < g < b < 0.15
 
 
-def test_palette_colors_real_occlusion_and_plain_textures_are_left_alone(tmp_path):
+def _texture(path, m):
+    doc, bin_, _ = models._read_glb(path)
+    view = doc["bufferViews"][doc["images"][doc["textures"][m["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]]["bufferView"]]
+    o = view.get("byteOffset", 0)
+    return np.asarray(Image.open(io.BytesIO(bin_[o:o + view["byteLength"]])).convert("RGB"), float) / 255.0
+
+
+def _palette(color):
+    return {"primary": color, "secondary": color, "tertiary": color, "spec": {"primary": [0.04] * 3}}
+
+
+def test_palette_paint_keeps_its_palette_color_and_takes_a_flat_texture(tmp_path):
+    """A material in a palette color keeps it as its factor (painting swaps it there);
+    the blotchy texture gives way to a flat one in the paint's own color."""
+    mask, white, green = _mask(), [TINT] * 3, [0.2, 0.24, 0.16, 1.0]
+    body = _material(white, 0, 1, palette_tint=1)
+    body["pbrMetallicRoughness"]["baseColorFactor"] = list(green)
+    glb = _glb(tmp_path / "medgun.glb", [_baked(white, mask), mask], [body])
+    assert models.clean_wear(glb, log=lambda *_: None) == 1
+    m = _materials(glb)[0]
+    assert m["pbrMetallicRoughness"]["baseColorFactor"] == green and "occlusionTexture" not in m
+    tex = _texture(glb, m)
+    assert tex.std() < 1e-3 and tex.mean() == pytest.approx(models._linear_to_srgb(TINT * models._srgb_to_linear(TEXTURE)), abs=0.01)
+    # a paint still finds the palette color and swaps it
+    doc, bin_, _ = models._read_glb(glb)
+    bin_, n = paints.repaint(doc, bin_, _palette(green[:3]), _palette([0.5, 0.1, 0.1]))
+    assert n == 1 and doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3] == [0.5, 0.1, 0.1]
+
+
+def test_models_cleaned_by_the_first_rules_get_their_palette_paint_cleaned(tmp_path):
+    """The first rules skipped palette materials and kept their textures, so a model they
+    cleaned is checked again and only those are done now."""
+    mask, white = _mask(), [TINT] * 3
+    glb = _glb(tmp_path / "medgun.glb", [_baked(white, mask), mask],
+               [_material(white, 0, 1), _material(white, 0, 1, palette_tint=1)])
+    doc, bin_, version = models._read_glb(glb)
+    del doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"], doc["materials"][0]["occlusionTexture"]
+    models._write_glb(glb, doc, bin_, version)                   # as the first rules left it
+    glb.with_name(glb.name + ".wear").write_text(f"1:{glb.stat().st_mtime_ns}")
+    assert models.clean_wear(glb, log=lambda *_: None) == 1
+    a, b = _materials(glb)
+    assert "baseColorTexture" not in a["pbrMetallicRoughness"] and "occlusionTexture" not in b
+    assert _texture(glb, b).std() < 1e-3
+
+
+def test_real_occlusion_and_plain_textures_are_left_alone(tmp_path):
     mask, white = _mask(), [TINT] * 3
     noise = np.repeat(np.random.default_rng(1).random((64, 64, 1)), 3, 2)
     no_layers = _material(white, 0, 1)
     del no_layers["extras"]["layers"]
-    materials = [_material(white, 0, 1, palette_tint=1),   # the ship's palette colors it
+    dark = _material(white, 4, 1, palette_tint=1)           # paint end near black under a white
+    materials = [dark,                                      # tint: not this layer's paint
                  _material(white, 2, 1),                   # shading painted in: dark where the map is dark
                  _material(white, 3, 1),                   # a texture that doesn't follow the map
                  no_layers]
-    glb = _glb(tmp_path / "ship.glb", [_baked(white, mask), mask, mask * TINT * TEXTURE, noise], materials)
+    glb = _glb(tmp_path / "ship.glb", [_baked(white, mask), mask, mask * TINT * TEXTURE, noise,
+                                       _baked([0.002] * 3, mask, wear=0.12)], materials)
     before = _materials(glb)
     assert models.clean_wear(glb, log=lambda *_: None) == 0
     assert _materials(glb) == before
