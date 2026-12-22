@@ -2,12 +2,13 @@
 deployable weapons out or stowed, its landed shape (wings folded) or its VTOL mode, and
 write how every moved object's world transform changed.
 
-    blender -b <package>/scene.blend --python gear_pose.py -- out.json [gear|weapons_out|weapons_in|landed|vtol]
+    blender -b <package>/scene.blend --python gear_pose.py -- out.json [gear|weapons_out|weapons_in|landed|vtol|fins]
 
 Uses the StarBreaker add-on's own animation code (the same call as its "snap" buttons).
 Gear up: "retract" clips snap to their last frame, "deploy"/"extend" clips to their
 first. Weapons out: "deploy" clips to their last frame, "retract" clips to their first;
-weapons in the other way round. Output JSON:
+weapons in the other way round. Fins (a bomb's or missile's stabilizers out): its
+"deploy"/"open" clips to their last frame. Output JSON:
     {"clips": [...], "objects": {name: {"bind": 4x4, "posed": 4x4}}, ...}
 with matrices in Blender world space, row-major.
 """
@@ -202,6 +203,18 @@ try:
             if not m or "component" in low:
                 continue
             closing = (m.group(4) or "deploy") in ("retract", "close")
+            plan.append((n, "snap_first" if closing else "snap_last"))
+    elif kind == "fins":
+        # A bomb or missile opens its stabilizers once dropped. The item has no other
+        # moving parts, so its clips are plain: "deploy" (the Colossus and Stormburst
+        # bombs: tail fins swing out, the tail and side covers slide back), "open" (the
+        # Thunderball), maybe "fins_deploy" or "stabilizers_open" on others.
+        for n in names:
+            m = re.search(r"(?:^|_|:)(?:(?:fins?|stabili[sz]ers?|wings?|tail)_)?(deploy|open|extend|unfold|retract|close|fold)(\.caf)?$",
+                          n.lower())
+            if not m:
+                continue
+            closing = m.group(1) in ("retract", "close", "fold")
             plan.append((n, "snap_first" if closing else "snap_last"))
     else:
         # "cannons_deploy" (Alpha Wolf), "weapons_deploy" and "Missile_deploy" (M80),

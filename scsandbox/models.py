@@ -70,6 +70,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 drop_empty_meshes(out, log)
                 fix_borrowed_meshes(out, log)
                 fix_item_meshes(out, log)
+                clean_wear(out, log)
             return out
         errors = []
         # this model's files under the old tags (with their paints and poses) are stale now
@@ -101,6 +102,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     drop_empty_meshes(out, log)
                     fix_borrowed_meshes(out, log)
                     fix_item_meshes(out, log)
+                    clean_wear(out, log)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
@@ -1422,3 +1424,164 @@ def fix_item_meshes(glb: Path, log=print) -> int:
     if _edit_glb_json(glb, edit):
         log(f"fixed {fixed} mis-bound part mesh(es) on repeated loadout items")
     return fixed
+
+
+# ---------- wear baked into paint ----------
+#
+# The game's layered materials hold a paint layer and a wear layer (bare or dark metal),
+# and a mask says where wear may show. The game shows next to none of it on a new ship or
+# item. StarBreaker blends the wear layer in at full strength wherever the mask has any
+# (the white Colossus bomb came out mottled dark gray), tints the paint twice, and hands
+# the mask over as an occlusion map too, which darkens it again. The mask is the one image
+# both slots share, so the blend can be recognized and undone from the model alone.
+#
+# A material in a palette color (palette_tint) keeps that color as its factor: painting
+# finds it there and swaps it for the paint's. Its texture holds the layer's own tint
+# times the paint texture, so the blotchy texture gives way to a flat one in the layer's
+# clean color instead (the white ParaMed kept its gray blotches while these were skipped).
+
+WEAR_VERSION = 2      # bump when the rules below change: cached models are checked again
+WEAR_FIT = 0.6        # share of the color texture's variation the wear mask has to explain
+WEAR_FIT_KNOWN = 0.3  # enough once another material has shown the image to be a wear mask
+WEAR_SIZE = 64        # both images are compared at this size
+
+
+def _srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(v: float) -> float:
+    v = min(max(v, 0.0), 1.0)
+    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+
+def _wear_blend(color, mask):
+    """Fit color = (1 - mask) * paint + mask * wear, per channel. Returns (paint, wear,
+    share of the variation explained), or None when either image is flat."""
+    import numpy as np
+    m, c = mask.reshape(-1), color.reshape(-1, 3)
+    total = float(((c - c.mean(0)) ** 2).sum())
+    if m.std() < 0.01 or total < 1e-6:
+        return None
+    a = np.stack([1.0 - m, m], 1)
+    ends = np.linalg.lstsq(a, c, rcond=None)[0]
+    return ends[0], ends[1], 1.0 - float(((c - a @ ends) ** 2).sum()) / total
+
+
+def _paint_level(paint, tint) -> float | None:
+    """How bright the paint layer's own texture is (0 to 1, sRGB) once its tint is taken
+    out, or None when the blend's paint end isn't this layer's paint. A real occlusion map
+    fits a blend too, but one whose masked-off end is black whatever the tint."""
+    top = max(range(3), key=lambda i: tint[i])
+    if tint[top] <= 0.02:
+        return 1.0 if max(paint) <= 0.05 else None   # black paint: nothing to measure
+    level = float(paint[top]) / float(tint[top])
+    return min(level, 1.0) if 0.25 <= level <= 1.15 else None
+
+
+def unbake_wear(doc: dict, image, flat=None) -> int:
+    """Give layered materials their clean paint color back; returns materials changed.
+    image(i) is image i as a small square RGB float array, or None. flat(rgb) adds a flat
+    sRGB color texture and returns its texture index; without it, materials in a palette
+    color are left alone."""
+    textures = doc.get("textures", [])
+
+    def source(ref):
+        try:
+            return textures[ref["index"]].get("source")
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    found = []   # (material, mask image, paint level, fit, layers, paint end)
+    for m in doc.get("materials", []):
+        ex, pbr = m.get("extras") or {}, m.get("pbrMetallicRoughness") or {}
+        layers = ex.get("layers") or []
+        color, mask = source(pbr.get("baseColorTexture")), source(m.get("occlusionTexture"))
+        if not layers or color is None or mask is None or color == mask:
+            continue
+        a, b = image(color), image(mask)
+        fit = _wear_blend(a, b[..., 0]) if a is not None and b is not None else None
+        if fit is None:
+            continue
+        level = _paint_level(fit[0], layers[0].get("tint_color") or [1.0, 1.0, 1.0])
+        if level is not None:
+            found.append((m, mask, level, fit[2], layers, fit[0]))
+    wear_masks = {mask for _, mask, _, share, _, _ in found if share >= WEAR_FIT}
+    changed = 0
+    for m, mask, level, share, layers, paint in found:
+        if mask not in wear_masks or share < WEAR_FIT_KNOWN:
+            continue
+        pbr = m["pbrMetallicRoughness"]
+        if (m.get("extras") or {}).get("palette_tint"):
+            if flat is None:
+                continue
+            # the layer's tint is a linear color, as the factor of a material without a
+            # palette is; the export multiplied it into the sRGB texture, a shade too dark
+            tint = layers[0].get("tint_color") or [1.0, 1.0, 1.0]
+            k = _srgb_to_linear(level)
+            pbr["baseColorTexture"] = {"index": flat([_linear_to_srgb(float(t) * k) for t in tint]), "texCoord": 0}
+            del m["occlusionTexture"]
+        else:
+            base = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+            k = _srgb_to_linear(level)
+            pbr["baseColorFactor"] = [*(float(c) * k for c in base[:3]), base[3] if len(base) > 3 else 1.0]
+            del pbr["baseColorTexture"], m["occlusionTexture"]
+        # what's left is the base layer, and paint isn't metal: StarBreaker 0.4 marks every
+        # material with a white specular color fully metallic, which turned the white
+        # Colossus gray ("synthetic/painted_metal_02" under "metal/weapon_bare_01" wear)
+        path = str(layers[0].get("path") or "").replace("\\", "/").lower()
+        if path and "/metal/" not in "/" + path and "metallicRoughnessTexture" not in pbr:
+            pbr["metallicFactor"] = 0.0
+        changed += 1
+    return changed
+
+
+def clean_wear(glb: Path, log=print) -> int:
+    """Take the wear pattern StarBreaker blends into painted materials back out. Rewriting
+    the model makes its posed, painted and swapped copies rebuild. Returns materials cleaned."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    mark = glb.with_name(glb.name + ".wear")
+    stamp = lambda: f"{WEAR_VERSION}:{glb.stat().st_mtime_ns}"  # noqa: E731
+    changed = 0
+    try:
+        if mark.exists() and mark.read_text().strip() == stamp():
+            return 0
+        from .paints import _add_texture
+        doc, bin_, version = _read_glb(glb)
+        small: dict[int, object] = {}
+        flats: dict[tuple, int] = {}
+
+        def image(i):
+            if i not in small:
+                small[i] = None
+                try:
+                    view = doc["bufferViews"][doc["images"][i]["bufferView"]]
+                    o = view.get("byteOffset", 0)
+                    img = Image.open(io.BytesIO(bin_[o:o + view["byteLength"]])).convert("RGB")
+                    small[i] = np.asarray(img.resize((WEAR_SIZE, WEAR_SIZE), Image.BOX), float) / 255.0
+                except (KeyError, IndexError, OSError, ValueError):
+                    pass
+            return small[i]
+
+        def flat(rgb):
+            nonlocal bin_
+            key = tuple(int(round(c * 255)) for c in rgb)
+            if key not in flats:
+                buf = io.BytesIO()
+                Image.new("RGB", (4, 4), key).save(buf, "PNG")
+                bin_, flats[key] = _add_texture(doc, bin_, buf.getvalue())
+            return flats[key]
+
+        changed = unbake_wear(doc, image, flat)
+        if changed:
+            _write_glb(glb, doc, bin_, version)
+        mark.write_text(stamp())
+    except OSError:  # open elsewhere; cleaned on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    if changed:
+        log(f"took baked-in wear off {changed} painted material(s)")
+    return changed
