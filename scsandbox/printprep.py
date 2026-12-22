@@ -48,6 +48,8 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
+from . import paints, patterns
+
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
 # The ship on its stand: nose to +x (the right, seen from the stand's front, the -y
 # side with the name plate), right wing toward the front (-y), top up (+z). The export
@@ -159,7 +161,7 @@ class PrintOptions:
 def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh]]:
     scene = trimesh.load(str(glb), force="scene")
     soft = [re.compile(p) for p in exclude if HELPER_PATTERN.search(p)]
-    patterns = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
+    skip = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
                 and not GLOW.search(p)]
     glow_nodes = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if GLOW.search(p)]
     parts = []
@@ -168,7 +170,7 @@ def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh
             transform, geom_name = scene.graph[node]
         except ValueError:  # node not reachable from the scene root
             continue
-        if any(p.search(node) or p.search(geom_name) for p in patterns):
+        if any(p.search(node) or p.search(geom_name) for p in skip):
             continue
         geom = scene.geometry.get(geom_name)
         if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
@@ -188,6 +190,11 @@ def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh
         m.apply_transform(transform)
         m.metadata["rgb"] = _part_color(geom, mat)  # for painted 3MF exports
         m.metadata["material"] = mat
+        pattern = patterns.of_part(geom)
+        uv = m.vertex_attributes.pop(paints.PATTERN_UV, None)
+        if pattern is not None:
+            m.metadata["pattern"] = pattern
+            m.vertex_attributes[patterns.UV] = np.asarray(uv, np.float32)
         m.visual = trimesh.visual.ColorVisuals(m)
         parts.append((node, m))
     if not parts:
@@ -203,7 +210,7 @@ HIDDEN_SURFACE = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damag
 def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     """A part's paint color in sRGB 0-255: its material's base color (stored linear by
     glTF). Plain white is a textured material whose color is in its texture: neutral grey,
-    or the average of a camo Meshyard painted."""
+    or the average of a camo Meshyard painted (what a pattern too fine to print shows)."""
     mat = getattr(geom.visual, "material", None)
     f = getattr(mat, "baseColorFactor", None)
     if f is None:
@@ -211,9 +218,9 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     if f is None:
         return NEUTRAL_RGB
     lin = np.asarray(f[:3], float) / 255.0
-    tone = (getattr(getattr(mat, "baseColorTexture", None), "info", None) or {}).get("pattern tone")
+    tone = (getattr(getattr(mat, "baseColorTexture", None), "info", None) or {}).get(paints.PATTERN_TONE)
     if tone:
-        lin = np.array([float(v) for v in tone.split()])   # a camo: its average (paints.PATTERN_TONE)
+        lin = lin * [float(v) for v in tone.split()]   # a camo: its average
     elif np.all(lin > 0.99) and "white" not in mat_name.lower():
         return NEUTRAL_RGB
     srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
@@ -224,15 +231,37 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
 # within this of the least (mm, print scale), and no farther away than OVER_MAX_MM.
 OVER_TOLERANCE_MM = 0.02
 OVER_MAX_MM = 1.5
+# A pattern whose patches are narrower than this on average (mm, print scale) is too fine
+# to print. A camo mixes big and small patches, so its big ones still show down to here.
+PATTERN_MIN_MM = 0.6
+
+
+def _printable_patterns(parts, min_mm: float = PATTERN_MIN_MM) -> dict:
+    """The patterns (by key) coarse enough to print, judged on all the panels that wear
+    each, so that neighboring panels agree."""
+    wearers: dict = {}
+    for _, m in parts:
+        p = m.metadata.get("pattern")
+        if p is not None and patterns.UV in m.vertex_attributes:
+            wearers.setdefault(p.key, (p, []))[1].append(m)
+    out = {}
+    for key, (p, ms) in wearers.items():
+        tri = np.vstack([np.asarray(m.triangles) for m in ms])
+        uv = np.vstack([m.vertex_attributes[patterns.UV][m.faces] for m in ms])
+        if len(p.colors) > 1 and p.patch_mm(tri, uv) >= min_mm:
+            out[key] = p
+    return out
 
 
 class SurfacePaint:
     """The original model's paint as a dense cloud of surface samples, reduced to a few
-    filament colors, that any point on the printed surface can be looked up in."""
+    filament colors, that any point on the printed surface can be looked up in. Panels in
+    a camo show its pattern, or its average color when it is too fine to print."""
 
     def __init__(self, parts, budget: int = 4_000_000):
         from scipy.spatial import cKDTree
         pts, nrm, cols, fids, tris = [], [], [], [], []
+        uvs, worn, used = [], [], []          # per triangle: uvs, pattern number; the patterns
         # the hull's inside faces and damage layers sit right behind the skin: leave them out
         seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
         # Sample every surface evenly by area, not at its triangles' centers: a big panel made
@@ -241,11 +270,21 @@ class SurfacePaint:
         rng = np.random.default_rng(7)
         total_area = sum(float(m.area) for _, m in seen) or 1.0
         first = 0
+        shown = _printable_patterns(seen)
         for _, m in seen:
             area = np.asarray(m.area_faces, float)
             if not len(area) or area.sum() <= 0:
                 continue
             tris.append(np.asarray(m.triangles, float))
+            pattern = m.metadata.get("pattern")
+            pattern = shown.get(pattern.key) if pattern is not None else None
+            uv = np.zeros((len(area), 3, 2), np.float32)
+            if pattern is not None:
+                uv = m.vertex_attributes[patterns.UV][m.faces]
+                if pattern not in used:
+                    used.append(pattern)
+            uvs.append(uv)
+            worn.append(np.full(len(area), used.index(pattern) if pattern is not None else -1, np.int16))
             k = int(max(8, round(budget * area.sum() / total_area)))
             fi = rng.choice(len(area), size=k, p=area / area.sum())
             tri = np.asarray(m.triangles)[fi]
@@ -254,15 +293,26 @@ class SurfacePaint:
             u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
             pts.append(tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0]))
             nrm.append(np.asarray(m.face_normals)[fi])
-            cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
+            if pattern is not None:
+                w = np.stack([1 - u - v, u, v], axis=1)
+                cols.append(pattern.colors[pattern.at(np.einsum("ij,ijk->ik", w, uv[fi]))])
+            else:
+                cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
             fids.append(fi + first)
             first += len(area)
         self.pts, self.nrm = np.vstack(pts), np.vstack(nrm)
         self.face_of = np.concatenate(fids)       # source triangle of each sample
         self.tris = np.vstack(tris)
-        self.colors, self.color_of = np.unique(np.vstack(cols), axis=0, return_inverse=True)
-        self.color_of = self.color_of.ravel()
+        self.uvs, self.worn, self.patterns = np.vstack(uvs), np.concatenate(worn), used
+        cols = np.vstack([*cols, *(p.colors for p in used)])
+        self.colors, color_of = np.unique(cols, axis=0, return_inverse=True)
+        color_of = color_of.ravel()
+        self.color_of = color_of[:len(self.pts)]
+        # each pattern's own color numbers -> ours
+        ends = np.cumsum([len(self.pts)] + [len(p.colors) for p in used])
+        self.pattern_colors = [color_of[a:b] for a, b in zip(ends[:-1], ends[1:])]
         self.tree = cKDTree(self.pts)
+        self._worn_tree = None
         self.slot = None      # filament index (0-based) of each distinct source color
         self.hexes: list[str] = []
 
@@ -275,15 +325,21 @@ class SurfacePaint:
         if not len(points):
             return np.zeros(0, int)
         if exact:
-            step = 100_000
-            return np.concatenate([self._pick_exact(points[i:i + step], normals[i:i + step])
-                                   for i in range(0, len(points), step)])
+            return self._in_steps(self._pick_exact, points, normals)
         dist, idx = self.tree.query(points, k=8, workers=-1)
         near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
         return self.color_of[idx[np.arange(len(idx)), near]]
 
     def _pick_exact(self, points, normals, k: int = 16):
-        _, idx = self.tree.query(points, k=k, workers=-1)
+        faces, hit, sample = self._surface_under(points, normals, k)
+        return self._color_on(faces, hit, self.color_of[sample])
+
+    def _surface_under(self, points, normals, k: int = 16, tree=None, ids=None):
+        """(source triangle each point shows, the spot on it, a sample of it), looked for
+        in all the samples or only in those of `tree` (numbered `ids`)."""
+        k = min(k, len(self.pts) if ids is None else len(ids))
+        _, idx = (tree or self.tree).query(points, k=k, workers=-1)
+        idx = idx.reshape(-1, k) if ids is None else ids[idx.reshape(-1, k)]
         faces = np.sort(self.face_of[idx], axis=1)              # candidate source triangles
         dup = np.zeros(faces.shape, bool)
         dup[:, 1:] = faces[:, 1:] == faces[:, :-1]
@@ -309,7 +365,48 @@ class SurfacePaint:
         outward = np.einsum("ikj,ij->ik", hit - points[:, None, :], normals)
         top = np.argmax(np.where(over, outward, -np.inf), axis=1)
         near = np.where(over.any(axis=1), top, near)
-        return self.color_of[sample[np.arange(len(points)), near]]
+        rows = np.arange(len(points))
+        return faces[rows, near], hit[rows, near], sample[rows, near]
+
+    def _color_on(self, faces, spots, plain):
+        """The color at spots on source triangles: the pattern's where one is worn,
+        otherwise the plain one given."""
+        out = plain.copy()
+        worn = self.worn[faces]
+        for i, p in enumerate(self.patterns):
+            on = np.nonzero(worn == i)[0]
+            if len(on):
+                f = faces[on]
+                w = trimesh.triangles.points_to_barycentric(self.tris[f], spots[on])
+                uv = np.einsum("ij,ijk->ik", np.nan_to_num(w), self.uvs[f])
+                out[on] = self.pattern_colors[i][p.at(uv)]
+        return out
+
+    def region(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Like filament, but one number past the last filament on every patterned panel."""
+        def look(p, n):
+            faces, _, sample = self._surface_under(p, n)
+            return np.where(self.worn[faces] >= 0, len(self.hexes), self.slot[self.color_of[sample]])
+        return self._in_steps(look, points, normals)
+
+    def pattern_filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Filament index of the pattern at each point, from the patterned panels alone."""
+        from scipy.spatial import cKDTree
+        if self._worn_tree is None:
+            ids = np.nonzero(self.worn[self.face_of] >= 0)[0]
+            self._worn_tree = cKDTree(self.pts[ids]), ids
+
+        def look(p, n):
+            faces, hit, sample = self._surface_under(p, n, 16, *self._worn_tree)
+            return self.slot[self._color_on(faces, hit, self.color_of[sample])]
+        return self._in_steps(look, points, normals)
+
+    @staticmethod
+    def _in_steps(look, points, normals, step: int = 100_000):
+        """look(points, normals) in batches, to keep memory down."""
+        if not len(points):
+            return np.zeros(0, int)
+        return np.concatenate([look(points[i:i + step], normals[i:i + step]) for i in range(0, len(points), step)])
 
     def _sample_of_face(self, faces):
         """A sample on each source triangle (they share the triangle's color and normal)."""
@@ -359,12 +456,19 @@ class SurfacePaint:
         # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
         # its dark secondary panels lie on top of each other, and as two filaments the wings
         # came out blotched in both.
-        centers, lab, k = _merge_close_colors(centers, lab, weight, k)
+        centers, lab, k = _merge_close_colors(centers, lab, weight, k, self._pattern_pairs(weight))
         order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
         rank = np.empty(k, int)
         rank[order] = np.arange(k)
         self.slot = rank[lab]
         self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
+
+    def _pattern_pairs(self, weight) -> list[tuple[int, int]]:
+        """Pairs of colors that lie side by side in a pattern and can be told apart: a
+        camo's black and dark green are close, but merged the camo loses a color."""
+        L = _lab(self.colors)
+        return [(a, b) for ids in self.pattern_colors for i, a in enumerate(ids) for b in ids[:i]
+                if weight[a] > 0 and weight[b] > 0 and np.linalg.norm(L[a] - L[b]) >= PATTERN_COLOR_DE]
 
     def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Filament index (0-based) of each point, measured exactly."""
@@ -391,17 +495,26 @@ def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: 
     filament number 1..colors per face, filament colors as #RRGGBB, most used first).
     detail_mm: color patches narrower than about this, or smaller than its square, take
     the color around them (0 keeps everything a nozzle can print)."""
-    from .paintcut import cut_paint_lines
+    from .paintcut import cut_paint_lines, cut_pattern
     sp = SurfacePaint(parts)
     seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
     sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
-    out, faces = cut_paint_lines(mesh, sp.filament, len(sp.hexes), detail_mm=detail_mm, log=log)
+    k = len(sp.hexes)
+    if sp.patterns:
+        # the panels in a camo count as one color first, so that their outlines come out
+        # as smooth as any other paint line; then the camo is cut inside them
+        out, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log)
+        out, faces = cut_pattern(out, faces, k, sp.pattern_filament, k, detail_mm=detail_mm, log=log)
+    else:
+        out, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log)
     log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
     return out, (faces + 1).astype(np.int32), sp.hexes
 
 
 # Filament colors closer than this (CIE76 delta E) are merged into one
 SAME_COLOR_DE = 12.0
+# ...except a pattern's own colors, down to this
+PATTERN_COLOR_DE = 4.0
 
 
 def _lab(rgb: np.ndarray) -> np.ndarray:
@@ -414,15 +527,18 @@ def _lab(rgb: np.ndarray) -> np.ndarray:
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int):
+def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=()):
     """Merge the two nearest filament colors while they're within SAME_COLOR_DE; the
-    merged color is their area-weighted mix. Returns (centers, labels, k)."""
+    merged color is their area-weighted mix. apart: pairs of source colors that keep
+    filaments of their own when they have them. Returns (centers, labels, k)."""
     centers = np.array(centers, float)
     lab = lab.copy()
     while k > 1:
         L = _lab(centers)
         d = np.sqrt(((L[:, None] - L[None]) ** 2).sum(-1))
         np.fill_diagonal(d, np.inf)
+        for a, b in apart:
+            d[lab[a], lab[b]] = d[lab[b], lab[a]] = np.inf
         i, j = np.unravel_index(np.argmin(d), d.shape)
         if d[i, j] >= SAME_COLOR_DE:
             break

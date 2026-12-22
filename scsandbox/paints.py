@@ -31,7 +31,7 @@ METAL_SPEC = 0.2
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 28   # bump to repaint cached painted models
+LIVERY_VERSION = 29   # bump to repaint cached painted models
 DEFAULT = "default"
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
@@ -305,14 +305,47 @@ def _stencil_pixels(mask_png: Path):
     return np.asarray(Image.open(mask_png).convert("RGBA"), float) / 255.0
 
 
-def stencil_tone(mask_png: Path, override: float) -> bytes | None:
-    """The stencil as a grey multiplier image (sRGB-encoded so it reads back linear):
-    the marked areas of the stencil's first `override` channels darken the paint under
-    them, the way StarBreaker's add-on reads the game's stencils. None if unreadable."""
+# notes in a pattern image (a camo, stripes), read back for painted prints: its average
+# color (linear rgb), and how many times it repeats across the uv square
+PATTERN_TONE = "pattern tone"
+PATTERN_TILING = "pattern tiling"
+# the uv set a pattern is drawn with, under a name of its own on the faces that wear it:
+# the print side's glTF reader only keeps the first set
+PATTERN_UV = "_PATTERN_UV"
+
+
+def _pattern_png(col, tiling: float) -> bytes:
+    """A pattern's colors (linear) as a PNG with its notes."""
     import io
 
     import numpy as np
     from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+    note = PngInfo()
+    note.add_text(PATTERN_TONE, " ".join(f"{v:.5f}" for v in col.reshape(-1, 3).mean(axis=0)))
+    note.add_text(PATTERN_TILING, f"{tiling:g}")
+    srgb = np.where(col <= 0.0031308, col * 12.92, 1.055 * np.power(np.clip(col, 0, 1), 1 / 2.4) - 0.055)
+    buf = io.BytesIO()
+    Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype("uint8"), "RGB").save(buf, "PNG", pnginfo=note)
+    return buf.getvalue()
+
+
+def _name_pattern_uvs(doc: dict, worn: dict[int, int]) -> None:
+    """Give the faces of each patterned material (index -> uv set) that uv set again as
+    PATTERN_UV (the same data, listed twice)."""
+    for mesh in doc.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            at, k = prim.get("attributes") or {}, prim.get("material")
+            at.pop(PATTERN_UV, None)
+            if k in worn and f"TEXCOORD_{worn[k]}" in at:
+                at[PATTERN_UV] = at[f"TEXCOORD_{worn[k]}"]
+
+
+def stencil_tone(mask_png: Path, override: float, tiling: float = 1.0) -> bytes | None:
+    """The stencil as a grey multiplier image (sRGB-encoded so it reads back linear):
+    the marked areas of the stencil's first `override` channels darken the paint under
+    them, the way StarBreaker's add-on reads the game's stencils. None if unreadable."""
+    import numpy as np
     try:
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
@@ -324,11 +357,7 @@ def stencil_tone(mask_png: Path, override: float) -> bytes | None:
         if ch.max() - ch.min() < 0.02:
             continue  # a flat channel marks nothing
         tone *= STENCIL_TONE + (1.0 - STENCIL_TONE) * ch
-    srgb = np.where(tone <= 0.0031308, tone * 12.92, 1.055 * np.power(tone, 1 / 2.4) - 0.055)
-    img = Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype("uint8"), "L").convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return buf.getvalue()
+    return _pattern_png(np.repeat(tone[..., None], 3, axis=2), tiling)
 
 
 def _bare_metal(sm: dict | None) -> bool:
@@ -529,18 +558,11 @@ def camo_colors(colors: list[list[float]]) -> list[list[float]]:
     return [[v * k for v in c] for c in colors]
 
 
-# note in a camo image: its average color (linear rgb), read back for prints
-PATTERN_TONE = "pattern tone"
-
-
-def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float) -> bytes | None:
+def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float,
+                 tiling: float = 1.0) -> bytes | None:
     """Base color image for a stencil with its own colors: each channel's areas in its
     color, the panel's paint where none is marked. A channel flat all over marks nothing."""
-    import io
-
     import numpy as np
-    from PIL import Image
-    from PIL.PngImagePlugin import PngInfo
     try:
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
@@ -555,16 +577,11 @@ def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], o
         w = _crisp_share(w, max(1, min(4, 2048 // max(w.shape[:2]))))
     w = w / np.maximum(w.sum(axis=2, keepdims=True), 1.0) * opacity
     col = w @ np.asarray([colors[c][:3] for c in used]) + (1 - w.sum(axis=2, keepdims=True)) * np.asarray(base[:3])
-    srgb = np.where(col <= 0.0031308, col * 12.92, 1.055 * np.power(np.clip(col, 0, 1), 1 / 2.4) - 0.055)
-    # prints color a part in one tone: the pattern's average
-    note = PngInfo()
-    note.add_text(PATTERN_TONE, " ".join(f"{v:.5f}" for v in col.reshape(-1, 3).mean(axis=0)))
-    buf = io.BytesIO()
-    Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype("uint8"), "RGB").save(buf, "PNG", pnginfo=note)
-    return buf.getvalue()
+    return _pattern_png(col, tiling)
 
 
-def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float) -> bytes | None:
+def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float,
+                    tiling: float = 1.0) -> bytes | None:
     """Base color image for a tint-override stencil.
 
     A camo "generator" stencil (blue marks the camo, green its pattern inside the blue:
@@ -574,10 +591,7 @@ def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]]
     nothing. Other stencils lay each channel's areas in its color (blue first, red on top:
     the Avenger's grey black red camo in three greys). A channel flat all over marks
     nothing."""
-    import io
-
     import numpy as np
-    from PIL import Image
     try:
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
@@ -600,10 +614,7 @@ def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]]
             continue
         w = (ch * opacity)[..., None]
         col = col * (1 - w) + np.asarray(colors[c][:3]) * w
-    srgb = np.where(col <= 0.0031308, col * 12.92, 1.055 * np.power(np.clip(col, 0, 1), 1 / 2.4) - 0.055)
-    buf = io.BytesIO()
-    Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype("uint8"), "RGB").save(buf, "PNG")
-    return buf.getvalue()
+    return _pattern_png(col, tiling)
 
 
 # how far a generator stencil's pattern lifts the camo back toward the panel color
@@ -740,6 +751,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
     changed = 0
     neutral: dict = {}   # texture index -> its neutral copy
     drawn: dict[bytes, int] = {}   # stencil image -> its texture index
+    worn: dict[int, int] = {}      # material wearing a pattern -> its uv set
     mounted = _split_mounted_materials(doc, prefix, own_paint or set()) if prefix and liv is not None else set()
     for mi, m in enumerate(doc.get("materials", [])):
         ex = m.get("extras") or {}
@@ -813,6 +825,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             st = _texture(sm, "stencil", "TexSlot7")
             if st and (root / st).is_file():
                 uv = 1 if _param(sm, "UseUV2ForStencil", 0) > 0.5 else 0
+                tiling = _param(sm, "StencilTiling", 1.0) or 1.0
                 flecks, camo = _stencil_specs(sm), _stencil_paints(sm)
                 if flecks:
                     png, mr = stencil_flecks(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1], *flecks)
@@ -820,25 +833,26 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 elif camo:
                     png, mr = stencil_camo(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
                                            camo_colors(camo),
-                                           max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))), None
+                                           max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling), None
                     if png:
                         pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 elif _param(sm, "StencilTintOverride", 0) > 0:
                     png, mr = stencil_palette(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
                                               _stencil_colors(sm, new),
-                                              max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))), None
+                                              max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling), None
                     pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 else:
-                    png, mr = stencil_tone(root / st, 1), None
+                    png, mr = stencil_tone(root / st, 1, tiling), None
                 if png:
-                    tiling = _param(sm, "StencilTiling", 1.0) or 1.0
+                    if not flecks:
+                        worn[mi] = uv
                     ext = {"KHR_texture_transform": {"scale": [tiling, tiling]}}
                     if png not in drawn:   # panels in the same camo share one image
                         bin_, drawn[png] = _add_texture(doc, bin_, png)
                     pbr["baseColorTexture"] = {"index": drawn[png], "texCoord": uv, "extensions": ext}
                     if mr:
-                        bin_, mi = _add_texture(doc, bin_, mr)
-                        pbr["metallicRoughnessTexture"] = {"index": mi, "texCoord": uv, "extensions": ext}
+                        bin_, mri = _add_texture(doc, bin_, mr)
+                        pbr["metallicRoughnessTexture"] = {"index": mri, "texCoord": uv, "extensions": ext}
                         pbr["metallicFactor"], pbr["roughnessFactor"] = 1.0, 1.0
                     _use_extension(doc, "KHR_texture_transform")
                     touched = True
@@ -858,6 +872,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         if not exts:
             m.pop("extensions", None)
         changed += touched
+    _name_pattern_uvs(doc, worn)
     return bin_, changed
 
 

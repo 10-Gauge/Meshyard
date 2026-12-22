@@ -15,6 +15,9 @@ import trimesh
 
 # Triangles along a paint line are split until their edges are no longer than this (mm).
 LINE_EDGE_MM = 0.25
+# Triangles in a camo are first split until their edges are no longer than this (mm): the
+# few big triangles of a flat panel would straddle whole patches of it.
+PATTERN_EDGE_MM = 0.6
 # At most this many rounds of splitting (each halves the edges along the line).
 MAX_ROUNDS = 7
 # Rounds of averaging the surface normals used to look colors up.
@@ -505,3 +508,65 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     faces_lab = _drop_islands(out, faces_lab, min_island)
     log(f"  sharpened {len(crossing):,} paint line edges ({start:,} -> {len(F):,} triangles)")
     return out, faces_lab
+
+
+def cut_pattern(mesh: trimesh.Trimesh, labels: np.ndarray, region: int, color_at, k: int,
+                edge_mm: float = LINE_EDGE_MM, detail_mm: float = 0.0, log=print):
+    """Cut the faces labeled `region` along the lines of the pattern they wear.
+    color_at(points, normals) gives the pattern's color (0..k-1). The lines are cut where
+    they are found, not smoothed: the source is a clean image, and a digital camo's square
+    steps would melt into blobs. Returns (new mesh, color of each face)."""
+    V = np.asarray(mesh.vertices, float).copy()
+    F = np.asarray(mesh.faces, np.int64).copy()
+    N = _smooth_normals(F, np.asarray(mesh.vertex_normals, float), NORMAL_ROUNDS)
+    face_lab = np.asarray(labels).copy()
+    start = len(F)
+    lab = np.zeros(len(V), np.int64)         # only the region's vertices get a real one
+    todo = np.unique(F[face_lab == region])
+    if not len(todo):
+        return mesh, face_lab
+    lab[todo] = color_at(V[todo], N[todo])
+    for _ in range(3 * MAX_ROUNDS):
+        edges, fe = _unique_edges(F)
+        mine = face_lab == region
+        fl = lab[F]
+        mixed = mine & ((fl[:, 0] != fl[:, 1]) | (fl[:, 1] != fl[:, 2]))
+        limit = np.full(len(edges), np.inf)
+        limit[fe[mine].ravel()] = max(PATTERN_EDGE_MM, edge_mm)
+        limit[fe[mixed].ravel()] = edge_mm
+        rows = np.nonzero(np.linalg.norm(V[edges[:, 0]] - V[edges[:, 1]], axis=1) > limit)[0]
+        if not len(rows):
+            break
+        e = edges[rows]
+        mid, nm = (V[e[:, 0]] + V[e[:, 1]]) / 2, _unit(N[e[:, 0]] + N[e[:, 1]])
+        new_vertex = np.full(len(edges), -1, np.int64)
+        new_vertex[rows] = np.arange(len(V), len(V) + len(e))
+        V, N = np.vstack([V, mid]), np.vstack([N, nm])
+        lab = np.concatenate([lab, color_at(mid, nm)])
+        F, parent = _split(F, fe, new_vertex)
+        face_lab = face_lab[parent]
+
+    edges, fe = _unique_edges(F)
+    inside = np.zeros(len(edges), bool)
+    inside[fe[face_lab == region].ravel()] = True
+    crossing = np.nonzero(inside & (lab[edges[:, 0]] != lab[edges[:, 1]]))[0]
+    a, b = edges[crossing, 0], edges[crossing, 1]
+    lo, hi = np.zeros(len(crossing)), np.ones(len(crossing))
+    for _ in range(SEARCH_STEPS):
+        t = (lo + hi) / 2
+        same = color_at(V[a] + t[:, None] * (V[b] - V[a]), _unit(N[a] + t[:, None] * (N[b] - N[a]))) == lab[a]
+        lo, hi = np.where(same, t, lo), np.where(same, hi, t)
+    t = np.clip((lo + hi) / 2, 0.03, 0.97)
+    new_vertex = np.full(len(edges), -1, np.int64)
+    new_vertex[crossing] = np.arange(len(V), len(V) + len(crossing))
+    old, whole = len(V), F
+    V = np.vstack([V, V[a] + t[:, None] * (V[b] - V[a])])
+    F, parent = _split(F, fe, new_vertex)
+    corner = F < old
+    first = F[np.arange(len(F)), np.argmax(corner, axis=1)]
+    first = np.where(corner.any(axis=1), first, whole[parent, 0])
+    face_lab = np.where(face_lab[parent] == region, lab[first], face_lab[parent])
+    out = trimesh.Trimesh(V, F, process=False)
+    face_lab = _drop_islands(out, face_lab, max(MIN_ISLAND_MM2, float(detail_mm or 0.0) ** 2))
+    log(f"  cut {len(crossing):,} pattern edges ({start:,} -> {len(F):,} triangles)")
+    return out, face_lab
