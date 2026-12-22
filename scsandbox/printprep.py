@@ -796,7 +796,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 2
+STAND_PREVIEW_VERSION = 3
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
@@ -1611,9 +1611,9 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
     front. The post stays behind the bevel.
 
     The plate scales with the model, but never below what the nozzle prints: every
-    letter stroke is at least min_stroke wide and the logo at least PLATE_LOGO_MIN_MM
-    tall, so a small ship gets a taller face (and a wider base if the text needs it)
-    rather than lettering too fine to print."""
+    letter stroke is at least min_stroke wide and the logo at least _logo_min_size, so a
+    small ship gets a taller face (and a wider base if the text needs it) rather than
+    lettering too fine to print."""
     s.shape = "rect"
     s.base_w = float(np.clip(0.55 * model_w, 50.0, 400.0))
     s.base_d = float(np.clip(0.4 * model_d, 35.0, 300.0))
@@ -1637,6 +1637,7 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
         s.base_t = max(s.base_t, face_need * math.sin(math.radians(PLATE_ANGLE)) + PLATE_FOOT)
         s.base_w = max(s.base_w, need_w + 2 * PLATE_MARGIN_U)
         s.text_band = _bevel_run(s) + 4.0
+        s.base_d = max(s.base_d, s.text_band + 2 * s.post_r + 4.0)   # the post clears the bevel
     else:
         s.base_t, s.text_band = 5.0, 0.0
 
@@ -1650,14 +1651,17 @@ PLATE_FOOT = 1.5          # the bevel starts this high above the bed (keeps a cr
 TEXT_RELIEF_MM = 0.8
 PLATE_MARGIN_U, PLATE_MARGIN_V = 3.0, 1.2   # mm kept clear around the plate's contents
 PLATE_PX_MM = 20.0        # plate raster resolution
-# Smallest printable plate detail: letter strokes, logo lines and the gaps between them
-# are at least this many nozzle widths (0.6 mm with a 0.4 mm nozzle), whatever the scale.
+# Letter strokes are at least this many nozzle widths (0.6 mm with a 0.4 mm nozzle),
+# whatever the scale.
 PLATE_STROKE_NOZZLES = 1.5
 PLATE_STROKE_MIN_MM = 0.5
 PLATE_LINE2_RATIO = 0.7   # the second line's size against the first
 PLATE_LINE_SPACING = 0.18  # gap between the lines, as a share of the first line's size
-PLATE_GAP_SHARE = 0.75   # narrowest gap kept in a logo, as a share of the narrowest stroke
-PLATE_LOGO_MIN_MM = 11.0  # a logo shorter than this loses its shape once simplified
+# Smallest logo: this tall for a compact badge, less for a wide wordmark (the same area).
+# About the size on a 1:100 S-65 Stingray, which printed cleanly. Logos are never redrawn
+# to suit the nozzle: a small ship gets a bigger plate instead.
+PLATE_LOGO_H_MM = 18.0
+PLATE_LOGO_AREA_MM2 = 430.0
 
 
 def _bevel_run(s: StandSpec) -> float:
@@ -1678,7 +1682,7 @@ def _base_box(s: StandSpec):
 
 def _plate_font(size: int):
     from PIL import ImageFont
-    for name in ("arialbd.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"):
+    for name in ("arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"):
         try:
             return ImageFont.truetype(name, size)
         except OSError:
@@ -1728,10 +1732,16 @@ def _plate_logo_mask(s: StandSpec):
     return a[r[0]:r[-1] + 1, c[0]:c[-1] + 1]
 
 
+def _logo_min_size(m: np.ndarray) -> tuple[float, float]:
+    """(width, height) in mm: the smallest a logo is printed, keeping its proportions."""
+    aspect = m.shape[1] / m.shape[0]
+    h = min(PLATE_LOGO_H_MM, math.sqrt(PLATE_LOGO_AREA_MM2 / aspect))
+    return h * aspect, h
+
+
 def _plate_min_box(s: StandSpec) -> tuple[float, float]:
     """(width, height) in mm the plate's contents need at their smallest printable size:
-    the lines at their floor sizes, the logo at PLATE_LOGO_MIN_MM (or the text's height
-    when that's taller)."""
+    the lines at their floor sizes, the logo at _logo_min_size."""
     lines = [t for t in (s.text, s.text2) if t]
     px = PLATE_PX_MM
     text_w = text_h = 0.0
@@ -1744,60 +1754,10 @@ def _plate_min_box(s: StandSpec) -> tuple[float, float]:
     logo_w = 0.0
     m = _plate_logo_mask(s)
     if m is not None:
-        h = max(h, PLATE_LOGO_MIN_MM)
-        logo_w = h * m.shape[1] / m.shape[0]
-    if lines and m is not None:
-        w = max(logo_w + 2.0 + text_w, 3 * logo_w)   # the logo takes at most a third
-    else:
-        w = logo_w + text_w
+        logo_w, logo_h = _logo_min_size(m)
+        h = max(h, logo_h)
+    w = logo_w + text_w + (2.0 if lines and m is not None else 0.0)
     return w + 0.5, h + 0.2
-
-
-def _long_thin_lines(a: np.ndarray, width_px: float, min_len_px: float) -> np.ndarray:
-    """The parts of mask a narrower than width_px that run at least min_len_px (lines,
-    not dots or a letter's stroke), redrawn along their centerline at width_px."""
-    from scipy import ndimage
-    from skimage.morphology import skeletonize
-    r = max(1, int(round(width_px / 2)))
-    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
-    disk = xx * xx + yy * yy <= r * r
-    thin = a & ~ndimage.binary_opening(a, structure=disk)
-    lab, n = ndimage.label(thin, structure=np.ones((3, 3), bool))
-    if not n:
-        return np.zeros_like(a)
-    ok = [i + 1 for i, b in enumerate(ndimage.find_objects(lab))
-          if max(b[0].stop - b[0].start, b[1].stop - b[1].start) >= min_len_px]
-    if not ok:
-        return np.zeros_like(a)
-    return ndimage.binary_dilation(skeletonize(np.isin(lab, ok)), structure=disk)
-
-
-def simplify_mask(a: np.ndarray, min_px: float) -> np.ndarray:
-    """A raised 2D mask made printable at min_px (the narrowest stroke, in pixels).
-    Detail finer than that is smoothed away: tiny lettering melts into the shape around
-    it or disappears. Long thin lines are kept instead, either way round: a hairline
-    outline is thickened to min_px, and a hairline gap that draws the logo (between an
-    outline and what it frames, between wing feathers) is opened to a gap the nozzle
-    leaves (GAP_SHARE of min_px). Leftover specks and pinholes go."""
-    from scipy import ndimage
-    pad = int(2 * min_px) + 4
-    a = np.pad(a.astype(bool), pad)
-    min_len = 6 * min_px
-    gap_px = PLATE_GAP_SHARE * min_px
-    # low-pass: features (raised or gaps) under about min_px wide fall below the threshold
-    body = ndimage.gaussian_filter(a.astype(np.float32), sigma=min_px / 2.5) > 0.5
-    gaps = _long_thin_lines(~a, gap_px, min_len)
-    out = (body | _long_thin_lines(a, min_px, min_len)) & ~gaps
-    speck = 5 * min_px * min_px
-    lab, n = ndimage.label(out)
-    if n:
-        sizes = ndimage.sum(out, lab, range(1, n + 1))
-        out = np.isin(lab, np.nonzero(sizes >= speck)[0] + 1)
-    lab, n = ndimage.label(~out)
-    if n:
-        sizes = ndimage.sum(~out, lab, range(1, n + 1))
-        out |= np.isin(lab, np.nonzero(sizes < speck)[0] + 1)
-    return out[pad:-pad, pad:-pad]
 
 
 def _plate_text(s: StandSpec):
@@ -1805,8 +1765,7 @@ def _plate_text(s: StandSpec):
     x and v up the bevelled face; None without a plate. Layout: the logo (if any) on
     the left at the face's full height, then the text: one line, or two with the
     second about 70% the size of the first, each centered. Nothing goes below the
-    printable minimum (min_stroke): the lines keep their floor sizes and the logo is
-    simplified to what the nozzle can draw."""
+    printable minimum: the lines keep their floor sizes and the logo its _logo_min_size."""
     if not _has_plate(s):
         return None
     from PIL import Image, ImageDraw
@@ -1815,17 +1774,17 @@ def _plate_text(s: StandSpec):
     box_w, box_h = (x1 - x0) - 2 * PLATE_MARGIN_U, face_len - 2 * PLATE_MARGIN_V
     px_mm = PLATE_PX_MM  # render at 20 px per mm, then sample at the grid's resolution
     W, H = int(box_w * px_mm), max(1, int(box_h * px_mm))
-    min_px = s.min_stroke * px_mm
 
     logo = None
     m = _plate_logo_mask(s)
     if m is not None:
         mi = Image.fromarray((m * 255).astype(np.uint8))
         lw = max(1, int(round(mi.width * H / max(mi.height, 1))))
-        lw = min(lw, W // 3 if (s.text or s.text2) else W)
-        lh = max(1, int(round(mi.height * lw / max(mi.width, 1))))
-        small = np.asarray(mi.resize((lw, lh), Image.LANCZOS)) > 127
-        logo = Image.fromarray((simplify_mask(small, min_px) * 255).astype(np.uint8))
+        if s.text or s.text2:   # a third of the plate, or its smallest size if that's more
+            lw = min(lw, max(W // 3, int(math.ceil(_logo_min_size(m)[0] * px_mm))))
+        lw = min(lw, W)
+        lh = min(H, max(1, int(round(mi.height * lw / max(mi.width, 1)))))
+        logo = mi.resize((lw, lh), Image.LANCZOS)
     gap = int(0.5 * px_mm * 4) if logo is not None and (s.text or s.text2) else 0
     text_w = W - (logo.width if logo is not None else 0) - gap
 
