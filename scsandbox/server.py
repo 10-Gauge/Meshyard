@@ -101,6 +101,7 @@ class App:
 
     def job_model(self, channel: str, asset_id: int, variant: str, spawn: bool, gear_up: bool = False,
                   weapons: str | None = None, vtol: bool = False, flight: bool = False, paint: str = "",
+                  fins: bool = False,
                   picks: dict | None = None):
         inst = self.install(channel)
         asset = catalog.get(self.con(inst), asset_id)
@@ -109,8 +110,8 @@ class App:
         picks = loadout.check(inst, asset, picks) if variant != "animated" else {}
 
         def fn(log):
-            if (gear_up or weapons or vtol or flight or _shape_pending(inst, asset, self.settings)) and variant != "animated":
-                glb = _posed(inst, self.settings, asset, variant, gear_up, weapons, log, vtol, flight)
+            if (gear_up or weapons or vtol or flight or fins or _shape_pending(inst, asset, self.settings)) and variant != "animated":
+                glb = _posed(inst, self.settings, asset, variant, gear_up, weapons, log, vtol, flight, fins)
                 glb = loadout.loadout_glb(inst, self.settings, asset, glb, variant, picks, log)
                 glb = paints.painted_glb(inst, self.settings, asset, glb, paint, log)
                 if spawn:
@@ -118,7 +119,7 @@ class App:
                     log("queued for the Blender sandbox")
                 return {"url": f"/files/model/{inst.channel}/{inst.build_id}/{quote(glb.name)}",
                         "path": str(glb), "gear": "up" if gear_up else "down", "weapons": weapons or "",
-                        "vtol": vtol, "flight": flight}
+                        "vtol": vtol, "flight": flight, "fins": fins}
             if variant == "animated":
                 pkg = models.package_for(inst, self.settings, asset, log=log)
                 if spawn:
@@ -217,8 +218,9 @@ class App:
         if not asset:
             raise LookupError("asset not found")
         gear_up, weapons, vtol, flight = b.get("gear") == "up", _weapons(b), bool(b.get("vtol")), bool(b.get("flight"))
-        if gear_up or weapons or vtol or flight or _shape_pending(inst, asset, self.settings):
-            shaped = lambda variant, log: _posed(inst, self.settings, asset, variant, gear_up, weapons, log, vtol, flight)  # noqa: E731
+        fins = bool(b.get("fins"))
+        if gear_up or weapons or vtol or flight or fins or _shape_pending(inst, asset, self.settings):
+            shaped = lambda variant, log: _posed(inst, self.settings, asset, variant, gear_up, weapons, log, vtol, flight, fins)  # noqa: E731
         else:
             shaped = lambda variant, log: models.glb_for(inst, self.settings, asset, variant, log=log)  # noqa: E731
         paint = str(b.get("paint") or "")  # the livery picked in the viewer (painted 3MF prints, exports)
@@ -381,10 +383,11 @@ def _weapons(b: dict) -> str | None:
     return w if w in ("out", "in") else None
 
 
-def _posed(inst, settings, asset, variant, gear_up, weapons, log, vtol=False, flight=False):
+def _posed(inst, settings, asset, variant, gear_up, weapons, log, vtol=False, flight=False, fins=False):
     """The model with its landing gear up, weapons deployed and/or VTOL mode, with plain-language errors."""
     try:
-        return gear.posed_glb(inst, settings, asset, variant, gear_up=gear_up, weapons=weapons, log=log, vtol=vtol, flight=flight)
+        return gear.posed_glb(inst, settings, asset, variant, gear_up=gear_up, weapons=weapons, log=log, vtol=vtol, flight=flight,
+                              fins=fins)
     except gear.NoPose as e:
         if e.kind == "gear":
             raise LookupError(f"{asset['name']} can't show its landing gear up: {e}") from e
@@ -392,11 +395,13 @@ def _posed(inst, settings, asset, variant, gear_up, weapons, log, vtol=False, fl
             raise LookupError(f"{asset['name']} has no VTOL mode ({e}).") from e
         if e.kind == "flight":
             raise LookupError(f"{asset['name']} has no flight mode flaps ({e}).") from e
+        if e.kind == "fins":
+            raise LookupError(f"{asset['name']} has no stabilizers that open: the game has no animation for them.") from e
         raise LookupError(f"{asset['name']} has no deployable weapons ({e}).") from e
     except tools.ToolError as e:
         if "blender" in str(e).lower() and "not found" in str(e).lower():
-            raise LookupError("Landing gear up, deployed weapons, folded wings, VTOL and flight mode need Blender (blender.org): they use "
-                              "the StarBreaker add-on to read the ship's animations.") from e
+            raise LookupError("Landing gear up, deployed weapons, folded wings, VTOL, flight mode and open stabilizers need Blender (blender.org): they use "
+                              "the StarBreaker add-on to read the model's animations.") from e
         raise
 
 
@@ -591,6 +596,7 @@ def make_handler(app: App):
                                                            b.get("variant", "preview"), bool(b.get("spawn")),
                                                            gear_up=b.get("gear") == "up", weapons=_weapons(b),
                                                            vtol=bool(b.get("vtol")), flight=bool(b.get("flight")),
+                                                           fins=bool(b.get("fins")),
                                                            paint=str(b.get("paint") or ""), picks=_picks(b))})
                 if p == "/api/character/build":
                     return self.json({"job": app.job_character(b.get("channel"), b)})

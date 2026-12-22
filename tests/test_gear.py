@@ -203,3 +203,57 @@ def test_mirror_name_swaps_sides():
     assert gear._mirror_name("anvil_hornet_left_wing_landinggear.cdf") == "anvil_hornet_right_wing_landinggear.cdf"
     assert gear._mirror_name("LG_BackRight_Foot") == "LG_BackLeft_Foot"
     assert gear._mirror_name("anvil_hornet_front_landinggear.cdf") is None
+
+
+def test_bombs_and_missiles_are_ordnance():
+    assert gear.is_ordnance({"category": "scitem", "subcategory": "ships/weapons/missiles", "record": "BOMB_S10_FSKI_Colossus"})
+    assert gear.is_ordnance({"category": "scitem", "subcategory": "", "record": "TORP_S10_Example"})
+    assert not gear.is_ordnance({"category": "scitem", "subcategory": "ships/weapons/guns", "record": "KLWE_LaserRepeater_S3"})
+    assert not gear.is_ordnance({"category": "spaceships", "record": "BOMB_like_ship_name"})
+
+
+def test_stabilizers_out_poses_a_bomb_without_ship_shapes(tmp_path, monkeypatch):
+    """A bomb's fins open from its own "deploy" clip. A bomb has no gear, landed shape or
+    doors, so none of those are worked out, and no part is hidden as landing gear."""
+    glb, fins = _gun_ship(tmp_path)   # the "arm" stands in for a tail fin
+    from scsandbox import models
+    monkeypatch.setattr(models, "glb_for", lambda *a, **k: glb)
+    monkeypatch.setattr(gear, "_pose_path", lambda install, asset, kind="gear": tmp_path / f"X.{kind}.json")
+    monkeypatch.setattr(gear, "blender_available", lambda settings: True)
+    calls, hides = [], []
+
+    def fake_pose(install, settings, asset, log=print, kind="gear"):
+        calls.append(kind)
+        return fins
+
+    real_apply = gear.apply_pose
+
+    def spy_apply(g, o, p, log=print, hide_gear=True, skip=None):
+        hides.append(hide_gear)
+        return real_apply(g, o, p, log, hide_gear=hide_gear, skip=skip)
+
+    monkeypatch.setattr(gear, "pose_for", fake_pose)
+    monkeypatch.setattr(gear, "apply_pose", spy_apply)
+    bomb = {"record": "BOMB_S10_FSKI_Colossus", "category": "scitem", "subcategory": "ships/weapons/missiles"}
+    out = gear.posed_glb(None, {}, bomb, "preview", fins=True, log=lambda *_: None)
+    assert out.name == "ship.preview-l.fins.glb"
+    assert calls[0] == "fins" and "landed" not in calls and "closed" not in calls
+    assert hides == [False]
+    sc = trimesh.load(out, force="scene")
+    assert abs(sc.graph.get("anim_cannon_left")[0][1, 3] - 1) < 1e-6   # the fin swung out
+    assert "Ship_LandingGear_Front_Anim" in sc.graph.nodes_geometry
+    assert gear.posed_glb(None, {}, bomb, "preview") == glb   # stabilizers in: the export as is
+
+
+def test_stabilizers_out_keeps_covers_and_doors_shut():
+    """The Colossus's deploy clip also slides its side doors back, opening the nose. With
+    the stabilizers out only the fins and the tail they hang from move; covers, doors and
+    hatches (by name or source node) stay as exported."""
+    mv = {"bind": np.eye(4).tolist(), "posed": np.eye(4).tolist()}
+    objects = {n: dict(mv) for n in ("Body_mesh_1_back_body", "Body_mesh_2_right_door", "left_door_mesh",
+                                     "grid_top_mesh", "fine_01_mesh", "nose_cover", "tail_mesh_2_tail_anim",
+                                     "bigwing_01_mesh", "rear_fin_06_mesh", "Hatch.001", "part_7")}
+    objects["part_7"] = dict(mv, source="Bay_Panel_Left")
+    kept = gear.shut_covers(objects)
+    assert set(objects) - set(kept) == {"Body_mesh_2_right_door", "left_door_mesh", "nose_cover", "Hatch.001", "part_7"}
+    assert {"grid_top_mesh", "bigwing_01_mesh", "rear_fin_06_mesh", "Body_mesh_1_back_body"} <= set(kept)

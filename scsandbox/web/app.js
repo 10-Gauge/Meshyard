@@ -238,6 +238,8 @@ function select(a, li) {
   $("weapons-row").hidden = a.category !== "spaceships";
   $("vtol-row").hidden = a.category !== "spaceships";
   $("flight-row").hidden = a.category !== "spaceships";
+  // bombs, missiles and torpedoes ("BOMB_S10_FSKI_Colossus") can open their stabilizer fins
+  $("fins-row").hidden = !(a.category === "scitem" && (/weapons\/missiles/i.test(a.subcategory || "") || /^(bomb|misl|missile|torp|torpedo)_/i.test(a.record || "")));
   $("p-thin").hidden = true;
   $("p-thin").innerHTML = "";
   loadPaints(a);
@@ -273,7 +275,8 @@ async function loadModel(variant, spawn = false) {
     const weapons = weaponsOut() && variant !== "animated" ? "out" : "";
     const vtol = !!vtolOn() && variant !== "animated";
     const flight = !!flightOn() && variant !== "animated";
-    const { job } = await api("/api/model", { channel: state.channel, id: a.id, variant, spawn, gear, weapons, vtol, flight,
+    const fins = !!finsOn() && variant !== "animated";
+    const { job } = await api("/api/model", { channel: state.channel, id: a.id, variant, spawn, gear, weapons, vtol, flight, fins,
       paint: variant === "animated" ? "" : paintId() });
     trackJob(job, (r) => { if (!spawn && state.selected === a) showModel(r.url); },
       (err) => { if (!spawn && state.selected === a) viewerMsg("Export failed: " + err.split("\n").slice(-3).join(" ")); });
@@ -287,6 +290,8 @@ const vtolOn = () => $("b-vtol").checked && !$("vtol-row").hidden && state.selec
 $("b-vtol").onchange = () => loadModel(state.variant || "preview");
 const flightOn = () => $("b-flight").checked && !$("flight-row").hidden && state.selected && !state.selected.figure;
 $("b-flight").onchange = () => loadModel(state.variant || "preview");
+const finsOn = () => $("b-fins").checked && !$("fins-row").hidden && state.selected && !state.selected.figure;
+$("b-fins").onchange = () => loadModel(state.variant || "preview");
 $("b-preview").onclick = () => loadModel("preview");
 $("b-full").onclick = () => loadModel("full");
 $("b-spawn").onclick = () => loadModel("full", true);
@@ -485,7 +490,7 @@ $("b-export").onclick = async () => {
 
 // ---------- character builder ----------
 // The print / thin-part / export requests are about an indexed asset or a built figure.
-function target(a) { return a.figure ? { figure: a.figure, label: a.name } : { id: a.id, gear: gearUp() ? "up" : "down", weapons: weaponsOut() ? "out" : "", vtol: !!vtolOn(), flight: !!flightOn(), paint: paintId() }; }
+function target(a) { return a.figure ? { figure: a.figure, label: a.name } : { id: a.id, gear: gearUp() ? "up" : "down", weapons: weaponsOut() ? "out" : "", vtol: !!vtolOn(), flight: !!flightOn(), fins: !!finsOn(), paint: paintId() }; }
 
 const chars = { on: false, slots: [], picks: {}, loadedBody: null };
 
