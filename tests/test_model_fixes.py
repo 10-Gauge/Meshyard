@@ -154,3 +154,51 @@ def test_decal_lying_on_nothing_is_found():
 def test_decal_on_the_hull_stays():
     doc, bin_ = _decal_doc((0, 0.003, 0))      # a few mm proud of the plate, mid-triangle
     assert models.stray_decals(doc, bin_) == []
+
+
+def _item_doc(ship_children, nodes, faces, weighted=()):
+    """A ship whose parts are plain meshes of the given face counts; `weighted` ones have skin weights."""
+    return {"scene": 0, "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Ship", "children": ship_children}] + nodes,
+            "accessors": [{"count": n * 3} for n in faces], "skins": [{"joints": [0]}],
+            "meshes": [{"primitives": [{"indices": k, "attributes": {"POSITION": 0, **(
+                {"JOINTS_0": 0, "WEIGHTS_0": 0} if k in weighted else {})}}]} for k in range(len(faces))]}
+
+
+def _fix_items(doc, tmp_path):
+    glb = tmp_path / "ship.glb"
+    models._write_glb(glb, doc, b"")
+    fixed = models.fix_item_meshes(glb)
+    return fixed, models._read_glb(glb)[0]["nodes"]
+
+
+def _guns(meshes):
+    nodes = []
+    for m in meshes:
+        k = len(nodes) + 1
+        nodes += [{"name": "hardpoint_gun", "children": [k + 1]}, {"name": "Gun", "children": [k + 2]},
+                  {"name": "barrel_01", "mesh": m}]
+    return list(range(1, len(nodes), 3)), nodes
+
+
+def test_repeated_items_still_share_the_mesh_most_copies_use(tmp_path):
+    kids, nodes = _guns([0, 0, 0, 1])
+    fixed, out = _fix_items(_item_doc(kids, nodes, [10, 99]), tmp_path)
+    assert fixed == 1 and [out[k]["mesh"] for k in (3, 6, 9, 12)] == [0, 0, 0, 0]
+
+
+def test_interior_on_a_hardpoint_keeps_its_own_parts(tmp_path):
+    # the interior hangs on a hardpoint like an item: its lamps, chairs and extinguisher
+    # have no name, or share one, and aren't copies of each other
+    nodes = [{"name": "hardpoint_oc_rear", "children": [2]}, {"name": "interior_rear", "children": [3, 4, 5, 6, 7, 8]},
+             {"mesh": 0}, {"mesh": 0}, {"mesh": 1, "skin": 0},
+             {"name": "panel", "mesh": 0}, {"name": "panel", "mesh": 0}, {"name": "panel", "mesh": 2}]
+    fixed, out = _fix_items(_item_doc([1], nodes, [10, 20, 30], weighted={1}), tmp_path)
+    assert fixed == 0 and [nd["mesh"] for nd in out if "mesh" in nd] == [0, 0, 1, 0, 0, 2]
+
+
+def test_skinned_part_never_gets_a_mesh_without_weights(tmp_path):
+    kids, nodes = _guns([0, 0, 1])
+    nodes[8]["skin"] = 0
+    fixed, out = _fix_items(_item_doc(kids, nodes, [10, 99], weighted={1}), tmp_path)
+    assert fixed == 0 and out[9]["mesh"] == 1

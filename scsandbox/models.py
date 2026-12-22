@@ -29,10 +29,13 @@ VARIANTS = {
 # without its mesh (the Idris's remote turret bodies) or with another item's.
 # The -f tags: models from before the color variants (a gun's red or chrome version)
 # were exported with their base model's paint, and some guns' parts out of place.
-FILE_TAG = {"print": "print-f",     # exported with material names
-            "full": "full-f",
-            "preview": "preview-f"}  # LOD 1, eighth-size textures, no lights
-OLD_TAGS = {"print": ("print-m", "print-e"), "full": ("full", "full-e"), "preview": ("preview-d", "preview-e")}
+# The -g tags: the repeated item repair mixed up a ship's nameless interior parts, and the
+# meshes they had can't be told from the file afterwards.
+FILE_TAG = {"print": "print-g",     # exported with material names
+            "full": "full-g",
+            "preview": "preview-g"}  # LOD 1, eighth-size textures, no lights
+OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e", "full-f"),
+            "preview": ("preview-d", "preview-e", "preview-f")}
 # Past this the viewer model is exported again lighter (LOD 2, sixteenth-size textures).
 PREVIEW_MAX_BYTES = 250 * 2**20
 _locks: dict[str, threading.Lock] = {}
@@ -1399,6 +1402,12 @@ def fix_tagged_geometry(glb: Path, install: Install, settings: dict, log=print) 
     return fixed
 
 
+def _has_weights(mesh: dict) -> bool:
+    """True for a mesh made to be bent by a skeleton. A node with a skin has to keep one:
+    without the weights the viewer can't load the model at all."""
+    return any("JOINTS_0" in p.get("attributes", {}) for p in mesh.get("primitives", []))
+
+
 def _base_name(s) -> str:
     return re.sub(r"(_\d+)+$", "", str(s or "").lower())
 
@@ -1450,7 +1459,8 @@ def rebind_borrowed_meshes(doc: dict) -> tuple[int, int]:
     for i in borrowed:
         own = _base_name(nodes[i]["name"])
         wrong = nodes[i]["mesh"]
-        cands = [c for c in by_name.get(own, []) if c != wrong]
+        cands = [c for c in by_name.get(own, []) if c != wrong
+                 and _has_weights(meshes[c]) == ("skin" in nodes[i])]
         if not cands:
             del nodes[i]["mesh"]
             dropped += 1
@@ -1490,7 +1500,13 @@ def fix_borrowed_meshes(glb: Path, log=print) -> int:
 
 
 def fix_item_meshes(glb: Path, log=print) -> int:
-    """Give every part of a repeated loadout item the mesh most copies use. Returns fixes."""
+    """Give every part of a repeated loadout item the mesh most copies use. Returns fixes.
+
+    Only parts their names can tell apart are compared. StarBreaker 0.4.0 hangs a ship's
+    whole interior on a hardpoint ("hardpoint_oc_rear"), so it looks like one item with
+    hundreds of nameless parts, or several of one name: those aren't copies of each other.
+    Treating them so turned the Constellations' interiors into rows of the same lamp, and
+    their fire extinguishers, which have a skin, stopped the viewer from loading the ship."""
     fixed = 0
 
     def edit(doc) -> bool:
@@ -1502,18 +1518,20 @@ def fix_item_meshes(glb: Path, log=print) -> int:
 
         # (item name, path of part names inside it) -> [(node index, face count)]
         groups: dict[tuple, list] = {}
+        copy_of: dict[int, int] = {}   # part -> the item copy it belongs to
 
-        def walk(i, item, rel):
+        def walk(i, item, rel, copy=None):
             nd = nodes[i]
             name = nd.get("name", "")
-            if item is not None and "mesh" in nd:
+            if item is not None and "mesh" in nd and i not in copy_of:
+                copy_of[i] = copy
                 groups.setdefault((item, rel), []).append((i, faces(nd["mesh"])))
             for c in nd.get("children", []):
                 child = nodes[c].get("name", "")
                 if name.lower().startswith("hardpoint_"):
-                    walk(c, child, ())          # a loadout item mounted on a hardpoint
+                    walk(c, child, (), c)       # a loadout item mounted on a hardpoint
                 elif item is not None:
-                    walk(c, item, rel + (child,))
+                    walk(c, item, rel + (child,), copy)
                 else:
                     walk(c, None, ())
 
@@ -1529,6 +1547,8 @@ def fix_item_meshes(glb: Path, log=print) -> int:
         for key, members in groups.items():
             if len(members) < 2:
                 continue
+            if not key[0] or not all(key[1]) or len({copy_of[i] for i, _ in members}) < len(members):
+                continue  # nameless, or one copy has several of the name: no telling which is which
             borrowed = {i for i, _ in members if len(users[nodes[i]["mesh"]]) > 1}
             voters = [(i, fc) for i, fc in members if i not in borrowed] or members
             counts: dict[int, int] = {}
@@ -1540,7 +1560,7 @@ def fix_item_meshes(glb: Path, log=print) -> int:
             best = ranked[0][0]
             good_mesh = nodes[next(i for i, fc in voters if fc == best)]["mesh"]
             for i, fc in members:
-                if fc != best:
+                if fc != best and _has_weights(meshes[good_mesh]) == ("skin" in nodes[i]):
                     nodes[i]["mesh"] = good_mesh
                     fixed += 1
         # A mount (gimbal, turret) part bound to the very mesh of an item mounted under it
