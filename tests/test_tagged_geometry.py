@@ -75,3 +75,67 @@ def test_starlifter_thruster_gets_its_own_model_back(tmp_path, monkeypatch):
     assert np.allclose(T[:3, 3], [3, -10, 1])
     assert np.allclose(back.extents, [10, 30, 4])  # nothing sticks out of the hull any more
     assert models.fix_tagged_geometry(glb, None, {}, log=lambda *_: None) == 0
+
+
+def _gun(tag):
+    """A gun record like the ParaMed's color versions: the weapon component names the tag."""
+    mtl = "objects/fps_weapons/gadgets/crlf/medical_gun/gdgt_fps_crlf_medical_gun_mat_biohazard_paint_01.mtl"
+    cdf = "Objects/fps_weapons/gadgets/crlf/medical_gun/gdgt_fps_crlf_medical_gun.cdf"
+    geo = {"_Type_": "SGeometryResourceParams", "Geometry": {
+        "_Type_": "SGeometryNodeParams", "Tags": "", "Geometry": {"Geometry": {"path": cdf}, "Material": {"path": ""}},
+        "SubGeometry": [{"_Type_": "SGeometryNodeParams", "Tags": t,
+                         "Geometry": {"Geometry": {"path": cdf}, "Material": {"path": mtl}}}
+                        for t in ("grey01", "red01", "Store01", "Msn_rwd03")]}}
+    return {"_RecordValue_": {"Components": [
+        geo, {"_Type_": "SCItemWeaponComponentParams", "geometryTags": tag}]}}
+
+
+def test_a_color_version_picks_its_own_tag():
+    assert models.own_geometry_tag(_gun("red01")) == "red01"
+    assert models.own_geometry_tag(_gun("msn_rwd03")) == "Msn_rwd03"   # spelled as the variant is
+    assert models.own_geometry_tag(_gun("")) is None                    # the base model
+    assert models.own_geometry_tag(_gun("blue07")) is None              # no variant has it
+    assert models.own_geometry_tag(None) is None
+
+
+def test_export_passes_the_tag_and_falls_back_on_an_old_starbreaker(monkeypatch, tmp_path):
+    calls = []
+
+    def run(settings, command, install=None, extra=None, **values):
+        calls.append(extra)
+        if extra and old:
+            raise models.tools.ToolError("error: unexpected argument '--geometry-tag' found")
+        return ""
+    monkeypatch.setattr(models.tools, "run", run)
+    asset = {"record": "crlf_medgun_01_red01"}
+    old = False
+    models.export_entity({}, "export_entity_preview", None, asset, tmp_path / "x.glb", "1", "red01", log=lambda m: None)
+    assert calls == [["--geometry-tag", "red01"]]
+    calls.clear()
+    old = True
+    models.export_entity({}, "export_entity_preview", None, asset, tmp_path / "x.glb", "1", "red01", log=lambda m: None)
+    assert calls == [["--geometry-tag", "red01"], None]
+    calls.clear()
+    models.export_entity({}, "export_entity_preview", None, asset, tmp_path / "x.glb", "1", None, log=lambda m: None)
+    assert calls == [None]
+
+
+def _armor(*tags):
+    """An armor record: a loot crate as the main geometry, the worn piece per body."""
+    crate = "Objects/buildingsets/human/lowtech/prop/storage/crate/crate_armor_arms_1_005x005x005.cgf"
+    sub = [{"_Type_": "SGeometryNodeParams", "Tags": t, "Geometry": {"Geometry": {"path": f"{t}.skin"}}}
+           for t in tags]
+    return {"_RecordValue_": {"Components": [{"_Type_": "SGeometryResourceParams", "Geometry": {
+        "_Type_": "SGeometryNodeParams", "Tags": "", "Geometry": {"Geometry": {"path": crate}},
+        "SubGeometry": sub}}]}}
+
+
+def test_armor_exports_its_worn_version():
+    rec = _armor("heldEntity", "Female", "Male")
+    assert models.worn_geometry_tag(rec) == "Male"
+    assert models.worn_geometry_tag(rec, "female") == "Female"
+    assert models.worn_geometry_tag(_armor("heldEntity", "Female")) == "Female"   # only made for one body
+    assert models.worn_geometry_tag(_armor("heldEntity")) is None
+    assert models.item_geometry_tag(rec) == "Male"
+    assert models.item_geometry_tag(_gun("red01")) == "red01"
+    assert models.item_geometry_tag(_gun("")) is None

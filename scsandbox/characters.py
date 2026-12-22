@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import catalog, models, tools
+from . import catalog, models, tools, wearpaint
 from .installs import Install
 
 BODIES = {
@@ -389,6 +389,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     if head:
         pieces.append(("head", head))
     labels = []
+    worn_items: dict[str, dict] = {}
     for slot in SLOTS:
         aid = picks.get(slot)
         if not aid:
@@ -399,10 +400,13 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         skins = worn_skins(a, body)
         if not skins:
             raise LookupError(f"{a['name']} has no worn mesh for the {body} body")
+        main = {p.lower() for p in models.worn_main_skins(models._record(install, a), body)}
+        skins = [k for k in skins if k.lower() in main] or skins   # not its hat-hair and other alternates
         labels.append(a["name"])
+        worn_items[f"{slot}_{a['record']}"] = a
         pieces += [(f"{slot}_{a['record']}", s) for s in skins]
     pose_key = [pose or "", int(weapon) if (weapon and pose) else 0, POSE_VERSION if pose else 0]
-    key = hashlib.sha1(json.dumps([body, pieces, pose_key]).encode()).hexdigest()[:12]
+    key = hashlib.sha1(json.dumps([body, pieces, pose_key, PAINT_VERSION]).encode()).hexdigest()[:12]
     name = f"figure_{key}"
     out = models.models_dir(install) / "figures" / f"{name}.glb"
     out.parent.mkdir(exist_ok=True)
@@ -416,22 +420,141 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
             if label in ("body", "head"):
                 raise
             log(f"  skipped {Path(skin).name}: {str(e)[-200:]}")
+    # each item's own export, with its materials and colors, matched onto its plain meshes
+    painted = {}
+    for label, a in worn_items.items():
+        worn = [m for l, _, m in meshes if l == label]
+        if not worn:
+            continue
+        glb = export_worn(install, settings, a, body, log)
+        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
+                           np.concatenate([m.referenced_vertices for m in worn])) if glb else None
+        if match:
+            painted[label] = match
+        elif glb:
+            log(f"  {a['name']}: its painted model doesn't line up with the worn mesh, left unpainted")
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
         w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log)
         if w is not None:
             extra.append(("weapon", None, w))
+    for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head")]:
+        _plain_paint(m, SKIN_TONE)
     scene = trimesh.Scene()
     # glTF from StarBreaker faces -Z; turn the figure to face +Z, which the print
     # routine's Y-up -> Z-up turn makes the front (-Y) where the name plate is.
     turn = trimesh.transformations.rotation_matrix(np.pi, [0, 1, 0])
+    added = 0
     for label, _, m in meshes + extra:
+        if label in painted:
+            continue
         m.apply_transform(turn)
-        scene.add_geometry(m, node_name=label, geom_name=label)
+        # an item can have several meshes: a name used twice would replace the first one
+        name_ = label if label not in scene.geometry else f"{label}_{added}"
+        scene.add_geometry(m, node_name=name_, geom_name=name_)
+        added += 1
+    for label, parts in painted.items():
+        now = np.vstack([m.vertices for l, _, m in meshes if l == label])   # posed, or at rest
+        for i, (part, nn) in enumerate(parts):
+            part.vertices = now[nn]
+            part.apply_transform(turn)
+            scene.add_geometry(part, node_name=f"{label}_{i}", geom_name=f"{label}_{i}")
+            added += 1
     scene.export(str(out))
-    log(f"figure assembled from {len(meshes) + len(extra)} meshes" + (f": {', '.join(labels)}" if labels else ""))
+    log(f"figure assembled from {added} meshes" + (f": {', '.join(labels)}" if labels else "")
+        + (f"; {len(painted)} of {len(worn_items)} items painted" if worn_items else ""))
     return out, name
+
+
+PAINT_VERSION = 3   # bump when figure colors change, so cached figures are rebuilt
+WORN_VERSION = 3    # bump to export the items' painted models again
+# A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
+MATCH_M = 0.002
+SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for the bare body and the head
+
+
+def export_worn(install: Install, settings: dict, asset: dict, body: str, log=print) -> Path | None:
+    """The item as worn on this body, with its materials and the colors of its own color
+    version (cached per build), or None when the item or the tools can't give one.
+
+    Armor and clothing records keep a loot crate as their main model. The worn piece and
+    its tint palette are the record's Male or Female sub-geometry, which StarBreaker 0.4.0
+    and later export with --geometry-tag."""
+    tag = models.worn_geometry_tag(models._record(install, asset), body)
+    if not tag or tag.lower() != body:
+        return None
+    out = models.models_dir(install) / "skins" / f"{models._safe(asset['record'])}.{body}.worn{WORN_VERSION}.glb"
+    out.parent.mkdir(exist_ok=True)
+    if out.exists() and out.stat().st_size > 0:
+        return out
+    try:
+        tools.run(settings, "export_worn", install, name=asset["record"], out=str(out), extra=["--geometry-tag", tag])
+    except tools.ToolError as e:
+        if "geometry-tag" in str(e) or "geometry_tag" in str(e):
+            log("  this StarBreaker can't export worn armor colors (update the tools): left unpainted")
+        else:
+            log(f"  no painted model for {asset['name']}: {str(e)[-200:]}")
+        return None
+    if not (out.exists() and out.stat().st_size > 0):
+        return None
+    wearpaint.paint_worn(out, install, settings, log)
+    return out
+
+
+def _worn_parts(glb: Path) -> list:
+    """The meshes of an export, each with its own material, placed where the file puts them."""
+    try:
+        sc = trimesh.load(str(glb), force="scene")
+    except Exception:
+        return []
+    out = []
+    for node in sc.graph.nodes_geometry:
+        T, g = sc.graph[node]
+        m = sc.geometry.get(g)
+        if isinstance(m, trimesh.Trimesh) and len(m.faces):
+            m = m.copy()
+            # every part can carry a copy of the whole item's points, most of them out of place
+            m.remove_unreferenced_vertices()
+            m.apply_transform(T)
+            out.append(m)
+    return out
+
+
+def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None) -> list[tuple] | None:
+    """[(part, index of the worn mesh point under each of its points)], or None when the
+    painted model doesn't cover the worn mesh. used marks the worn points that belong to a
+    face; the others can lie anywhere and don't count.
+
+    The painted export and the plain worn mesh come from the same game mesh in the same
+    bind pose, so every painted point lies on a worn one. Posing moves the worn mesh,
+    and the painted points follow the points they sit on. Parts that lie elsewhere (a
+    first-person visor, a stored prop) are left out."""
+    from scipy.spatial import cKDTree
+    if not parts or not len(rest):
+        return None
+    index = np.arange(len(rest)) if used is None else np.flatnonzero(used)
+    if not len(index):
+        return None
+    rest = rest[index]
+    tree = cKDTree(rest)
+    kept, covered = [], []
+    for p in parts:
+        d, nn = tree.query(np.asarray(p.vertices), workers=-1)
+        if np.mean(d < MATCH_M) >= 0.99:
+            kept.append((p, index[nn]))
+            covered.append(np.asarray(p.vertices))
+    if not kept:
+        return None
+    d, _ = cKDTree(np.vstack(covered)).query(rest, workers=-1)
+    return kept if np.mean(d < MATCH_M) >= 0.95 else None
+
+
+def _plain_paint(m, srgb) -> None:
+    """One flat color on a mesh that has none of its own (the exported body and head)."""
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in srgb]
+    m.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        baseColorFactor=[*lin, 1.0], metallicFactor=0.0, roughnessFactor=0.7))
 
 
 POSE_VERSION = 23  # bump when pose definitions change, so cached figures are rebuilt

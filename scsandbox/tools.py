@@ -113,10 +113,10 @@ def render(template: list[str], **values) -> list[str]:
 
 
 def run(settings: dict, command: str, install=None, tool: str = "starbreaker",
-        cwd: Path | None = None, timeout: int = 3600, **values) -> str:
+        cwd: Path | None = None, timeout: int = 3600, extra: list[str] | None = None, **values) -> str:
     exe = find(tool, settings)
     argv = render(settings["commands"][command], exe=str(exe),
-                  p4k=str(install.p4k) if install else "", **values)
+                  p4k=str(install.p4k) if install else "", **values) + list(extra or [])
     env = child_env()
     if install is not None:
         env["SC_DATA_P4K"] = str(install.p4k)

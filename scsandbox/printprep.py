@@ -519,6 +519,7 @@ def write_bambu_3mf(out: Path, bodies: list[tuple[str, trimesh.Trimesh]], faces:
              ' xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
              f' <metadata name="Title">{escape(title)}</metadata>\n'
              ' <metadata name="Application">Meshyard</metadata>\n'
+             ' <metadata name="LicenseTerms">Personal use only. Not for sharing or sale.</metadata>\n'
              ' <resources>\n' + palette + "".join(objects) + ' </resources>\n <build>\n' + "".join(items) + ' </build>\n</model>\n')
     # Only the model: with Meshyard's own settings files beside it, Bambu Studio skipped
     # the colors and opened the ship all grey.

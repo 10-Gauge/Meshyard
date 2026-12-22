@@ -41,6 +41,8 @@ DEFAULTS: dict = {
     "commands": {
         "list_files": ["{exe}", "p4k", "list", "--filter", "{filter}"],
         "extract_files": ["{exe}", "p4k", "extract", "-o", "{out}", "--filter", "{filter}"],
+        # material files as readable XML, by regular expression (any letter case)
+        "extract_xml": ["{exe}", "p4k", "extract", "-o", "{out}", "--regex", "{regex}", "--convert", "cryxml"],
         "extract_records": ["{exe}", "dcb", "extract", "--format", "json", "-o", "{out}", "--filter", "{filter}"],
         "export_entity": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "{lod}"],
         # viewer model: eighth-size textures and no light fixtures (the viewer drops
@@ -56,6 +58,9 @@ DEFAULTS: dict = {
         "export_entity_paints": ["{exe}", "entity", "export", "{name}", "{out}", "--kind", "decomposed", "--lod", "1", "--materials", "textures", "--no-interior", "--no-lights", "--mip", "3"],
         "export_entity_rig": ["{exe}", "entity", "export", "{name}", "{out}", "--kind", "decomposed", "--lod", "1", "--materials", "none", "--no-interior", "--no-lights", "--mip", "4"],
         "export_entity_print": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "0", "--materials", "colors", "--no-interior"],
+        # one armor or clothing item with its materials and colors; run with
+        # --geometry-tag Male or Female, else it is the item's loot crate
+        "export_worn": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "0", "--mip", "3", "--no-lights", "--no-interior"],
         # one worn character mesh (.skinm) as GLB in the body's bind pose
         "export_skin": ["{exe}", "skin", "export", "{name}", "{out}"],
         # a texture from Data.p4k as PNG (manufacturer logos for the name plate)
