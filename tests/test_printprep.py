@@ -752,3 +752,91 @@ def test_attached_stand_is_one_solid_and_keeps_the_paint(tmp_path):
     torn = trimesh.Trimesh(ball.vertices, ball.faces[5:], process=False)
     m, part, source = printprep.join_stand(torn, s, 30.0, log=lambda *_: None)
     assert len(m.faces) == len(part) == len(source) and (source >= 0).sum() == len(torn.faces)
+
+
+def _camo_panel(tmp_path, cells=8, tiling=1.0):
+    """A plate wearing a two-color checker camo on its second uv set, the way paints.py
+    leaves one, beside a plain red block. The first uv set is no use (all zero)."""
+    import json
+
+    from scsandbox import models, paints
+    px = 16
+    col = np.zeros((cells * px, cells * px, 3))
+    on = (np.indices(col.shape[:2]) // px).sum(axis=0) % 2 == 1
+    col[on], col[~on] = (0.09, 0.1, 0.07), (0.015, 0.015, 0.015)
+    png = paints._pattern_png(col, tiling)
+    pos = np.array([[0, 0, 0], [10, 0, 0], [10, 0, -10], [0, 0, -10]], np.float32)     # y up
+    uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
+    doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+           "nodes": [{"name": "panel", "mesh": 0}, {"name": "block", "mesh": 1}], "meshes": [],
+           "materials": [{"name": "camo", "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]}},
+                         {"name": "red", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.01, 0.01, 1]}}]}
+    b = b""
+    b, ti = paints._add_texture(doc, b, png)
+    doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": ti, "texCoord": 1}
+    for k, shift in enumerate((0.0, 10.0)):
+        at = {}
+        b, at["POSITION"] = paints._add_array(doc, b, pos + np.float32([shift, 0, 0]), True)
+        b, at["TEXCOORD_0"] = paints._add_array(doc, b, uv * 0, False)
+        b, at["TEXCOORD_1"] = paints._add_array(doc, b, uv, False)
+        b, ix = paints._add_array(doc, b, np.array([[0, 1, 2, 0, 2, 3]], np.uint32).reshape(-1, 1), False, indices=True)
+        doc["meshes"].append({"primitives": [{"attributes": at, "indices": ix, "material": k}]})
+    paints._name_pattern_uvs(doc, {0: 1})
+    assert json.dumps(doc["meshes"][1]).count(paints.PATTERN_UV) == 0      # only on the camo's faces
+    path = tmp_path / "panel.glb"
+    models._write_glb(path, doc, b, 2)
+    parts = printprep.load_parts(path, [])
+    for _, m in parts:
+        m.apply_transform(printprep.Y_UP_TO_Z_UP)                          # x 0..20, y 0..10
+    return parts
+
+
+def _slab_over(parts):
+    """A closed print surface over the parts, in triangles about as big as the camo's squares."""
+    m = trimesh.Trimesh(*trimesh.remesh.subdivide_to_size(*_box_arrays([20, 10, 1]), max_edge=2.5))
+    m.apply_translation([10, 5, -0.4])
+    return m
+
+
+def _by_look(colors):
+    """Indices of the red, then the rest from dark to light."""
+    rgb = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in colors]
+    order = sorted(range(len(rgb)), key=lambda k: sum(rgb[k]))
+    red = max(order, key=lambda k: rgb[k][0] - rgb[k][1])
+    return [red] + [k for k in order if k != red]
+
+
+def test_camo_prints_in_its_own_colors_with_square_corners(tmp_path):
+    parts = _camo_panel(tmp_path, cells=4)
+    cut, faces, colors = printprep.paint_mesh(_slab_over(parts), parts, 4, log=lambda *_: None, detail_mm=1.0)
+    assert len(colors) == 3 and cut.is_watertight
+    c = cut.triangles_center
+    top = cut.face_normals[:, 2] > 0.9
+    camo = top & (c[:, 0] < 9.5)
+    red, dark, light = _by_look(colors)
+    assert set(faces[top & (c[:, 0] > 10.5)]) == {red + 1}
+    # every spot has the checker's color: 2.5 mm squares, corners and all
+    x, y = (c[camo, 0] // 2.5).astype(int), (c[camo, 1] // 2.5).astype(int)
+    area = cut.area_faces[camo]
+    right = (faces[camo] == light + 1) == ((x + y) % 2 == 1)
+    assert area[right].sum() / area.sum() > 0.97
+
+
+def test_a_pattern_too_fine_to_print_shows_its_average(tmp_path):
+    parts = _camo_panel(tmp_path, cells=8, tiling=5.0)                     # 0.25 mm squares
+    cut, faces, colors = printprep.paint_mesh(_slab_over(parts), parts, 4, log=lambda *_: None)
+    assert len(colors) == 2
+    red, camo = _by_look(colors)
+    assert 0x30 < int(colors[camo][1:3], 16) < 0x50                                              # between the camo's two
+
+
+def test_soft_edges_in_a_pattern_go_to_the_nearest_patch():
+    from scsandbox import patterns
+    img = np.zeros((40, 60, 3), np.uint8)
+    img[:, 30:] = 200
+    img[:, 27:33] = np.linspace(20, 180, 6)[None, :, None]                 # black fading into light
+    img[:5] = 100                                                          # a mid grey of its own
+    labels, colors = patterns.flat_colors(img)
+    assert sorted(colors[:, 0]) == [0, 100, 200]
+    grey = int(np.argmin(np.abs(colors[:, 0] - 100)))
+    assert not (labels[10:] == grey).any() and (labels[1:4] == grey).all()
