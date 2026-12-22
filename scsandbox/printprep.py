@@ -202,7 +202,8 @@ HIDDEN_SURFACE = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damag
 
 def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     """A part's paint color in sRGB 0-255: its material's base color (stored linear by
-    glTF). Plain white is a textured material whose color is in its texture: neutral grey."""
+    glTF). Plain white is a textured material whose color is in its texture: neutral grey,
+    or the average of a camo Meshyard painted."""
     mat = getattr(geom.visual, "material", None)
     f = getattr(mat, "baseColorFactor", None)
     if f is None:
@@ -210,7 +211,10 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     if f is None:
         return NEUTRAL_RGB
     lin = np.asarray(f[:3], float) / 255.0
-    if np.all(lin > 0.99) and "white" not in mat_name.lower():
+    tone = (getattr(getattr(mat, "baseColorTexture", None), "info", None) or {}).get("pattern tone")
+    if tone:
+        lin = np.array([float(v) for v in tone.split()])   # a camo: its average (paints.PATTERN_TONE)
+    elif np.all(lin > 0.99) and "white" not in mat_name.lower():
         return NEUTRAL_RGB
     srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
     return tuple(int(round(v * 255)) for v in np.clip(srgb, 0, 1))

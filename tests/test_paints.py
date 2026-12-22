@@ -242,3 +242,86 @@ def test_parts_on_hardpoints_get_their_own_copy_of_hull_materials():
     moved = doc["meshes"][1]["primitives"][0]["material"]
     assert moved in copies and doc["materials"][moved]["name"].endswith("_mounted")
     assert doc["meshes"][1]["primitives"][1]["material"] == 1          # its own material stays
+
+
+def _camo_material(**params):
+    return {"shader_family": "HardSurface", "public_params": {
+        "StencilTintOverride": 0, "StencilOpacity": 1, "StencilDiffuseColor": "0.005,0.005,0.005",
+        "StencilDiffuseColor2": "0.028,0.032,0.022", "StencilDiffuseColor3": "0.009,0.011,0.009",
+        "UseUV2ForStencil": 1, "StencilTiling": 10, "IridescenceStrength": 1, **params},
+        "texture_slots": [{"role": "stencil", "slot": "TexSlot7", "export_path": "camo.png"}],
+        "layer_manifest": [{"authored_attributes": [{"name": "PaletteTint", "value": "1"}],
+                            "layer_snapshot": {"metallic": 0.0}}]}
+
+
+def _rgb_mask(path):
+    import numpy as np
+    from PIL import Image
+    mask = np.zeros((32, 32, 4), np.uint8)
+    mask[..., 3] = 255
+    mask[:16, :16, 0] = mask[:16, 16:, 1] = mask[16:, :, 2] = 255
+    Image.fromarray(mask, "RGBA").save(path)
+
+
+def test_a_camo_with_its_own_colors_is_painted_in_them(tmp_path):
+    import io
+
+    import numpy as np
+    import trimesh
+    from PIL import Image
+
+    from scsandbox import printprep
+    _rgb_mask(tmp_path / "camo.png")
+    pal = {"primary": [0.02] * 3, "secondary": [0.02] * 3, "tertiary": [0.6, 0.3, 0.0], "glass": [1, 1, 1],
+           "spec": {c: [0.04] * 3 for c in paints.CHANNELS}}
+    doc = {"materials": [{"name": "ship_wikelo_a_mtl_Panel_01", "extras": {"source_name": "Panel"},
+                          "pbrMetallicRoughness": {"baseColorFactor": [0.02, 0.02, 0.02, 1], "metallicFactor": 1.0}}]}
+    bin_, n = paints.repaint(doc, b"", pal, pal, ("ship_wikelo_a", {"Panel": _camo_material()}, None), tmp_path)
+    m = doc["materials"][0]
+    pbr = m["pbrMetallicRoughness"]
+    assert n == 1 and pbr["metallicFactor"] == 0.0 and "extensions" not in m     # matt paint, no sheen
+    assert pbr["baseColorTexture"]["texCoord"] == 1
+    assert pbr["baseColorTexture"]["extensions"]["KHR_texture_transform"]["scale"] == [10, 10]
+    img = Image.open(io.BytesIO(bin_))
+    a = np.asarray(img).astype(int)
+    k = len(a) // 32
+    black, tan, green = a[4 * k, 4 * k], a[4 * k, 28 * k], a[28 * k, 4 * k]
+    assert black.sum() < green.sum() < tan.sum()
+    assert tan[1] > 80 and tan[1] > tan[0] > tan[2]                              # bright enough to see
+    flat = np.minimum.reduce([np.abs(a - c).sum(axis=2) for c in (black, tan, green)]) < 6
+    assert flat.mean() > 0.9                                                     # sharp edges, not clouds
+    # one tone in a print, the camo's own rather than neutral grey
+    part = trimesh.creation.box()
+    part.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+        baseColorFactor=[255, 255, 255, 255], baseColorTexture=img))
+    rgb = printprep._part_color(part, "Panel")
+    assert rgb != printprep.NEUTRAL_RGB and black[1] < rgb[1] < tan[1]
+
+
+def test_light_camos_keep_their_colors_and_darker_ones_stay_darker():
+    assert paints.camo_colors([[0.96, 0.95, 0.93], [0.27, 0.28, 0.3]])[0] == [0.96, 0.95, 0.93]
+    dark, mid = (max(paints.camo_colors([[v] * 3])[0]) for v in (0.03, 0.17))
+    assert 0.03 < dark < mid < paints.CAMO_LIGHT
+
+
+def test_specular_flecks_and_tint_overrides_are_not_camos():
+    assert paints._stencil_paints(_camo_material()) is not None
+    assert paints._stencil_paints(_camo_material(StencilSpecularColor="0.8,0.1,0.4")) is None
+    assert paints._stencil_paints(_camo_material(StencilTintOverride=2)) is None
+
+
+def test_the_hulls_own_material_is_used_not_the_first_one_listed(tmp_path):
+    import json
+    pkg = tmp_path / "Packages" / "Ship"
+    pkg.mkdir(parents=True)
+    for n in ("ship_a", "ship_wikelo_a"):
+        (tmp_path / f"{n}.materials.json").write_text(json.dumps({
+            "source_material_path": f"Data/{n}.mtl",
+            "submaterials": [{"authored_attributes": [{"name": "Name", "value": n}]}]}))
+    (pkg / "liveries.json").write_text(json.dumps({"liveries": [{
+        "entity_names": ["EntityClassDefinition.Ship_Collector"],
+        "material_sidecars": ["ship_a.materials.json", "ship_wikelo_a.materials.json"]}]}))
+    assert paints.livery_sources(pkg, "Ship_Collector", "default")[0] == "ship_a"    # older packages
+    (pkg / "scene.json").write_text(json.dumps({"root_entity": {"material_sidecar": "ship_wikelo_a.materials.json"}}))
+    stem, base, liv = paints.livery_sources(pkg, "Ship_Collector", "default")
+    assert stem == "ship_wikelo_a" and list(base) == ["ship_wikelo_a"] and liv is None
