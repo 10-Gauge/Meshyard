@@ -170,14 +170,14 @@ def test_a_slot_missing_from_the_model_is_left_alone(tmp_path):
 
 def test_loadout_glb_swaps_and_caches_beside_the_model(build, tmp_path, monkeypatch):
     inst, ship = build
-    glb, item = models.models_dir(inst) / "TEST_Ship.preview-f.glb", tmp_path / "item.glb"
+    glb, item = models.models_dir(inst) / "TEST_Ship.preview-g.glb", tmp_path / "item.glb"
     _ship_glb(glb)
     _item_glb(item)
     asked = []
     monkeypatch.setattr(models, "glb_for", lambda i, s, a, variant, log=print: asked.append(a["record"]) or item)
     picks = {"hardpoint_gun_nose/hardpoint_class_2": "BEHR_LaserCannon_S3"}
     out = loadout.loadout_glb(inst, {}, ship, glb, "preview", picks, log=lambda *_: None)
-    assert out != glb and out.parent == glb.parent and out.name.startswith("TEST_Ship.preview-f.lo")
+    assert out != glb and out.parent == glb.parent and out.name.startswith("TEST_Ship.preview-g.lo")
     assert asked == ["BEHR_LaserCannon_S3"]
     assert "klwe_body" not in trimesh.load(out, force="scene").graph.nodes_geometry
     stamp = out.stat().st_mtime_ns

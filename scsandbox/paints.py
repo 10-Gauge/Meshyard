@@ -31,7 +31,7 @@ METAL_SPEC = 0.2
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 27   # bump to repaint cached painted models
+LIVERY_VERSION = 28   # bump to repaint cached painted models
 DEFAULT = "default"
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
@@ -240,11 +240,16 @@ def livery_sources(pkg: Path, record: str, paint: str) -> tuple[str, dict, dict 
     """(hull material stem, base submaterials, livery submaterials or None when the
     paint keeps the base material) from a paint package; None if it can't be read."""
     root = pkg.parent.parent
-    base_rel = None
-    for lv in _json(pkg / "liveries.json").get("liveries") or []:
-        if any(e.lower() == f"entityclassdefinition.{record.lower()}" for e in lv.get("entity_names") or []):
-            base_rel = (lv.get("material_sidecars") or [None])[0]
-            break
+    # the hull's own material: a special edition (the Guardian MX Wikelo War) wears a
+    # different one from its gear and doors, and liveries.json lists them all together
+    hull = _json(pkg / "scene.json").get("root_entity") or {}
+    base_rel = hull.get("material_sidecar")
+    if not base_rel or not (root / base_rel).is_file():
+        base_rel = None
+        for lv in _json(pkg / "liveries.json").get("liveries") or []:
+            if any(e.lower() == f"entityclassdefinition.{record.lower()}" for e in lv.get("entity_names") or []):
+                base_rel = (lv.get("material_sidecars") or [None])[0]
+                break
     if not base_rel:
         return None
     base_doc = _json(root / base_rel)
@@ -498,6 +503,67 @@ def _stencil_colors(sm: dict, pal: dict) -> list[list[float]]:
             for c in range(3)]
 
 
+def _stencil_paints(sm: dict | None) -> list[list[float]] | None:
+    """The colors a stencil with colors of its own paints in its red, green and blue
+    areas (StencilTintOverride 0 with StencilDiffuseColor: the Guardian MX Wikelo War's
+    digital camo); None for the other kinds of stencil."""
+    if not sm or _param(sm, "StencilTintOverride", 1) != 0 or _stencil_specs(sm):
+        return None
+    c1 = _rgb_param(sm, "StencilDiffuseColor")
+    if not c1:
+        return None
+    return [c1] + [c for c in (_rgb_param(sm, f"StencilDiffuseColor{k}") for k in (2, 3)) if c]
+
+
+# A camo's colors are stored for the game's strong lights and automatic exposure: the
+# Wikelo War's tan is rgb 47 50 41, near black in a viewer or in filament. Camos whose
+# lightest color is darker than this are brought up toward it, the darker the more (the
+# strength was measured against an in-game picture of the Wikelo War).
+CAMO_LIGHT = 0.32
+
+
+def camo_colors(colors: list[list[float]]) -> list[list[float]]:
+    """A camo's colors (linear) bright enough to tell apart, all by the same factor."""
+    top = max((v for c in colors for v in c), default=0.0)
+    k = (CAMO_LIGHT / top) ** 0.5 if 0.0 < top < CAMO_LIGHT else 1.0
+    return [[v * k for v in c] for c in colors]
+
+
+# note in a camo image: its average color (linear rgb), read back for prints
+PATTERN_TONE = "pattern tone"
+
+
+def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float) -> bytes | None:
+    """Base color image for a stencil with its own colors: each channel's areas in its
+    color, the panel's paint where none is marked. A channel flat all over marks nothing."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+    try:
+        a = _stencil_pixels(mask_png)
+    except (OSError, ValueError):
+        return None
+    used = [c for c in range(len(colors)) if np.ptp(a[..., c]) >= 0.02]
+    if not used:
+        return None
+    w = a[..., used]
+    if len(used) > 1 and float((np.abs(w.sum(axis=2) - 1) < 0.25).mean()) > 0.8:
+        # the channels share out the whole surface (a camo): each spot is one color, with
+        # sharp edges; the image alone is small and blurs into clouds up close
+        w = _crisp_share(w, max(1, min(4, 2048 // max(w.shape[:2]))))
+    w = w / np.maximum(w.sum(axis=2, keepdims=True), 1.0) * opacity
+    col = w @ np.asarray([colors[c][:3] for c in used]) + (1 - w.sum(axis=2, keepdims=True)) * np.asarray(base[:3])
+    srgb = np.where(col <= 0.0031308, col * 12.92, 1.055 * np.power(np.clip(col, 0, 1), 1 / 2.4) - 0.055)
+    # prints color a part in one tone: the pattern's average
+    note = PngInfo()
+    note.add_text(PATTERN_TONE, " ".join(f"{v:.5f}" for v in col.reshape(-1, 3).mean(axis=0)))
+    buf = io.BytesIO()
+    Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype("uint8"), "RGB").save(buf, "PNG", pnginfo=note)
+    return buf.getvalue()
+
+
 def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float) -> bytes | None:
     """Base color image for a tint-override stencil.
 
@@ -556,6 +622,18 @@ def _crisp(a, scale: int):
         x = np.clip((np.asarray(ch, float) / 255.0 - 0.52) / 0.1, 0, 1)
         out[..., c] = x * x * (3 - 2 * x)          # smoothstep around the middle
     return out
+
+
+def _crisp_share(w, scale: int):
+    """Channel weights enlarged `scale` times, each spot given to its strongest channel
+    (a narrow blend is left along the edges)."""
+    import numpy as np
+    from PIL import Image
+    h, n = w.shape[0] * scale, w.shape[1] * scale
+    big = np.stack([np.asarray(Image.fromarray((w[..., c] * 255).astype(np.uint8)).resize((n, h), Image.BICUBIC),
+                               np.float32) / 255.0 for c in range(w.shape[2])], axis=2)
+    lead = np.clip((big - big.max(axis=2, keepdims=True)) / 0.1 + 1, 0, 1)
+    return lead / lead.sum(axis=2, keepdims=True)
 
 
 def _generator_stencil(a) -> bool:
@@ -661,6 +739,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
     prefix = f"{stem.lower()}_mtl_" if stem else None
     changed = 0
     neutral: dict = {}   # texture index -> its neutral copy
+    drawn: dict[bytes, int] = {}   # stencil image -> its texture index
     mounted = _split_mounted_materials(doc, prefix, own_paint or set()) if prefix and liv is not None else set()
     for mi, m in enumerate(doc.get("materials", [])):
         ex = m.get("extras") or {}
@@ -696,6 +775,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             # are its beige at 0.58, darker than its "Light" ones
             k = _palette_layer_tint(sm)
             _set_paint(pbr, [c * t for c, t in zip(new[ch], k)], new["spec"][ch], _bare_metal(sm))
+            if not _bare_metal(sm) and not _metal_paint(pbr["baseColorFactor"], new["spec"][ch]) \
+                    and "metallicRoughnessTexture" not in pbr:
+                pbr["metallicFactor"] = 0.0   # StarBreaker 0.4 marks plain paint as metal
             touched = True
         elif ch == "glass":
             # the palette's glass color tints what shows through; the pane itself is dark
@@ -731,10 +813,16 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             st = _texture(sm, "stencil", "TexSlot7")
             if st and (root / st).is_file():
                 uv = 1 if _param(sm, "UseUV2ForStencil", 0) > 0.5 else 0
-                flecks = _stencil_specs(sm)
+                flecks, camo = _stencil_specs(sm), _stencil_paints(sm)
                 if flecks:
                     png, mr = stencil_flecks(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1], *flecks)
                     pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
+                elif camo:
+                    png, mr = stencil_camo(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
+                                           camo_colors(camo),
+                                           max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))), None
+                    if png:
+                        pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 elif _param(sm, "StencilTintOverride", 0) > 0:
                     png, mr = stencil_palette(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
                                               _stencil_colors(sm, new),
@@ -745,8 +833,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 if png:
                     tiling = _param(sm, "StencilTiling", 1.0) or 1.0
                     ext = {"KHR_texture_transform": {"scale": [tiling, tiling]}}
-                    bin_, ti = _add_texture(doc, bin_, png)
-                    pbr["baseColorTexture"] = {"index": ti, "texCoord": uv, "extensions": ext}
+                    if png not in drawn:   # panels in the same camo share one image
+                        bin_, drawn[png] = _add_texture(doc, bin_, png)
+                    pbr["baseColorTexture"] = {"index": drawn[png], "texCoord": uv, "extensions": ext}
                     if mr:
                         bin_, mi = _add_texture(doc, bin_, mr)
                         pbr["metallicRoughnessTexture"] = {"index": mi, "texCoord": uv, "extensions": ext}
@@ -754,8 +843,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                     _use_extension(doc, "KHR_texture_transform")
                     touched = True
         # the iridescent sheen (the Gatac Railen's panels; most of its liveries turn it off)
-        irid = _param(sm, "IridescenceStrength", 0.0) if _texture(sm, "iridescence", "TexSlot10") \
-            or "IridescenceStrength" in (sm.get("public_params") or {}) else 0.0
+        # it needs its thickness map: many plain paints (the Aurora's, the Wikelo War's camo)
+        # carry the strength alone and show no sheen in the game
+        irid = _param(sm, "IridescenceStrength", 0.0) if _texture(sm, "iridescence", "TexSlot10") else 0.0
         exts = m.setdefault("extensions", {})
         if irid > 0:
             exts["KHR_materials_iridescence"] = {"iridescenceFactor": min(1.0, irid), "iridescenceIor": 1.3,
