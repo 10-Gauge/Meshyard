@@ -457,6 +457,8 @@ function blank(m) {
   // the hull's insides the game shows only once it's shot through (the Railen's mirror-like
   // damage structure sits right under its skin and showed through as glitter)
   if (/(^|_)damage_internal/i.test(m.userData.source_name || m.name || "")) return true;
+  // painted hull panels carry stencils too (the Guardian MX Wikelo War's camo): those stay
+  if ((attrs.find((a) => a.name === "Shader") || {}).value === "HardSurface") return false;
   return !m.userData.diffuse_tex && /%STENCIL_MAP|%USE_RTT_UV_FOR_DIFFUSE/.test(gen);
 }
 
