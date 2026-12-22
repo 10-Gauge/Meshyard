@@ -2121,6 +2121,8 @@ def decimate(mesh: trimesh.Trimesh, max_faces: int, log=print) -> trimesh.Trimes
         out = mesh.simplify_quadric_decimation(face_count=max_faces)
         # simplification can leave a few two-triangle slivers that fail watertight checks
         out = _drop_small_pieces(out, 8)
+        if not out.is_watertight:   # or a single triangle missing here and there
+            trimesh.repair.fill_holes(out)
         log(f"  reduced {len(mesh.faces):,} -> {len(out.faces):,} triangles")
         return out
     except Exception as e:  # fast-simplification missing or failed
