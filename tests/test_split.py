@@ -259,3 +259,25 @@ def test_a_tip_the_cut_leaves_alone_stays_with_its_piece(tmp_path):
     assert len(plan.cuts.slabs) == 2 and len(plan.cuts.strays) == 2
     pieces = split.cut_pieces(plan, g, g.to_mesh(True, None, QUIET), None)
     assert [p.name for p in pieces] == ["Hull 1 of 2", "Hull 2 of 2"]      # no "part 2"
+
+
+def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
+    src = make_turret_ship(tmp_path / "s.glb")
+    s = trimesh.load(src)
+    for x, z in ((-0.5, 1.6), (0.5, 1.6), (0.0, 2.6)):     # a ladder standing up inside the dome
+        post = trimesh.creation.box([0.15, 1.0, 0.15])
+        post.apply_translation([x, 1.8, z])
+        s.add_geometry(_colored(post, (200, 30, 30), "red"), node_name=f"frame{x}", parent_node_name="body")
+    s.export(str(tmp_path / "s.glb"))
+    o = _opts(voxel_mm=0.5, pieces="turrets", format="stl")
+    parts = printprep.load_parts(tmp_path / "s.glb", [])
+    printprep._orient_and_scale(parts, 150)
+    g = printprep.voxelize(parts, o, 0.0, QUIET)
+    plan = split.plan_items(g, parts, o, np.eye(3), QUIET)
+    pieces = split.cut_pieces(plan, g, g.to_mesh(True, None, QUIET), None)
+    assert [p.kind for p in pieces] == ["item", "hull"] and all(p.mesh.is_watertight for p in pieces)
+    j, hull = plan.joints[0], pieces[1].mesh
+    middle = pieces[0].mesh.bounds.mean(axis=0)
+    v = hull.vertices
+    near = np.linalg.norm(np.cross(v - middle, j.axis), axis=1) < 7
+    assert near.any() and float((v[near] @ j.axis).max()) - j.offset < 0.3     # a flat seat, no spikes

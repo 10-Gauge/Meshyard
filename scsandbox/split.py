@@ -440,14 +440,50 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray) -> tupl
     full[:e[0], :e[1], :e[2]] = big[:e[0], :e[1], :e[2]]
     full &= solid
     x, y, z = [origin[i] + (np.arange(solid.shape[i]) + 0.5) * p for i in range(3)]
-    full &= (axis[0] * x[:, None, None] + axis[1] * y[None, :, None] + axis[2] * z[None, None, :]) >= offset
+    height = axis[0] * x[:, None, None] + axis[1] * y[None, :, None] + axis[2] * z[None, None, :]
+    full &= height >= offset
     # scraps cut off from the item stay with the hull
     lab, count = ndimage.label(full, structure=np.ones((3, 3, 3)))
     if count > 1:
         sizes = np.bincount(lab.ravel())
         sizes[0] = 0
         full = np.isin(lab, np.nonzero(sizes >= 0.02 * sizes.max())[0])
+    full = _whole_item(full, solid, height >= offset, p)
     return Joint(item, axis, offset, pin, box, full, down), ""
+
+
+def _sturdy(v: np.ndarray, r: float) -> np.ndarray:
+    """The cells of a shape that a ball of radius r (in cells) fits over without leaving it."""
+    from scipy import ndimage
+    k = max(1, int(round(r)))
+    pad = np.pad(v, k, mode="edge")
+    core = ndimage.distance_transform_edt(np.pad(pad, 1, mode="edge"))[1:-1, 1:-1, 1:-1] > k
+    if not core.any():
+        return np.zeros_like(v)
+    return (ndimage.distance_transform_edt(~core) <= k)[(slice(k, -k),) * 3] & v
+
+
+def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, pitch: float) -> np.ndarray:
+    """The item with the bits of hull that reach into it. Frames, ladders and seats inside a
+    turret belong to the ship, so by distance alone they'd stay behind as spikes in the
+    opening, and the line between the two would be as ragged as those parts are. Above the
+    cut, hull that touches the item more than the open air goes with it, and the line is evened out."""
+    from scipy import ndimage
+    cross = ndimage.generate_binary_structure(3, 1).astype(np.float32)
+    cross[1, 1, 1] = 0
+    near = lambda v: ndimage.convolve(v.astype(np.float32), cross, mode="constant")  # noqa: E731
+    air = near(~solid)
+    for thin in (False, True):          # what stands free inside it, then what hangs on the rim
+        hull = solid & ~item
+        lab, n = ndimage.label(hull & above & ~_sturdy(hull, 0.9 / pitch) if thin else hull & above)
+        if n:
+            ids = np.arange(1, n + 1)
+            item = item | np.isin(lab, ids[ndimage.sum(near(item), lab, ids) > ndimage.sum(air, lab, ids)])
+    # even out the line: each cell near it goes to whichever has more of the space around it
+    s = 0.8 / pitch
+    mine = ndimage.gaussian_filter(item.astype(np.float32), s)
+    theirs = ndimage.gaussian_filter((solid & ~item).astype(np.float32), s)
+    return item | (solid & above & (mine > theirs))
 
 
 def _seat_pin(seat, t, s_, k: int, step: float, line, center, F, axis, offset: float) -> Pin | None:
@@ -521,9 +557,11 @@ def _cutters(g, j: Joint):
     plane = (j.offset - (j.axis[0] * x[:, None, None] + j.axis[1] * y[None, :, None]
                          + j.axis[2] * z[None, None, :])).astype(np.float32)
     reach = max(1.0, 2.5 * p)
+    # halfway between the two, without the steps of the grid
+    halfway = ndimage.gaussian_filter(np.clip(d_item - d_hull, -2.0, 2.0), 0.6 / p)
     out = []
     for gap in (0.0, JOINT_GAP):
-        f = np.maximum.reduce([d_item - (reach + gap), d_item - d_hull - 2 * gap, plane])
+        f = np.maximum.reduce([d_item - (reach + gap), halfway - 2 * gap, plane])
         f[[0, -1]] = f[:, [0, -1]] = f[:, :, [0, -1]] = reach
         f[np.abs(f) < 0.02 * p] = 0.02 * p          # a corner right on the surface pinches it
         v, faces, _, _ = marching_cubes(f, level=0.0)
