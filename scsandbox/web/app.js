@@ -316,8 +316,27 @@ for (const id of Object.values(STAND_COLORS)) {
   sel.append(new Option(id === "p-colbase" ? "Filament 1" : "Same as base", ""));
   for (const [name, hex] of FILAMENTS) sel.append(new Option(name, hex));
 }
+// filament and resin each keep the detail and strength settings last used with them
+const MATERIAL_FIELDS = ["voxel_mm", "nozzle_mm", "min_feature_nozzles"];
+const materials = {};
+let material = "";
+function useMaterial(name) {
+  if (material) for (const k of MATERIAL_FIELDS) materials[material][k] = $(PRINT_FIELDS[k]).value;
+  material = $("p-material").value = name;
+  for (const k of MATERIAL_FIELDS) $(PRINT_FIELDS[k]).value = materials[name][k];
+  $("p-nozzlename").textContent = name === "resin" ? "Finest line" : "Nozzle";
+  $("p-widths").textContent = name === "resin" ? "lines" : "nozzle widths";
+  updateMinMm();
+}
+$("p-material").onchange = () => useMaterial($("p-material").value);
+$("p-mode").addEventListener("input", () => { $("p-panels").disabled = $("p-mode").value !== "solid"; });
 function applyPrintDefaults(p) {
   for (const [k, id] of Object.entries(PRINT_FIELDS)) if (p[k] != null) $(id).value = p[k];
+  const own = (from) => Object.fromEntries(MATERIAL_FIELDS.map((k) => [k, from[k] ?? p[k]]));
+  Object.assign(materials, { filament: own(p), resin: own(p.resin || {}) });
+  material = "";
+  useMaterial(p.material === "resin" ? "resin" : "filament");
+  $("p-panels").checked = p.panel_details !== false;
   $("p-mode").value = p.mode || "solid";
   $("p-format").value = p.format || "3mf";
   $("p-colors").value = String(p.paint_colors || 0);
@@ -353,7 +372,7 @@ for (const id of ["p-stand", "p-standfwd", "p-standside", "p-size", "p-tilt", "p
 $("p-standview").addEventListener("change", () => viewer.setStandView($("p-standview").checked));
 
 function printOptions() {
-  const o = { mode: $("p-mode").value, format: $("p-format").value, stand: $("p-stand").value, thicken: $("p-thicken").checked,
+  const o = { material: $("p-material").value, panel_details: $("p-panels").checked, mode: $("p-mode").value, format: $("p-format").value, stand: $("p-stand").value, thicken: $("p-thicken").checked,
     stand_shape: $("p-standshape").value, stand_text: $("p-standtext").value.trim(),
     stand_text2: $("p-standtext2").value.trim(), stand_scale: $("p-standscale").checked, stand_logo: $("p-logo").value, stand_posts: +$("p-posts").value,
     ...Object.fromEntries(Object.entries(STAND_COLORS).map(([k, id]) => [k, $(id).value])),

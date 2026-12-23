@@ -24,6 +24,8 @@ public sealed partial class Inspector : UserControl
     public Inspector()
     {
         InitializeComponent();
+        // XAML keeps numbers as floats, and 0.05 would show as 0.05000000075
+        foreach (var box in new[] { VoxelBox, NozzleBox }) box.Minimum = box.SmallChange = 0.05;
         // A number box's up/down buttons stay open while it has focus, and clicking the
         // panel's empty space doesn't take focus, so they couldn't be closed: take it here.
         Details.AddHandler(PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(Panel_Pressed), true);
@@ -48,7 +50,8 @@ public sealed partial class Inspector : UserControl
     {
         _state = state;
         _main = main;
-        Fill(ModeBox, ("solid", "Solid, watertight"), ("parts", "Separate parts (kit)"));
+        Fill(MaterialBox, ("filament", "Filament (FDM)"), ("resin", "Resin"));
+        Fill(ModeBox, ("solid", "Solid"), ("parts", "Separate parts (kit)"));
         Fill(FormatBox, ("3mf", "3MF"), ("stl", "STL"), ("obj", "OBJ"), ("ply", "PLY"));
         Fill(PaintDetailBox, ("0", "Keep all"), ("0.5", "0.5 mm"), ("1", "1 mm"), ("1.5", "1.5 mm"), ("2", "2 mm"), ("3", "3 mm"));
         Fill(ColorsBox, ("0", "Off"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16"));
@@ -119,9 +122,16 @@ public sealed partial class Inspector : UserControl
         SizeBox.Value = double.TryParse(Prefs.Get("printSize"), out var mm) ? mm : p.Num("size_mm", 150);
         ScaleBox.Value = double.TryParse(Prefs.Get("printScale"), out var n) ? n : double.NaN;
         _syncingSize = false;
-        VoxelBox.Value = p.Num("voxel_mm", 0.2);
-        NozzleBox.Value = p.Num("nozzle_mm", 0.4);
-        MinNBox.Value = p.Num("min_feature_nozzles", 3);
+        foreach (var kind in new[] { "filament", "resin" })
+        {
+            // resin's own settings, and the shared ones where it has none
+            var own = kind == "resin" && p["resin"] is JsonObject r ? r : p;
+            _materials[kind] = (own.Num("voxel_mm", p.Num("voxel_mm", 0.2)), own.Num("nozzle_mm", p.Num("nozzle_mm", 0.4)),
+                               own.Num("min_feature_nozzles", p.Num("min_feature_nozzles", 3)));
+        }
+        Pick(MaterialBox, Prefs.Get("material", p.Str("material", "filament")));
+        UseMaterial();
+        PanelSwitch.IsOn = p.Bool("panel_details", true);
         StandHBox.Value = p.Num("stand_height_mm", 30);
         PegFwdBox.Value = 0;
         PegSideBox.Value = 0;
@@ -207,7 +217,7 @@ public sealed partial class Inspector : UserControl
                 SizeBox.Value = 75;
                 _syncingSize = false;
             }
-            if (VoxelBox.Value > 0.12) VoxelBox.Value = 0.1;
+            if (VoxelBox.Value > 0.12 && Picked(MaterialBox) != "resin") VoxelBox.Value = 0.1;
             if (Picked(StandBox) == "none") Pick(StandBox, "attached");
             _loadSeq++;
             _ = _state!.Viewer.Show(_state.Api.Url(t.FigureUrl!));
@@ -544,6 +554,32 @@ public sealed partial class Inspector : UserControl
         MinMmText.Text = $"Parts thinner than {mm:0.##} mm are thickened.";
     }
 
+    // filament and resin each keep the detail and strength settings last used with them
+    readonly Dictionary<string, (double Detail, double Nozzle, double Widths)> _materials = new();
+    string _material = "";
+
+    void Material_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_defaultsApplied || Picked(MaterialBox) == _material) return;
+        if (_material.Length > 0) _materials[_material] = (Safe(VoxelBox.Value), Safe(NozzleBox.Value), Safe(MinNBox.Value));
+        Prefs.Set("material", Picked(MaterialBox));
+        UseMaterial();
+    }
+
+    void UseMaterial()
+    {
+        _material = Picked(MaterialBox);
+        var resin = _material == "resin";
+        NozzleBox.Header = resin ? "Finest line (mm)" : "Nozzle (mm)";
+        MinNBox.Header = resin ? "At least (lines)" : "At least (nozzle widths)";
+        if (_materials.TryGetValue(_material, out var set))
+            (VoxelBox.Value, NozzleBox.Value, MinNBox.Value) = set;
+        UpdateStrength();
+    }
+
+    // a kit's parts keep the game's own surface: there is nothing to cut details into
+    void Mode_Changed(object sender, SelectionChangedEventArgs e) => PanelSwitch.IsEnabled = Picked(ModeBox) == "solid";
+
     static double Safe(double v) => double.IsNaN(v) ? 0 : v;
 
     void Stand_Changed(object sender, SelectionChangedEventArgs e) { UpdateStand(); RefreshPeg(); }
@@ -643,6 +679,7 @@ public sealed partial class Inspector : UserControl
     {
         var o = new JsonObject
         {
+            ["material"] = Picked(MaterialBox), ["panel_details"] = PanelSwitch.IsOn,
             ["mode"] = Picked(ModeBox), ["format"] = Picked(FormatBox), ["stand"] = Picked(StandBox),
             ["thicken"] = ThickenSwitch.IsOn, ["stand_shape"] = Picked(ShapeBox), ["stand_text"] = PlateText.Text.Trim(),
             ["stand_text2"] = PlateText2.Text.Trim(), ["stand_logo"] = Picked(LogoBox), ["stand_scale"] = ScaleSwitch.IsOn,
@@ -791,7 +828,8 @@ public sealed partial class Inspector : UserControl
     {
         bar.Severity = sev;
         bar.Title = title;
-        bar.Message = message + (files.Count > 0 ? "\n" + string.Join("\n", files.Select(Path.GetFileName)) : "");
+        // lines only break between words, so a long file name needs places to break
+        bar.Message = message + (files.Count > 0 ? "\n" + string.Join("\n", files.Select(f => Path.GetFileName(f).Replace("_", "_\u200B"))) : "");
         if (files.Count > 0)
         {
             var b = new Button { Content = "Show in folder" };

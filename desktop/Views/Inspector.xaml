@@ -172,16 +172,20 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
-                            <ComboBox x:Name="ModeBox" Header="Body" HorizontalAlignment="Stretch" />
-                            <ComboBox x:Name="FormatBox" Grid.Column="1" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled" />
-                            <ComboBox x:Name="ColorsBox" Grid.Row="1" Grid.Column="1" Header="Paint colors" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled"
-                                      ToolTipService.ToolTip="3MF only: paint the print in the ship's colors (and the paint picked above), ready for Bambu Studio's AMS. Off prints one color." />
-                            <NumberBox x:Name="VoxelBox" Grid.Row="1" Header="Detail (mm)" Minimum="0.05" Maximum="2" SmallChange="0.05"
+                            <ComboBox x:Name="MaterialBox" Header="Material" HorizontalAlignment="Stretch" SelectionChanged="Material_Changed"
+                                      ToolTipService.ToolTip="Resin keeps much finer detail: thin edges, small gaps and pipes stay as they are in the game. Sets the detail and strength below to match." />
+                            <NumberBox x:Name="VoxelBox" Grid.Column="1" Header="Detail (mm)" Maximum="2"
                                        SpinButtonPlacementMode="Compact"
-                                       ToolTipService.ToolTip="Resolution of the solid remesh: 0.1 suits resin, 0.2 to 0.4 suits FDM" />
+                                       ToolTipService.ToolTip="The finest detail of the surface: 0.05 suits resin, 0.2 to 0.4 suits FDM" />
+                            <ComboBox x:Name="ModeBox" Grid.Row="1" Header="Body" HorizontalAlignment="Stretch" SelectionChanged="Mode_Changed" />
+                            <ComboBox x:Name="FormatBox" Grid.Row="1" Grid.Column="1" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled" />
+                            <ComboBox x:Name="ColorsBox" Grid.Row="2" Header="Paint colors" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled"
+                                      ToolTipService.ToolTip="3MF only: paint the print in the ship's colors (and the paint picked above), ready for Bambu Studio's AMS. Off prints one color." />
                             <ComboBox x:Name="PaintDetailBox" Grid.Row="2" Grid.Column="1" Header="Smallest paint detail" HorizontalAlignment="Stretch"
                                       ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
                         </Grid>
+                        <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, bolts, vents)" OnContent="On" OffContent="Off"
+                                      ToolTipService.ToolTip="Cuts the panel lines, hatches, bolts and vents the game paints on into the surface, as wide as your nozzle or finest line so they show on the print" />
 
                         <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
                         <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />
@@ -190,7 +194,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <NumberBox x:Name="NozzleBox" Header="Nozzle (mm)" Minimum="0.1" Maximum="1.2" SmallChange="0.05"
+                            <NumberBox x:Name="NozzleBox" Header="Nozzle (mm)" Maximum="1.2"
                                        SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />
                             <NumberBox x:Name="MinNBox" Grid.Column="1" Header="At least (nozzle widths)" Minimum="1" Maximum="10"
                                        SmallChange="0.5" SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />

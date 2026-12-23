@@ -91,12 +91,16 @@
         <label title="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals.">Smallest paint detail
           <select id="p-pdetail"><option value="0">Keep all</option><option value="0.5">0.5 mm</option><option value="1">1 mm</option><option value="1.5">1.5 mm</option><option value="2">2 mm</option><option value="3">3 mm</option></select>
         </label>
-        <label title="Resolution of the solid remesh: 0.1 suits resin, 0.2-0.4 suits FDM">Detail <input id="p-voxel" type="number" min="0.05" max="2" step="0.05"> mm</label>
+        <label title="Resin keeps much finer detail: thin edges, small gaps and pipes stay as they are in the game. Sets the detail and strength to match.">Material
+          <select id="p-material"><option value="filament">Filament (FDM)</option><option value="resin">Resin</option></select>
+        </label>
+        <label title="The finest detail of the surface: 0.05 suits resin, 0.2 to 0.4 suits FDM">Detail <input id="p-voxel" type="number" min="0.05" max="2" step="0.05"> mm</label>
+        <label class="chk span" title="Cuts the panel lines, hatches, bolts and vents the game paints on into the surface, as wide as your nozzle or finest line so they show on the print"><input id="p-panels" type="checkbox"> Panel details (seams, bolts, vents)</label>
 
         <h4 class="span">Strength</h4>
         <label class="chk span"><input id="p-thicken" type="checkbox"> Thicken thin parts (antennas, gun barrels, fins) so they print and survive coming off the plate</label>
-        <label>Nozzle <input id="p-nozzle" type="number" min="0.1" max="1.2" step="0.05"> mm</label>
-        <label>At least <input id="p-minn" type="number" min="1" max="10" step="0.5"> nozzle widths <span id="p-minmm" class="muted"></span></label>
+        <label><span id="p-nozzlename">Nozzle</span> <input id="p-nozzle" type="number" min="0.05" max="1.2" step="0.01"> mm</label>
+        <label>At least <input id="p-minn" type="number" min="1" max="10" step="0.5"> <span id="p-widths">nozzle widths</span> <span id="p-minmm" class="muted"></span></label>
         <div class="span row">
           <button id="b-thin" type="button">Find thin parts…</button>
           <span class="muted">Choose which ones to make thicker or remove</span>
