@@ -62,8 +62,6 @@ SMOOTH_SIGMA_VOXELS = 1.0
 # The printed surface is the source geometry offset outward by this much (also gives
 # zero-thickness panels some body).
 SKIN_MM = 0.15
-# The stand is mostly flat faces: this many triangles keeps its lettering crisp.
-STAND_MAX_FACES = 600_000
 # Loose pieces (a gun beside its turret) up to this far from the model, or this share of
 # the print size if that is more, get a strut to the main body.
 JOIN_GAP_MM = 3.0
@@ -792,7 +790,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
               "depth": round(spec.peg_depth * mm, 4),
               "down": r4(to_model @ np.array([0, 0, -1.0]) / mm),
               "post_bottom": r4(model([spec.x, spec.y, post_bottom_z])), "base": base}
-    # the stand as the export builds it (plate, lettering, logo), coarser, for the viewer
+    # the stand as the export builds it (plate, lettering, logo), for the viewer
     try:
         result["stand_glb"] = str(_stand_preview_glb(Path(glb), spec, opts, base_bottom_z, model))
     except Exception as e:  # noqa: BLE001  the simple stand still shows
@@ -800,12 +798,12 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 3
+STAND_PREVIEW_VERSION = 4
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
 def _stand_preview_glb(glb: Path, spec: StandSpec, opts: PrintOptions, base_bottom_z: float, model) -> Path:
-    """The stand mesh (as exported, at preview resolution) in the model's coordinates,
+    """The stand mesh (as exported) in the model's coordinates,
     colored by part: the base, logo and text in their picked colors. Cached by settings."""
     import hashlib
     key = json.dumps([STAND_PREVIEW_VERSION, glb.name, glb.stat().st_mtime_ns, repr(spec), opts.stand,
@@ -816,8 +814,8 @@ def _stand_preview_glb(glb: Path, spec: StandSpec, opts: PrintOptions, base_bott
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
     height = opts.stand_height_mm
-    m = make_stand_mesh(spec, height, 0.3, peg=opts.stand == "peg", smooth=opts.smooth, preview=True)
-    lab = np.maximum(stand_face_labels(m.vertices, m.faces, spec, 0.0, height), 0)
+    m = make_stand_mesh(spec, height, peg=opts.stand == "peg")
+    lab = m.metadata["stand_parts"]
     v = np.asarray(m.vertices, float).copy()
     v[:, 2] += base_bottom_z
     mv = np.array([model(p) for p in v])
@@ -1654,7 +1652,9 @@ PLATE_ANGLE = 55.0        # degrees from horizontal: steep enough to read from t
 PLATE_FOOT = 1.5          # the bevel starts this high above the bed (keeps a crisp first layer)
 TEXT_RELIEF_MM = 0.8
 PLATE_MARGIN_U, PLATE_MARGIN_V = 3.0, 1.2   # mm kept clear around the plate's contents
-PLATE_PX_MM = 20.0        # plate raster resolution
+OUTLINE_PX_MM = 100.0     # letters are traced from a drawing this fine
+OUTLINE_MAX_PX = 12e6     # (coarser for a very long line)
+PLATE_PX_MM = 20.0        # the plate is laid out in steps of 1/20 mm
 # Letter strokes are at least this many nozzle widths (0.6 mm with a 0.4 mm nozzle),
 # whatever the scale.
 PLATE_STROKE_NOZZLES = 1.5
@@ -1764,36 +1764,55 @@ def _plate_min_box(s: StandSpec) -> tuple[float, float]:
     return w + 0.5, h + 0.2
 
 
-def _plate_text(s: StandSpec):
-    """The plate rasterised once: (bool image, px per mm, u0, v_top) where u runs along
-    x and v up the bevelled face; None without a plate. Layout: the logo (if any) on
-    the left at the face's full height, then the text: one line, or two with the
-    second about 70% the size of the first, each centered. Nothing goes below the
-    printable minimum: the lines keep their floor sizes and the logo its _logo_min_size."""
+@dataclass
+class PlateItem:
+    """A logo or a line of text on the plate: its artwork, and where it goes in mm from the
+    layout's top left corner."""
+    part: str             # one of STAND_PARTS
+    x: float
+    y: float
+    w: float
+    h: float
+    image: np.ndarray     # 0..255, light is raised
+
+
+@dataclass
+class PlateLayout:
+    u0: float             # left edge, along x
+    v_top: float          # top edge, up the sloped face from its foot
+    w: float
+    h: float
+    items: list[PlateItem]
+
+
+def _plate_layout(s: StandSpec) -> PlateLayout | None:
+    """What goes where on the plate; None without one. The logo (if any) is on the left at
+    the face's full height, then the text: one line, or two with the second about 70% the
+    size of the first, each centered. Nothing goes below the printable minimum: the lines
+    keep their floor sizes and the logo its _logo_min_size."""
     if not _has_plate(s):
         return None
     from PIL import Image, ImageDraw
     x0, x1, _, _ = _base_box(s)
     face_len = (s.base_t - PLATE_FOOT) / math.sin(math.radians(PLATE_ANGLE))
     box_w, box_h = (x1 - x0) - 2 * PLATE_MARGIN_U, face_len - 2 * PLATE_MARGIN_V
-    px_mm = PLATE_PX_MM  # render at 20 px per mm, then sample at the grid's resolution
+    px_mm = PLATE_PX_MM
     W, H = int(box_w * px_mm), max(1, int(box_h * px_mm))
 
-    logo = None
     m = _plate_logo_mask(s)
+    lw = lh = 0
     if m is not None:
-        mi = Image.fromarray((m * 255).astype(np.uint8))
-        lw = max(1, int(round(mi.width * H / max(mi.height, 1))))
+        mh, mw = m.shape
+        lw = max(1, int(round(mw * H / mh)))
         if s.text or s.text2:   # a third of the plate, or its smallest size if that's more
             lw = min(lw, max(W // 3, int(math.ceil(_logo_min_size(m)[0] * px_mm))))
         lw = min(lw, W)
-        lh = min(H, max(1, int(round(mi.height * lw / max(mi.width, 1)))))
-        logo = mi.resize((lw, lh), Image.LANCZOS)
-    gap = int(0.5 * px_mm * 4) if logo is not None and (s.text or s.text2) else 0
-    text_w = W - (logo.width if logo is not None else 0) - gap
+        lh = min(H, max(1, int(round(mh * lw / mw))))
+    gap = int(0.5 * px_mm * 4) if lw and (s.text or s.text2) else 0
+    text_w = W - lw - gap
 
     lines = [t for t in (s.text, s.text2) if t]
-    rendered = []
+    block_w = block_h = 0
     spacing = PLATE_LINE_SPACING
     size = 0
     if lines and text_w > px_mm:
@@ -1811,226 +1830,156 @@ def _plate_text(s: StandSpec):
             if (max(widths) <= text_w and total_h <= H) or at_floor or size <= 8:
                 break
             size = int(size * 0.94)
-        size = sizes[0]
-        for f, t, bx in zip(fonts, lines, boxes):
-            im = Image.new("L", (max(1, bx[2] - bx[0]), max(1, bx[3] - bx[1])), 0)
-            ImageDraw.Draw(im).text((-bx[0], -bx[1]), t, fill=255, font=f)
-            rendered.append(im)
-        block_w = max(im.width for im in rendered)
-        block_h = sum(im.height for im in rendered) + int(spacing * size) * (len(rendered) - 1)
-    else:
-        block_w = block_h = 0
+        line_gap = int(spacing * sizes[0])
+        block_w = max(widths)
+        block_h = total_h
 
     H = max(H, block_h)
-    total_w = (logo.width if logo is not None else 0) + gap + block_w
-    img = Image.new("L", (max(1, total_w), H), 0)
-    lab = np.zeros((H, max(1, total_w)), np.uint8)   # 1 logo, 2 first line, 3 second line
-    x = 0
-    if logo is not None:
-        img.paste(logo, (0, (H - logo.height) // 2))
-        y_l = (H - logo.height) // 2
-        lab[y_l:y_l + logo.height, :logo.width][np.asarray(logo) > 127] = 1
-        x = logo.width + gap
-    y = (H - block_h) // 2
-    line_ids = [2, 3] if s.text else [3]
-    for im, k in zip(rendered, line_ids):
-        px = x + (block_w - im.width) // 2
-        img.paste(im, (px, y), im)
-        lab[y:y + im.height, px:px + im.width][np.asarray(im) > 127] = k
-        y += im.height + int(spacing * size)
-    a = np.asarray(img) > 127
-    u0 = (x0 + x1) / 2 - a.shape[1] / px_mm / 2           # centered along the plate
-    v_top = face_len / 2 + a.shape[0] / px_mm / 2          # centered up the face
-    return a, px_mm, u0, v_top, lab
+    total_w = max(1, lw + gap + block_w)
+    items = []
+    if lw:
+        items.append(PlateItem("logo", 0.0, (H - lh) // 2 / px_mm, lw / px_mm, lh / px_mm,
+                               m.astype(np.uint8) * 255))
+    if block_w:
+        y = (H - block_h) // 2
+        names = ["text", "text2"] if s.text else ["text2"]
+        for t, name, z, w, h in zip(lines, names, sizes, widths, heights):
+            # drawn much bigger than it is laid out: the outline is traced from this
+            k = max(1.0, min(OUTLINE_PX_MM / px_mm, math.sqrt(OUTLINE_MAX_PX / max(w * h, 1))))
+            f = _plate_font(int(round(z * k)))
+            bx = f.getbbox(t)
+            im = Image.new("L", (max(1, bx[2] - bx[0]), max(1, bx[3] - bx[1])), 0)
+            ImageDraw.Draw(im).text((-bx[0], -bx[1]), t, fill=255, font=f)
+            items.append(PlateItem(name, (lw + gap + (block_w - w) // 2) / px_mm, y / px_mm,
+                                   w / px_mm, h / px_mm, np.asarray(im)))
+            y += h + line_gap
+    w_mm, h_mm = total_w / px_mm, H / px_mm
+    return PlateLayout((x0 + x1) / 2 - w_mm / 2,           # centered along the plate
+                       face_len / 2 + h_mm / 2, w_mm, h_mm, items)   # and up the face
 
 
-def _plate_slice(s: StandSpec, X, Y, z: float, text) -> np.ndarray:
-    """Raised letters on the bevelled face, for one horizontal slice."""
-    a, px_mm, u0, v_top = text[:4]
-    th = math.radians(PLATE_ANGLE)
-    _, _, y0, _ = _base_box(s)
-    # bevel plane through (y0, PLATE_FOOT), rising backwards; n points out (forward and up)
-    dy, dz = Y - y0, z - PLATE_FOOT
-    d = -dy * math.sin(th) + dz * math.cos(th)             # height above the face
-    v = dy * math.cos(th) + dz * math.sin(th)              # distance up the face
-    col = np.floor((X - u0) * px_mm).astype(int)
-    row = np.floor((v_top - v) * px_mm).astype(int)
-    ok = (d >= -0.05) & (d < TEXT_RELIEF_MM) & (col >= 0) & (col < a.shape[1]) & (row >= 0) & (row < a.shape[0])
-    out = np.zeros(X.shape, bool)
-    out[ok] = a[row[ok], col[ok]]
-    return out
+STAND_PARTS = ("base", "logo", "text", "text2")   # what the numbers in stand_parts mean
+CURVE_TOL_MM = 0.003      # round shapes and letter curves are this close to exact
 
 
-def _stand_slice(X, Y, z: float, s: StandSpec, height: float, peg: bool, text) -> np.ndarray:
-    """One horizontal slice (2D X/Y, height z above the base bottom) of base + post (+ peg)."""
-    bx0, bx1, by0, by1 = _base_box(s)
-    r = np.hypot(X - (bx0 + bx1) / 2, Y - (by0 + by1) / 2)   # round base: from its center
-    ch = min(1.5, s.base_t / 2)
-    inset = max(ch - z, 0.0) + max(z - (s.base_t - ch), 0.0)  # 45 degree chamfers
-    occ = np.zeros(X.shape, bool)
-    if 0 <= z < s.base_t:
-        if s.shape == "rect":
-            x0, x1, y0, y1 = _base_box(s)
-            front = Y - y0
-            if text is not None:  # the bevelled plate replaces the front chamfer
-                front = front - max(z - PLATE_FOOT, 0.0) / math.tan(math.radians(PLATE_ANGLE)) + inset
-            occ |= np.minimum(np.minimum(X - x0, x1 - X), np.minimum(front, y1 - Y)) > inset
-        else:
-            occ |= r < s.base_r - inset
-    if text is not None and PLATE_FOOT <= z < s.base_t + TEXT_RELIEF_MM:
-        occ |= _plate_slice(s, X, Y, z, text)
-    for px, py, ptz, _ in all_posts(s):
-        rr = np.hypot(X - px, Y - py)
-        post_top = s.base_t + height + (ptz - s.top_z)
-        if 0 <= z < post_top:
-            occ |= rr < s.post_r
-        if peg and 0 <= z < post_top + s.peg_depth - 0.4:
-            occ |= rr < s.peg_r - s.clearance
-    return occ
+def _circle_segments(r: float) -> int:
+    return 4 * math.ceil(math.pi / math.acos(1 - CURVE_TOL_MM / max(r, 0.1)) / 4)
 
 
-def _stand_occupancy(X, Y, Z, s: StandSpec, height: float, peg: bool) -> np.ndarray:
-    """Base (round disc or rectangular plinth with text plate) + post (+ peg) on a 3D grid
-    whose X/Y/Z come from meshgrid(..., indexing="ij"); base bottom at z=0."""
-    X2, Y2, zs = X[:, :, 0], Y[:, :, 0], Z[0, 0, :]
-    text = _plate_text(s)
-    return np.stack([_stand_slice(X2, Y2, float(z), s, height, peg, text) for z in zs], axis=2)
+def _outline(item: PlateItem):
+    """The item's artwork as a cross section in mm: x right, y up, from its top left corner."""
+    from manifold3d import CrossSection
+    from scipy import ndimage
+    from skimage.measure import find_contours
+    a = np.pad(item.image, 3).astype(np.float32)
+    px = item.w / item.image.shape[1]              # mm per pixel
+    tol = CURVE_TOL_MM
+    if item.part == "logo":   # a hard-edged picture: take the pixel steps out of its edges
+        a = ndimage.gaussian_filter(a, 1.0)
+        tol = max(tol, 0.5 * px)
+    scale = np.array([px, -item.h / item.image.shape[0]])
+    loops = [(c[:-1, ::-1] - 3 + 0.5) * scale for c in find_contours(a, 127.5)]
+    return CrossSection.even_odd(loops).simplify(tol)
 
 
-def make_stand_mesh(s: StandSpec, height: float, pitch: float, peg: bool, smooth: bool,
-                    preview: bool = False) -> trimesh.Trimesh:
-    """The stand, meshed from its exact distance field: flat faces and bevel, round post
-    and peg, and lettering/logo with smooth edges. preview: a coarser mesh in seconds,
-    for the viewer."""
-    from skimage.measure import marching_cubes
-    if preview:
-        pitch = 0.3 if _has_plate(s) else 0.6
-    else:
-        pitch = min(pitch, 0.12 if _has_plate(s) else 0.2)
+def _stand_solid(s: StandSpec, height: float, peg: bool):
+    """The stand as an exact solid (base bottom at z=0) and which part each of its source
+    shapes is: {shape id: index into STAND_PARTS}."""
+    from manifold3d import Manifold, OpType
+    shapes, part_of = [], {}
+
+    def add(shape, part: str = "base"):
+        shape = shape.as_original()
+        part_of[shape.original_id()] = STAND_PARTS.index(part)
+        shapes.append(shape)
+
     x0, x1, y0, y1 = _base_box(s)
-    lo = np.array([x0 - 2, y0 - 2, -1.0])
-    hi = np.array([x1 + 1, y1 + 1, s.base_t + height + s.peg_depth + 1])
-    pitch = max(pitch, (float(np.prod(hi - lo)) / 2.5e8) ** (1 / 3))  # memory cap for big stands
-    xs = np.arange(lo[0], hi[0] + pitch, pitch)
-    ys = np.arange(lo[1], hi[1] + pitch, pitch)
-    zs = np.arange(lo[2], hi[2] + pitch, pitch)
-    X, Y = np.meshgrid(xs, ys, indexing="ij")
-    text = _plate_text(s)
-    tsdf = _plate_sdf(text)
-    field = np.empty((len(xs), len(ys), len(zs)), np.float32)
-    for k, z in enumerate(zs):
-        field[:, :, k] = _stand_sdf(X, Y, float(z), s, height, peg, text, tsdf)
-    field = np.pad(field, 1, constant_values=np.float32(pitch * 4))
-    verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(pitch, pitch, pitch))
-    verts += lo - pitch
-    mesh = trimesh.Trimesh(verts, faces, process=False)
-    mesh = _drop_small_pieces(mesh, MIN_PIECE_FACES)
-    mesh.fix_normals()
+    ch = min(1.5, s.base_t / 2)                        # 45 degree chamfers
+    th = math.radians(PLATE_ANGLE)
+    plate = _plate_layout(s)
+    if s.shape == "rect":
+        base = Manifold.cube((x1 - x0, y1 - y0, s.base_t)).translate((x0, y0, 0))
+        edges = [((1, 0), x0), ((-1, 0), -x1), ((0, -1), -y1), ((0, 1), y0)]   # inward normal, offset
+        for (nx, ny), off in edges:
+            base = base.trim_by_plane((nx, ny, 1), (off + ch) / math.sqrt(2))                 # bottom edge
+            if plate is None or ny != 1:
+                base = base.trim_by_plane((nx, ny, -1), (off - s.base_t + ch) / math.sqrt(2))   # top edge
+        if plate is not None:                          # the sloped face replaces the front edge
+            n = (0.0, math.sin(th), -math.cos(th))
+            base = base.trim_by_plane(n, y0 * n[1] + PLATE_FOOT * n[2])
+        add(base)
+    else:
+        r, seg = s.base_r, _circle_segments(s.base_r)
+        rim = Manifold.cylinder(s.base_t - 2 * ch, r, quality=seg).translate((0, 0, ch)) if s.base_t > 2 * ch \
+            else Manifold.cylinder(1e-3, r, quality=seg).translate((0, 0, ch - 5e-4))
+        core = Manifold.cylinder(s.base_t, r - ch, quality=seg)
+        add(Manifold.batch_hull([rim, core]).translate(((x0 + x1) / 2, (y0 + y1) / 2, 0)))
+    for px, py, ptz, _ in all_posts(s):
+        top = s.base_t + height + (ptz - s.top_z)
+        # posts start inside the base, so its underside stays one flat face
+        add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
+            .translate((px, py, s.base_t / 2)))
+        if peg:
+            r, seg = s.peg_r - s.clearance, _circle_segments(s.peg_r)
+            tip = top + s.peg_depth - 0.4
+            pin = Manifold.cylinder(tip - 0.4 - (top - 1), r, quality=seg).translate((0, 0, top - 1))
+            point = Manifold.cylinder(0.4, r, r - 0.4, quality=seg).translate((0, 0, tip - 0.4))
+            add(Manifold.batch_hull([pin, point]).translate((px, py, 0)))      # the tip finds the socket
+    for item in plate.items if plate else ():
+        shape = _outline(item)
+        if shape.is_empty():
+            continue
+        u, v = plate.u0 + item.x, plate.v_top - item.y
+        # plate axes: x along the plate, y up the slope, z out of it
+        frame = np.array([[1, 0, 0, u],
+                          [0, math.cos(th), -math.sin(th), y0 + v * math.cos(th)],
+                          [0, math.sin(th), math.cos(th), PLATE_FOOT + v * math.sin(th)]])
+        add(Manifold.extrude(shape, TEXT_RELIEF_MM + 0.6).translate((0, 0, -0.6)).transform(frame), item.part)
+    return Manifold.batch_boolean(shapes, OpType.Add), part_of
+
+
+def _solid_mesh(solid) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
+    """A solid as a mesh, with each face's source shape id and its face number there."""
+    out = solid.to_mesh64()
+    faces = np.asarray(out.tri_verts).astype(np.int64)
+    same = np.arange(len(out.vert_properties))
+    same[np.asarray(out.merge_from_vert, np.int64)] = np.asarray(out.merge_to_vert, np.int64)
+    mesh = trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], same[faces], process=False)
+    mesh.remove_unreferenced_vertices()
+    runs = np.diff(np.asarray(out.run_index, np.int64)) // 3
+    return mesh, np.repeat(np.asarray(out.run_original_id, np.int64), runs), np.asarray(out.face_id, np.int64)
+
+
+def make_stand_mesh(s: StandSpec, height: float, peg: bool) -> trimesh.Trimesh:
+    """The stand, built from exact shapes: flat faces, sharp edges, and lettering and logo
+    cut straight from their outlines. Its base bottom is at z=0. metadata["stand_parts"] has
+    each face's part, as an index into STAND_PARTS."""
+    solid, part_of = _stand_solid(s, height, peg)
+    mesh, shape_id, _ = _solid_mesh(solid)
+    mesh.metadata["stand_parts"] = np.array([part_of[i] for i in shape_id], np.int8)
     return mesh
 
 
-def _plate_sdf(text):
-    """2D signed distance (mm, negative inside the letters) over the plate image, for
-    smooth letter edges; None without a plate."""
-    if text is None:
-        return None
-    from scipy import ndimage
-    a, px_mm = text[0], text[1]
-    a = np.pad(a, 2)
-    inside = ndimage.distance_transform_edt(a)
-    outside = ndimage.distance_transform_edt(~a)
-    return ((outside - inside) / px_mm).astype(np.float32)
-
-
-def _stand_sdf(X, Y, z: float, s: StandSpec, height: float, peg: bool, text, tsdf) -> np.ndarray:
-    """Signed distance (mm, negative inside) of base + post (+ peg) (+ plate lettering)
-    at height z above the base bottom, over a 2D X/Y slice."""
-    from scipy import ndimage
-    bx0, bx1, by0, by1 = _base_box(s)
-    r = np.hypot(X - (bx0 + bx1) / 2, Y - (by0 + by1) / 2)   # round base: from its center
-    ch = min(1.5, s.base_t / 2)
-    h = np.float32(1 / math.sqrt(2))
-    zt, zb = z - s.base_t, -z
-    if s.shape == "rect":
-        x0, x1, y0, y1 = _base_box(s)
-        sides = [x0 - X, X - x1, Y - y1]
-        if text is not None:  # bevelled plate face, vertical below PLATE_FOOT
-            th = math.radians(PLATE_ANGLE)
-            front = np.maximum(y0 - Y, -(Y - y0) * math.sin(th) + (z - PLATE_FOOT) * math.cos(th))
-            top_edges = sides
-        else:
-            front = y0 - Y
-            top_edges = sides + [front]
-        d = np.maximum.reduce([*sides, front, np.full_like(X, zt), np.full_like(X, zb)])
-        for e in top_edges:  # 45 degree chamfers on the top edges
-            d = np.maximum(d, (e + zt + ch) * h)
-        for e in [*sides, y0 - Y]:  # and on the bottom edges
-            d = np.maximum(d, (e + zb + ch) * h)
-    else:
-        e = r - s.base_r
-        d = np.maximum.reduce([e, np.full_like(X, zt), np.full_like(X, zb), (e + zt + ch) * h, (e + zb + ch) * h])
-    for px, py, ptz, _ in all_posts(s):
-        rr = np.hypot(X - px, Y - py)
-        post_top = s.base_t + height + (ptz - s.top_z)
-        d = np.minimum(d, np.maximum(rr - s.post_r, np.float32(max(-z, z - post_top))))
-        if peg:
-            pr, ptop = s.peg_r - s.clearance, post_top + s.peg_depth - 0.4
-            pd = np.maximum(rr - pr, np.float32(max(post_top - 1 - z, z - ptop)))
-            pd = np.maximum(pd, (rr - pr + z - ptop + 0.4) * h)  # chamfered tip finds the socket
-            d = np.minimum(d, pd)
-    if text is not None and PLATE_FOOT - 1 <= z < s.base_t + TEXT_RELIEF_MM + 1:
-        a, px_mm, u0, v_top = text[:4]
-        th = math.radians(PLATE_ANGLE)
-        _, _, y0, _ = _base_box(s)
-        dy, dz = Y - y0, z - PLATE_FOOT
-        dface = -dy * math.sin(th) + dz * math.cos(th)         # height above the face
-        v = dy * math.cos(th) + dz * math.sin(th)              # distance up the face
-        col = (X - u0) * px_mm + 2 - 0.5                       # +2: _plate_sdf's padding
-        row = (v_top - v) * px_mm + 2 - 0.5
-        t2 = ndimage.map_coordinates(tsdf, [row.ravel(), col.ravel()], order=1, mode="constant",
-                                     cval=10.0).reshape(X.shape)
-        letters = np.maximum.reduce([t2, dface - TEXT_RELIEF_MM, -dface - 0.6])
-        d = np.minimum(d, letters)
-    return d.astype(np.float32)
-
-
-STAND_PARTS = ("base", "logo", "text", "text2")   # stand face labels 0..3
-
-
-def stand_face_labels(verts: np.ndarray, faces: np.ndarray, s: StandSpec, base_bottom_z: float,
-                      height: float) -> np.ndarray:
-    """Which part of the stand each face is: 0 base and posts, 1 logo, 2 the plate's first
-    line, 3 its second line; -1 not the stand (an attached stand's model faces). verts in
-    the stand's model coordinates; base_bottom_z is where the base sits."""
-    c = np.asarray(verts, float)[np.asarray(faces, int)].mean(axis=1)
-    X, Y, Z = c[:, 0], c[:, 1], c[:, 2] - base_bottom_z
-    lab = np.full(len(c), -1, np.int8)
-    x0, x1, y0, y1 = _base_box(s)
-    top = s.base_t + TEXT_RELIEF_MM + 0.3
-    if s.shape == "rect":
-        lab[(X >= x0 - 0.5) & (X <= x1 + 0.5) & (Y >= y0 - 0.5) & (Y <= y1 + 0.5) & (Z <= top)] = 0
-    else:
-        lab[(np.hypot(X - (x0 + x1) / 2, Y - (y0 + y1) / 2) <= s.base_r + 0.5) & (Z <= top)] = 0
-    for px, py, ptz, _ in all_posts(s):
-        ptop = s.base_t + height + (ptz - s.top_z) + s.peg_depth
-        lab[(np.hypot(X - px, Y - py) <= s.post_r + 0.4) & (Z >= -0.5) & (Z <= ptop)] = 0
-    text = _plate_text(s)
-    if text is not None:
-        from scipy import ndimage
-        a, px_mm, u0, v_top, img = text
-        img = ndimage.maximum_filter(img, size=5)   # faces on a letter's edge still find it
-        th = math.radians(PLATE_ANGLE)
-        dy, dz = Y - y0, Z - PLATE_FOOT
-        dface = -dy * math.sin(th) + dz * math.cos(th)
-        v = dy * math.cos(th) + dz * math.sin(th)
-        col = np.floor((X - u0) * px_mm).astype(int)
-        row = np.floor((v_top - v) * px_mm).astype(int)
-        on = (dface > 0.15) & (dface < TEXT_RELIEF_MM + 0.4) & (col >= 0) & (col < img.shape[1]) \
-            & (row >= 0) & (row < img.shape[0])
-        k = np.zeros(len(c), np.int8)
-        k[on] = img[row[on], col[on]]
-        lab[on & (k > 0)] = k[on & (k > 0)]
-    return lab
+def join_stand(mesh: trimesh.Trimesh, s: StandSpec, height: float, log=print) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
+    """An attached stand: the finished model and the exact stand as one solid. Returns the
+    mesh, each face's stand part (-1 on the model) and the model face it came from (-1 on
+    the stand), so paint can be carried over."""
+    from manifold3d import Manifold, Mesh64
+    # the post reaches into the model by most of the socket depth so the joint is solid
+    solid, part_of = _stand_solid(s, height + s.peg_depth * 0.6, peg=False)
+    solid = solid.translate((0, 0, s.top_z - height - s.base_t))
+    n = len(mesh.faces)
+    try:
+        model = Manifold(Mesh64(np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces).astype(np.uint64),
+                                face_id=np.arange(n, dtype=np.uint64)))
+        out, shape_id, face = _solid_mesh(model + solid)
+        part = np.array([part_of.get(i, -1) for i in shape_id.tolist()], np.int8)
+        return out, part, np.where(part < 0, face, -1)
+    except Exception as e:  # noqa: BLE001  not a closed solid: the two still print as one where they overlap
+        log(f"  the stand overlaps the model instead of being merged into it ({e})")
+        stand, shape_id, _ = _solid_mesh(solid)
+        part = np.concatenate([np.full(n, -1), [part_of[i] for i in shape_id.tolist()]]).astype(np.int8)
+        return trimesh.util.concatenate([mesh, stand]), part, np.concatenate([np.arange(n), np.full(len(stand.faces), -1)])
 
 
 def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str], dict[int, int]]:
@@ -2077,33 +2026,6 @@ def socket_reinforcement(g: Grid, s: StandSpec, wall_mm: float) -> np.ndarray:
         zmask = z < ptz + s.peg_depth + wall_mm + 1.0
         keep |= disk[:, :, None] & zmask[None, None, :]
     return keep
-
-
-def fuse_stand(g: Grid, s: StandSpec, height: float) -> Grid:
-    """Attached stand: extend the grid downward and add base + post into the model."""
-    below = int(math.ceil((height + s.base_t + 1) / g.pitch))
-    x0, x1, y0, y1 = _base_box(s)
-    reach = max(s.x - x0, x1 - s.x, s.y - y0, y1 - s.y)
-    grow = int(math.ceil(reach / g.pitch))
-    new = Grid.__new__(Grid)
-    new.pitch = g.pitch
-    new.origin = g.origin - g.pitch * np.array([grow, grow, below])
-    new.shape = (g.shape[0] + 2 * grow, g.shape[1] + 2 * grow, g.shape[2] + below)
-    new.v = np.zeros(new.shape, bool)
-    new.v[grow:grow + g.shape[0], grow:grow + g.shape[1], below:] = g.v
-    X, Y, Z = np.meshgrid(new.centers(0), new.centers(1), new.centers(2), indexing="ij")
-    base_bottom = s.top_z - height - s.base_t
-    # post reaches into the model by the socket depth so the joint is solid
-    occ = _stand_occupancy(X, Y, Z - base_bottom, s, height + s.peg_depth * 0.6, peg=False)
-    new.v |= occ
-    new.add_sdf = list(g.add_sdf)
-    new.cut_sdf = list(g.cut_sdf)
-    new.add_local = list(g.add_local)
-    text = _plate_text(s)
-    tsdf = _plate_sdf(text)
-    post_h = height + s.peg_depth * 0.6
-    new.add_sdf.append(lambda X, Y, z: _stand_sdf(X, Y, z - base_bottom, s, post_h, False, text, tsdf))
-    return new
 
 
 # --- output ---------------------------------------------------------------------
@@ -2214,20 +2136,17 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             # feet) and the post rises from there to where it meets the figure.
             zs = np.nonzero(g.v.any(axis=(0, 1)))[0]
             feet_z = g.origin[2] + zs[0] * g.pitch
-            stand_h = max(0.0, spec.top_z - feet_z) + (0.0 if opts.stand == "attached" else 0.2)
+            stand_h = max(0.0, spec.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
         if opts.hollow_mm > 0:
             keep = socket_reinforcement(g, spec, opts.hollow_mm) if spec and opts.stand == "peg" else None
             hollow(g, opts.hollow_mm, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
-        if spec and opts.stand == "attached":
-            g = fuse_stand(g, spec, stand_h)
         mesh = drop_small_shells(decimate(g.to_mesh(opts.smooth, parts, log), opts.max_faces, log), log)
         bodies = [("model", mesh)]
         if spec and opts.stand == "peg":
-            stand = make_stand_mesh(spec, stand_h, g.pitch, peg=True, smooth=opts.smooth)
-            bodies.append(("stand", decimate(stand, STAND_MAX_FACES, log)))
+            bodies.append(("stand", make_stand_mesh(spec, stand_h, peg=True)))
         painted = None
         face_paint = {}
         if opts.paint_colors > 0 and fmt == "3mf":
@@ -2240,16 +2159,13 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
                 colors, part_slot = stand_filaments(opts, painted[1])
                 painted = (painted[0], colors)
                 lookup = np.array([part_slot[k] for k in range(4)], np.int32)
-                if opts.stand == "attached":
-                    base_bottom = spec.top_z - stand_h - spec.base_t
-                    lab = stand_face_labels(mesh.vertices, mesh.faces, spec, base_bottom, stand_h)
-                    fp = np.asarray(face_paint["model"]).copy()
-                    fp[lab >= 0] = lookup[lab[lab >= 0]]
-                    face_paint["model"] = fp
-                elif len(bodies) > 1:
-                    sm = bodies[1][1]
-                    lab = stand_face_labels(sm.vertices, sm.faces, spec, 0.0, stand_h)
-                    face_paint["stand"] = lookup[np.maximum(lab, 0)]
+                if len(bodies) > 1:
+                    face_paint["stand"] = lookup[bodies[1][1].metadata["stand_parts"]]
+        if spec and opts.stand == "attached":
+            mesh, part, source = join_stand(mesh, spec, stand_h, log)
+            bodies[0] = ("model", mesh)
+            if painted:
+                face_paint["model"] = np.where(part < 0, np.asarray(face_paint["model"])[source], lookup[part])
         _layout(bodies)
         if painted:
             files = [str(write_bambu_3mf(out, bodies, face_paint, painted[1], out.stem))]
@@ -2281,11 +2197,11 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         if opts.stand != "none":
             spec = StandSpec(0.0, 0.0, 0.0, float(np.clip(opts.size_mm * 0.03, 3, 8)), 0, 0,
                              float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25, 90)))
-            stand = make_stand_mesh(spec, opts.stand_height_mm, 0.25, peg=False, smooth=opts.smooth)
+            stand = make_stand_mesh(spec, opts.stand_height_mm, peg=False)
             if opts.stand_shape == "rect":
                 _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
                            nozzle_mm=opts.nozzle_mm)
-                stand = make_stand_mesh(spec, opts.stand_height_mm, 0.25, peg=False, smooth=opts.smooth)
+                stand = make_stand_mesh(spec, opts.stand_height_mm, peg=False)
             stand.apply_translation([(hi[0] - lo[0]) / 2 + (spec.base_w / 2 if spec.shape == "rect" else spec.base_r) + 10, 0, 0])
             meshes.append(("stand", stand))
             log("  stand added as its own part (flat top: glue the model on)")

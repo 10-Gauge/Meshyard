@@ -246,6 +246,18 @@ def test_sloped_surfaces_are_flat_not_stair_stepped(tmp_path):
     assert m.is_watertight
 
 
+def _plate_picture(s, px_mm=20.0):
+    """The plate's layout as a picture: (raised, px per mm, STAND_PARTS number)."""
+    from PIL import Image
+    plate = printprep._plate_layout(s)
+    lab = np.zeros((round(plate.h * px_mm), round(plate.w * px_mm)), np.uint8)
+    for it in plate.items:
+        x, y, w, h = (round(v * px_mm) for v in (it.x, it.y, it.w, it.h))
+        on = np.asarray(Image.fromarray(it.image).resize((w, h), Image.LANCZOS)) > 127
+        lab[y:y + h, x:x + w][on] = printprep.STAND_PARTS.index(it.part)
+    return lab > 0, px_mm, lab
+
+
 def test_plate_second_line_and_logo(tmp_path):
     """Two lines (the second smaller) and an embossed logo beside them."""
     from PIL import Image, ImageDraw
@@ -256,10 +268,10 @@ def test_plate_second_line_and_logo(tmp_path):
     s = printprep.StandSpec(0, 0, 10, 4, 2, 5, 30)
     printprep._plan_rect(s, 150, 120, "GUNSHIP 01")
     one_line_t = s.base_t
-    one = printprep._plate_text(s)[0]
+    one = _plate_picture(s)[0]
     printprep._plan_rect(s, 150, 120, "GUNSHIP 01", "Second line", str(logo))
     assert s.base_t > one_line_t                       # a taller face for two lines
-    two = printprep._plate_text(s)[0]
+    two = _plate_picture(s)[0]
     rows = np.where(two.any(axis=1))[0]
     assert two.shape[1] > one.shape[1] * 0.9 and len(rows) > 10
     # the logo sits on the left: the leftmost columns hold the triangle's wide base
@@ -267,7 +279,7 @@ def test_plate_second_line_and_logo(tmp_path):
     assert left.sum() > 0.2 * left.size * 0.5
     # a logo alone is a plate too
     printprep._plan_rect(s, 150, 120, "", "", str(logo))
-    assert printprep._has_plate(s) and printprep._plate_text(s) is not None
+    assert printprep._has_plate(s) and printprep._plate_layout(s) is not None
     # and it all prints watertight
     glb = make_gunship_glb(tmp_path / "gun.glb")
     rep = printprep.prepare(glb, tmp_path / "t", printprep.PrintOptions(
@@ -615,9 +627,11 @@ def test_base_size_override_and_balance_check():
 def test_stand_faces_are_labeled_base_and_text_and_take_their_filaments():
     s = printprep.StandSpec(0.0, 0.0, 40.0, 4.0, 2.2, 6.0, 30.0)
     printprep._plan_rect(s, 150, 60, "STINGRAY", "Kruger")
-    m = printprep.make_stand_mesh(s, 30.0, 0.3, peg=True, smooth=True, preview=True)
-    lab = printprep.stand_face_labels(m.vertices, m.faces, s, 0.0, 30.0)
-    assert (lab == 0).sum() > (lab == 2).sum() > 0 and (lab == 3).sum() > 0 and (lab >= 0).all()
+    m = printprep.make_stand_mesh(s, 30.0, peg=True)
+    lab = m.metadata["stand_parts"]
+    assert len(lab) == len(m.faces) and set(lab) == {0, 2, 3}
+    first, second = (m.triangles_center[lab == k] for k in (2, 3))
+    assert first[:, 2].min() > second[:, 2].max()           # the first line sits above the second
     opts = printprep.PrintOptions(stand_base_color="#000000", stand_text_color="#E4BD68")
     colors, slots = printprep.stand_filaments(opts, ["#8A8C8E", "#000000"])
     assert colors == ["#8A8C8E", "#000000", "#E4BD68"]      # black reused, gold added
@@ -658,7 +672,7 @@ def test_small_ships_get_the_whole_logo_at_a_printable_size(tmp_path):
         for size in ((40, 30), (90, 40), (214, 98), (226, 193), (400, 300)):
             s = printprep.StandSpec(0, 0, 10, 4, 2, 5, 30)
             printprep._plan_rect(s, *size, "L-22 Alpha Wolf", "1:100", str(path), nozzle_mm=0.4)
-            a, px_mm, _, _, lab = printprep._plate_text(s)
+            a, px_mm, lab = _plate_picture(s)
             rows, cols = np.where(lab == 1)
             got = lab[rows.min():rows.max() + 1, cols.min():cols.max() + 1] == 1
             want_w, want_h = printprep._logo_min_size(art)
@@ -676,3 +690,65 @@ def test_small_ships_get_the_whole_logo_at_a_printable_size(tmp_path):
             assert a.shape[0] / px_mm <= face and a.shape[1] / px_mm <= s.base_w
             y0 = printprep._base_box(s)[2]
             assert s.y - s.post_r >= y0 + printprep._bevel_run(s)
+
+
+def _sharp_edges(m, parts):
+    """How far the raised faces of these stand parts stray from the plate's own two
+    directions (its face, and straight out of it), as the largest error in degrees."""
+    lab = m.metadata["stand_parts"]
+    th = np.radians(printprep.PLATE_ANGLE)
+    out = np.array([0, -np.sin(th), np.cos(th)])
+    c = np.abs(m.face_normals[np.isin(lab, parts)] @ out)
+    big = m.area_faces[np.isin(lab, parts)] > 1e-6
+    return np.degrees(np.minimum(np.arccos(np.clip(c, 0, 1)), np.arcsin(np.clip(c, 0, 1))))[big].max()
+
+
+def test_stands_have_sharp_exact_edges(tmp_path):
+    """Every flat face, chamfer and letter comes out exact, with no steps from a grid."""
+    from PIL import Image, ImageDraw
+    logo = tmp_path / "logo.png"
+    im = Image.new("L", (400, 300), 0)
+    d = ImageDraw.Draw(im)
+    d.polygon([(0, 0), (399, 0), (200, 299)], fill=255)
+    d.polygon([(80, 40), (320, 40), (200, 220)], fill=0)       # a hole
+    im.save(logo)
+    for size in ((90, 40), (400, 300)):
+        s = printprep.StandSpec(3.0, -2.0, 40.0, 4.0, 2.2, 6.0, 30.0)
+        printprep._plan_rect(s, *size, "Colossus Bomb & Co", "1:100", str(logo))
+        m = printprep.make_stand_mesh(s, 30.0, peg=True)
+        assert m.is_watertight and m.is_winding_consistent and m.body_count == 1 and m.volume > 0
+        x0, x1, y0, y1 = printprep._base_box(s)
+        assert np.allclose(m.bounds, [[x0, y0, 0], [x1, y1, s.base_t + 30 + 6 - 0.4]], atol=1e-6)
+        assert _sharp_edges(m, (1, 2, 3)) < 0.5
+        # 1.5 mm chamfers all around the bottom, and on the top edges but the plate's
+        v = m.vertices
+        lo, hi = v[np.abs(v[:, 2]) < 1e-6], v[(np.abs(v[:, 2] - s.base_t) < 1e-6) & (np.hypot(v[:, 0] - 3, v[:, 1] + 2) > 5)]
+        assert np.allclose([lo[:, 0].min(), lo[:, 0].max(), lo[:, 1].min(), lo[:, 1].max()],
+                           [x0 + 1.5, x1 - 1.5, y0 + 1.5, y1 - 1.5], atol=1e-6)
+        assert np.allclose([hi[:, 0].min(), hi[:, 0].max(), hi[:, 1].min(), hi[:, 1].max()],
+                           [x0 + 1.5, x1 - 1.5, y0 + printprep._bevel_run(s), y1 - 1.5], atol=1e-6)
+        # the base itself is only a handful of planes, plus the round post
+        base = np.unique(np.round(m.face_normals[(m.metadata["stand_parts"] == 0) & (m.triangles_center[:, 2] < s.base_t - 1e-6)], 4), axis=0)
+        assert len(base) <= 13
+        assert len(m.faces) < 60_000
+    s = printprep.StandSpec(0.0, 0.0, 40.0, 4.0, 2.2, 6.0, 30.0)
+    m = printprep.make_stand_mesh(s, 30.0, peg=True)           # round
+    assert m.is_watertight and abs(m.extents[0] - 60) < 0.02 and abs(m.extents[1] - 60) < 0.02
+
+
+def test_attached_stand_is_one_solid_and_keeps_the_paint(tmp_path):
+    ball = trimesh.creation.icosphere(subdivisions=4, radius=20)
+    ball.apply_translation([0, 0, 60])
+    s = printprep.StandSpec(0.0, 0.0, 40.2, 4.0, 2.2, 6.0, 30.0)
+    printprep._plan_rect(s, 100, 80, "Hi there", "1:100")
+    m, part, source = printprep.join_stand(ball, s, 30.0, log=lambda *_: None)
+    assert m.is_watertight and m.body_count == 1
+    assert set(part) == {-1, 0, 2, 3} and ((source >= 0) == (part < 0)).all()
+    # each model face still lies on the face it says it came from
+    k = np.nonzero(part < 0)[0]
+    off = np.einsum("ij,ij->i", m.triangles_center[k] - ball.triangles_center[source[k]], ball.face_normals[source[k]])
+    assert np.abs(off).max() < 1e-3
+    # a model that isn't closed still prints, as overlapping shells
+    torn = trimesh.Trimesh(ball.vertices, ball.faces[5:], process=False)
+    m, part, source = printprep.join_stand(torn, s, 30.0, log=lambda *_: None)
+    assert len(m.faces) == len(part) == len(source) and (source >= 0).sum() == len(torn.faces)

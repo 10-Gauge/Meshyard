@@ -47,10 +47,10 @@ def self_test() -> int:
             rod = trimesh.creation.cylinder(radius=0.01, height=2)
             rod.apply_translation([0, 0, 2])
             trimesh.Scene({"hull": trimesh.creation.box((1, 2, 3)), "antenna": rod}).export(glb)
-            for mode, stand in (("solid", "peg"), ("parts", "none")):
+            for mode, stand in (("solid", "peg"), ("solid", "attached"), ("parts", "none")):
                 opts = printprep.PrintOptions.from_settings(config.load(), size_mm=60, mode=mode, voxel_mm=0.3,
-                                                            stand=stand)
-                rep = printprep.prepare(glb, Path(d) / mode, opts, log=lambda *_: None)
+                                                            stand=stand, stand_shape="rect", stand_text="Test")
+                rep = printprep.prepare(glb, Path(d) / f"{mode}-{stand}", opts, log=lambda *_: None)
                 assert rep["files"] and rep.get("thickened"), rep
             for fmt in ("obj", "dae", "gltf", "stl"):
                 exporters.export_asset(glb, Path(d) / "models", "box", fmt, {}, log=lambda *_: None)
