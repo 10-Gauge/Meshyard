@@ -89,6 +89,7 @@ public sealed class AppState(Api api, Jobs jobs, Viewer viewer)
     public string? Channel { get; private set; }
     public Install? CurrentInstall => Installs.FirstOrDefault(i => i.Channel == Channel);
     public JsonObject PrintDefaults { get; private set; } = [];
+    public List<(string Name, double[] Size)> Printers { get; private set; } = [];
     public List<Choice> ExportFormats { get; private set; } = [];
     public Dictionary<string, string?> Tools { get; private set; } = [];
     public List<string> Searched { get; private set; } = [];
@@ -108,6 +109,8 @@ public sealed class AppState(Api api, Jobs jobs, Viewer viewer)
             i.Str("channel"), i.Str("version"), i["change"]?.ToString() ?? "", i.Str("path"), i.Bool("indexed"),
             i["index"].Str("state", "idle"), i["index"].Str("error"))).ToList();
         PrintDefaults = d["print"]?.DeepClone() as JsonObject ?? [];
+        Printers = (d["printers"] as JsonArray ?? []).OfType<JsonArray>()
+            .Select(x => (x[0]!.GetValue<string>(), x.Skip(1).Select(v => v!.GetValue<double>()).ToArray())).ToList();
         ExportFormats = (d["export_formats"] as JsonArray ?? [])
             .Select(x => new Choice(x![0]!.GetValue<string>(), x[1]!.GetValue<string>())).ToList();
         Tools = (d["tools"] as JsonObject ?? []).ToDictionary(kv => kv.Key, kv => kv.Value?.GetValue<string>());

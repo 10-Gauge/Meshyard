@@ -19,6 +19,8 @@ public sealed partial class Inspector : UserControl
     string _sizeBy = Prefs.Get("printSizeBy", "size");  // which field the user set last: "scale" or "size"
     readonly List<ThinRow> _thin = [];
 
+    readonly List<(string Id, ComboBox Action)> _items = [];
+
     sealed record ThinRow(string Name, ComboBox Action, NumberBox Mm);
 
     public Inspector()
@@ -57,6 +59,10 @@ public sealed partial class Inspector : UserControl
         Fill(ShapeBox, ("round", "Round"), ("rect", "Rectangle with name plate"));
         Fill(LogoBox, ("auto", "The manufacturer's logo"), ("", "No logo"));
         Fill(PostsBox, ("1", "1"), ("2", "2 (fore and aft)"));
+        Fill(PiecesBox, ("one", "All in one piece"), ("turrets", "Turrets separate"),
+             ("guns", "Turrets and single guns separate"), ("kit", "Kit: racks, tool arms and landing gear too"));
+        Fill(PoseBox, ("flat", "Horizontal"), ("nose_up", "Vertical, nose up"), ("nose_down", "Vertical, nose down"),
+             ("nose_up_45", "45°, nose up"), ("nose_down_45", "45°, nose down"));
         foreach (var (box, unset) in new[] { (BaseColorBox, "Filament 1"), (LogoColorBox, "Same as base"),
                                              (TextColorBox, "Same as base"), (Text2ColorBox, "Same as base") })
             Fill(box, new[] { ("", unset) }.Concat(Filaments).ToArray());
@@ -136,6 +142,16 @@ public sealed partial class Inspector : UserControl
         Pick(StandBox, p.Str("stand", "none"));
         Pick(ShapeBox, p.Str("stand_shape", "round"));
         Pick(PostsBox, $"{Math.Max(1, p.Long("stand_posts"))}");
+        Pick(PiecesBox, Prefs.Get("printPieces", p.Str("pieces", "one")));
+        FitSwitch.IsOn = Prefs.Get("printFit", p.Bool("fit_printer") ? "1" : "0") == "1";
+        Pick(PoseBox, Prefs.Get("printPose", p.Str("print_pose", "flat")));
+        BedWBox.Value = BedPref("printBedW", p.Num("bed_w_mm", 256));
+        BedDBox.Value = BedPref("printBedD", p.Num("bed_d_mm", 256));
+        BedHBox.Value = BedPref("printBedH", p.Num("bed_h_mm", 256));
+        Fill(PrinterBox, _state.Printers.Select(x => (x.Name, x.Name.Replace("Bambu Lab ", "Bambu "))).Append(("other", "Another printer")).ToArray());
+        Pick(PrinterBox, Prefs.Get("printer", p.Str("printer", "other")));
+        _piecesReady = true;
+        UpdatePieces();
         BaseWBox.Value = p.Num("stand_base_w_mm", 0);
         BaseDBox.Value = p.Num("stand_base_d_mm", 0);
         Pick(BaseColorBox, p.Str("stand_base_color", ""));
@@ -195,6 +211,7 @@ public sealed partial class Inspector : UserControl
         _ = ShowLastPrint(t);
         if (t.IsFigure && Picked(LogoBox) == "auto") Pick(LogoBox, "");  // a figure has no maker of its own
         ClearThin();
+        ClearItems();
         SizeBox.Header = t.IsFigure ? "Height (mm)" : "Longest side (mm)";
         _realM = null;
         UpdateScaleInfo();
@@ -667,6 +684,17 @@ public sealed partial class Inspector : UserControl
             if (action != "auto") overrides[r.Name] = new JsonObject { ["action"] = action, ["mm"] = Safe(r.Mm.Value) };
         }
         o["part_overrides"] = overrides;
+        o["pieces"] = Picked(PiecesBox);
+        o["fit_printer"] = FitSwitch.IsOn;
+        o["print_pose"] = Picked(PoseBox);
+        o["printer"] = Picked(PrinterBox);
+        o["bed_w_mm"] = Bed(BedWBox);
+        o["bed_d_mm"] = Bed(BedDBox);
+        o["bed_h_mm"] = Bed(BedHBox);
+        var choices = new JsonObject();
+        foreach (var (id, box) in _items)
+            if (Picked(box) != "auto") choices[id] = Picked(box);
+        o["item_choices"] = choices;
         return o;
     }
 
@@ -764,12 +792,27 @@ public sealed partial class Inspector : UserControl
             }
             else parts.Add($"{r.Long("watertight_bodies")}/{r.Long("bodies")} parts watertight");
             if (r.Long("thickened") > 0) parts.Add($"{r.Long("thickened")} thin parts thickened to {r.Num("min_feature_mm"):0.##} mm");
+            var project = r.Str("project");
+            var plates = r.Items("plates").Count();
+            if (plates > 0)
+            {
+                parts.Add($"{r.Long("pieces")} pieces on {plates} plates");
+                if (project.Length > 0) parts.Add($"a finished Bambu Studio project for the {project}: open it with File > Open Project, don't import it");
+                Tell("to put it together", "pins");
+                Tell("left on the hull", "kept_on");
+                Tell("too big for the plate", "too_big");
+            }
+            void Tell(string what, string key)
+            {
+                var list = r.Items(key).Select(x => x.GetValue<string>()).ToList();
+                if (list.Count > 0) parts.Add($"{what}: {string.Join("; ", list)}");
+            }
             var colors = r.Items("colors").Select(c => c.GetValue<string>()).ToList();
             if (colors.Count > 0)  // painted 3MF: which color goes in which filament slot
             {
                 // the closest Bambu PLA Basic color names the spool to load in each slot
                 var names = r.Items("color_names").Select(c => c.GetValue<string>()).ToList();
-                parts.Add("painted for Bambu Studio (import it into a project with Ctrl+I to match the colors to your filaments), colors " + string.Join(", ", colors.Select((c, i) =>
+                parts.Add((project.Length > 0 ? "colors " : "painted for Bambu Studio (import it into a project with Ctrl+I to match the colors to your filaments), colors ") + string.Join(", ", colors.Select((c, i) =>
                     i < names.Count ? $"{i + 1} {c} ({names[i]})" : $"{i + 1} {c}")));
             }
             var files = r.Items("files").Select(f => f.GetValue<string>()).ToList();
@@ -800,6 +843,101 @@ public sealed partial class Inspector : UserControl
         }
         else bar.ActionButton = null;
         bar.IsOpen = true;
+    }
+
+    // ---------- printing in pieces ----------
+
+    bool _piecesReady;   // the saved settings are in: changes from here on are the person's
+
+    static double BedPref(string key, double fallback) =>
+        double.TryParse(Prefs.Get(key), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v)
+            ? v : fallback;
+
+    static double Bed(NumberBox box) => double.IsNaN(box.Value) ? 256 : box.Value;
+
+    void UpdatePieces()
+    {
+        var known = _state!.Printers.FirstOrDefault(x => x.Name == Picked(PrinterBox));
+        if (known.Size is { Length: 3 } size)
+        {
+            BedWBox.Value = size[0];
+            BedDBox.Value = size[1];
+            BedHBox.Value = size[2];
+        }
+        BedWBox.IsEnabled = BedDBox.IsEnabled = BedHBox.IsEnabled = known.Size == null;
+    }
+
+    void SavePieces()
+    {
+        if (!_piecesReady) return;
+        UpdatePieces();
+        Prefs.Set("printPieces", Picked(PiecesBox));
+        Prefs.Set("printFit", FitSwitch.IsOn ? "1" : "0");
+        Prefs.Set("printPose", Picked(PoseBox));
+        Prefs.Set("printer", Picked(PrinterBox));
+    }
+
+    void Pieces_Changed(object sender, SelectionChangedEventArgs e) => SavePieces();
+    void Printer_Changed(object sender, SelectionChangedEventArgs e) => SavePieces();
+    void Fit_Toggled(object sender, RoutedEventArgs e) => SavePieces();
+
+    void Bed_Changed(NumberBox sender, NumberBoxValueChangedEventArgs e)
+    {
+        if (!_piecesReady || !sender.IsEnabled || double.IsNaN(sender.Value)) return;
+        var key = sender == BedWBox ? "printBedW" : sender == BedDBox ? "printBedD" : "printBedH";
+        Prefs.Set(key, sender.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    void ClearItems()
+    {
+        _items.Clear();
+        ItemRows.Children.Clear();
+        ItemsPanel.Visibility = Visibility.Collapsed;
+    }
+
+    async void Items_Click(object sender, RoutedEventArgs e)
+    {
+        var s = _state!;
+        var t = s.Selected;
+        if (t == null) return;
+        ClearItems();
+        ItemsPanel.Visibility = Visibility.Visible;
+        ItemsSummary.Text = "Looking for turrets, guns, racks and gear…";
+        ItemsButton.IsEnabled = false;
+        try
+        {
+            var job = await s.Api.StartJobAsync("api/print/analyze", Request(t, new JsonObject { ["options"] = PrintOptions() }));
+            var r = await s.Jobs.RunAsync(job);
+            if (s.Selected != t) return;
+            var items = r.Items("items").ToList();
+            ItemsSummary.Text = items.Count > 0
+                ? "Auto follows the Print setting above. Leave out prints the ship without the item."
+                : "Nothing on this model comes off.";
+            foreach (var i in items) AddItemRow(i);
+        }
+        catch (Exception ex) { ItemsSummary.Text = LastLines(ex.Message); }
+        finally { ItemsButton.IsEnabled = true; }
+    }
+
+    void AddItemRow(JsonNode i)
+    {
+        var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(10, 8, 10, 8), CornerRadius = new CornerRadius(4),
+                              Background = (Brush)Application.Current.Resources["CardBackgroundFillColorSecondaryBrush"] };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var title = new TextBlock { Text = i.Str("label"), TextTrimming = TextTrimming.CharacterEllipsis,
+                                    Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"] };
+        ToolTipService.SetToolTip(title, i.Str("id"));
+        var stack = new StackPanel();
+        stack.Children.Add(title);
+        stack.Children.Add(new TextBlock { Text = $"{i.Num("length_mm"):0.#} mm long", Style = (Style)Application.Current.Resources["Secondary"] });
+        grid.Children.Add(stack);
+        var action = new ComboBox { MinWidth = 120 };
+        Fill(action, ("auto", "Auto"), ("separate", "Separate"), ("keep", "On the hull"), ("remove", "Leave out"));
+        Grid.SetColumn(action, 1);
+        grid.Children.Add(action);
+        ItemRows.Children.Add(grid);
+        _items.Add((i.Str("id"), action));
     }
 
     // ---------- thin parts ----------

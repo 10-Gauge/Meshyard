@@ -20,8 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import (blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
-               printlog, printprep, rig, sandbox, tools)
+from . import (bambu, blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
+               printlog, printprep, rig, sandbox, split, tools)
 
 WEB = Path(__file__).parent / "web"
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -231,6 +231,11 @@ class App:
             return paints.painted_glb(inst, self.settings, asset, glb, paint, log)
         return asset["name"], getter, False, asset.get("manufacturer") or ""
 
+    def _mount_kinds(self, inst, b: dict) -> dict:
+        """What the ship's records say is on each mount, so only real turrets come off as turrets."""
+        asset = None if b.get("figure") else catalog.get(self.con(inst), int(b["id"]))
+        return loadout.mount_kinds(inst, asset) if asset else {}
+
     def job_print(self, channel: str, b: dict, opts: dict):
         inst = self.install(channel)
         name, glb_for, figure, maker = self._target(inst, b)
@@ -250,11 +255,13 @@ class App:
                 else:
                     log(f"no logo in the game files for {logos.NAMES.get(logo.upper(), logo)}: plate without a logo")
             po = printprep.PrintOptions.from_settings(self.settings, **o)
+            if split.wanted(po):
+                po.mount_kinds = self._mount_kinds(inst, b)
             log("exporting untextured full-detail model")
             glb = glb_for("print", log)
             log(f"converting ({po.mode}, " + (f"1:{po.scale:g}" if po.scale > 0 else f"{po.size_mm:g} mm") + ")")
             stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "model"
-            out = config.home() / "exports" / f"{stem}_{printprep.file_tag(po)}_{po.mode}"
+            out = config.home() / "exports" / f"{stem}_{printprep.file_tag(po)}_{printprep.body_tag(po)}"
             rep = printprep.prepare(glb, out, po, log=log)
             try:
                 printlog.add(name, key, po, rep)
@@ -274,6 +281,7 @@ class App:
         def fn(log):
             glb = glb_for("print", log)
             log("measuring parts at print size")
+            po.mount_kinds = self._mount_kinds(inst, b)
             return printprep.analyze(glb, po)
         return self.submit(f"Find thin parts: {name}", fn)
 
@@ -411,6 +419,15 @@ def _hex(v) -> str:
     return "#" + h.upper() if len(h) == 6 else ""
 
 
+def _choices(v) -> dict:
+    """{item id: separate | keep | remove}: what happens to each turret, gun, rack..."""
+    return {str(k)[:200]: c for k, c in v.items() if c in ("separate", "keep", "remove")} if isinstance(v, dict) else {}
+
+
+def _bed(v) -> float:
+    return min(max(float(v), 50.0), 2000.0)
+
+
 PRINT_OPTS = {"size_mm": float, "scale": float, "mode": str, "voxel_mm": float, "format": str, "nozzle_mm": float,
               "min_feature_nozzles": float, "thicken": bool, "hollow_mm": float, "tilt_deg": float, "roll_deg": float,
               "stand": str, "stand_height_mm": float, "part_overrides": dict,
@@ -418,6 +435,8 @@ PRINT_OPTS = {"size_mm": float, "scale": float, "mode": str, "voxel_mm": float, 
               "stand_scale": bool, "stand_forward_mm": float, "stand_side_mm": float, "paint_colors": int, "paint_detail_mm": lambda v: min(max(float(v), 0.0), 5.0),
               "stand_posts": lambda v: 2 if int(v) >= 2 else 1, "stand_base_w_mm": float, "stand_base_d_mm": float,
               "stand_base_color": _hex, "stand_logo_color": _hex, "stand_text_color": _hex, "stand_text2_color": _hex,
+              "pieces": str, "item_choices": _choices, "fit_printer": bool, "print_pose": str,
+              "printer": lambda v: v if v in bambu.PRINTERS else "", "bed_w_mm": _bed, "bed_d_mm": _bed, "bed_h_mm": _bed,
               "stand_logo": lambda v: re.sub(r"[^A-Za-z]", "", str(v))[:8]}  # manufacturer code or "auto"
 
 
@@ -521,6 +540,7 @@ def make_handler(app: App):
                     return self.json({"installs": out, "tools": tool_state, "searched": searched,
                                       "default_channel": app.settings.get("default_channel"),
                                       "print": app.settings["print"],
+                                      "printers": [[n, *size] for n, size in bambu.PRINTERS.items()],
                                       "export_formats": [[f, exporters.LABELS[f]] for f in exporters.FORMATS]})
                 if p == "/api/datafiles":  # the data file finder: every data file on this PC
                     files = installs.find_data_files(app.settings.get("install_roots"),

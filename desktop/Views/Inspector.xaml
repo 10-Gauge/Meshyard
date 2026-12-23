@@ -183,6 +183,42 @@
                                       ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
                         </Grid>
 
+                        <TextBlock Text="Pieces" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
+                        <ComboBox x:Name="PiecesBox" Header="Print" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
+                                  ToolTipService.ToolTip="Turrets (or guns too) print on their own, flat on the plate, so no supports pull on thin barrels. Each one gets a pin hole and a matching hole in the hull, and keeps its paint." />
+                        <ToggleSwitch x:Name="FitSwitch" Header="Cut the hull to fit my printer" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
+                                      ToolTipService.ToolTip="Cuts a hull that is too big for the printer into as few pieces as possible, each on its own plate, with pins to line them up" />
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <ComboBox x:Name="PrinterBox" Header="Printer" HorizontalAlignment="Stretch" SelectionChanged="Printer_Changed"
+                                      ToolTipService.ToolTip="With Bambu Studio on this PC, a 3MF in pieces is a finished project for this printer: one painted piece per plate" />
+                            <ComboBox x:Name="PoseBox" Grid.Column="1" Header="Print direction" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
+                                      ToolTipService.ToolTip="How the hull stands on the plate" />
+                        </Grid>
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <NumberBox x:Name="BedWBox" Header="Width (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                            <NumberBox x:Name="BedDBox" Grid.Column="1" Header="Depth (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                            <NumberBox x:Name="BedHBox" Grid.Column="2" Header="Height (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                        </Grid>
+                        <Button x:Name="ItemsButton" AutomationProperties.Name="Choose what comes off" Click="Items_Click" HorizontalAlignment="Stretch">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE71D;" FontSize="14" />
+                                <TextBlock Text="Choose what comes off…" />
+                            </StackPanel>
+                        </Button>
+                        <StackPanel x:Name="ItemsPanel" Spacing="6" Visibility="Collapsed">
+                            <TextBlock x:Name="ItemsSummary" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                            <StackPanel x:Name="ItemRows" Spacing="6" />
+                        </StackPanel>
+
                         <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
                         <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />
                         <Grid ColumnSpacing="12">

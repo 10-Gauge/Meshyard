@@ -93,6 +93,33 @@
         </label>
         <label title="Resolution of the solid remesh: 0.1 suits resin, 0.2-0.4 suits FDM">Detail <input id="p-voxel" type="number" min="0.05" max="2" step="0.05"> mm</label>
 
+        <h4 class="span">Pieces</h4>
+        <label title="Turrets (or guns too) print on their own, flat on the plate, so no supports pull on thin barrels. Each one gets a pin hole and a matching hole in the hull. They keep their paint.">Print
+          <select id="p-pieces">
+            <option value="one">All in one piece</option>
+            <option value="turrets">Turrets separate</option>
+            <option value="guns">Turrets and single guns separate</option>
+            <option value="kit">Kit: racks, tool arms and landing gear too</option>
+          </select>
+        </label>
+        <label class="chk span" title="Cuts a hull that is too big for the printer into as few pieces as possible, each on its own plate, with pins to line them up"><input id="p-fit" type="checkbox"> Cut the hull to fit my printer</label>
+        <label title="With Bambu Studio on this PC, a 3MF in pieces is a finished project for this printer: one painted piece per plate">Printer <select id="p-printer"></select></label>
+        <label title="How the hull stands on the plate">Print direction
+          <select id="p-pose">
+            <option value="flat">Horizontal</option>
+            <option value="nose_up">Vertical, nose up</option>
+            <option value="nose_down">Vertical, nose down</option>
+            <option value="nose_up_45">45°, nose up</option>
+            <option value="nose_down_45">45°, nose down</option>
+          </select>
+        </label>
+        <label class="span" title="Build volume: width, depth and height">Build volume <input id="p-bedw" type="number" min="50" max="2000"> × <input id="p-bedd" type="number" min="50" max="2000"> × <input id="p-bedh" type="number" min="50" max="2000"> mm</label>
+        <div class="span row">
+          <button id="b-items" type="button">Choose items…</button>
+          <span class="muted">Pick what comes off: turrets, guns, racks, landing gear</span>
+        </div>
+        <div id="p-items" class="span" hidden></div>
+
         <h4 class="span">Strength</h4>
         <label class="chk span"><input id="p-thicken" type="checkbox"> Thicken thin parts (antennas, gun barrels, fins) so they print and survive coming off the plate</label>
         <label>Nozzle <input id="p-nozzle" type="number" min="0.1" max="1.2" step="0.05"> mm</label>

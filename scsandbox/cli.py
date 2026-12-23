@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, catalog, config, exporters, installs, models, paints, printlog, printprep, tools
+from . import __version__, bambu, catalog, config, exporters, installs, loadout, models, paints, printlog, printprep, tools
 
 
 def cmd_installs(a, s):
@@ -110,6 +110,23 @@ def cmd_model(a, s):
     print(glb)
 
 
+def _printer(a) -> dict:
+    """The printer options: a known printer brings its own build volume, --bed sets it by hand."""
+    out = {}
+    if a.printer:
+        name = next((n for n in bambu.PRINTERS if n.lower().removeprefix("bambu lab ") == a.printer.lower().removeprefix("bambu lab ")), None)
+        if not name:
+            raise SystemExit("--printer must be one of: " + ", ".join(bambu.PRINTERS))
+        out = {"printer": name, **dict(zip(("bed_w_mm", "bed_d_mm", "bed_h_mm"), bambu.PRINTERS[name]))}
+    if a.bed:
+        try:
+            w, d, h = (float(v) for v in a.bed.lower().split("x"))
+        except ValueError:
+            raise SystemExit("--bed takes width x depth x height in mm, like 220x220x250") from None
+        out = {"printer": "", **out, "bed_w_mm": w, "bed_d_mm": d, "bed_h_mm": h}
+    return out
+
+
 def cmd_print(a, s):
     inst = installs.pick(a.channel, s)
     if a.glb:
@@ -132,7 +149,14 @@ def cmd_print(a, s):
         stand_shape="rect" if (a.plate is not None or a.plate_scale) else None,
         stand_text=a.plate if a.plate is not None else (stem if a.plate_scale else None),
         stand_text2=a.plate2, stand_scale=True if a.plate_scale else None, paint_colors=a.colors,
-        paint_detail_mm=a.paint_detail)
+        paint_detail_mm=a.paint_detail, pieces=a.pieces, print_pose=a.pose, fit_printer=True if a.fit else None,
+        item_choices={**{n: "separate" for n in a.separate}, **{n: "keep" for n in a.keep}} or None, **_printer(a))
+    if not a.glb:
+        opts.mount_kinds = loadout.mount_kinds(inst, asset)
+    if a.list_items:
+        for d in printprep.analyze(glb, opts)["items"]:
+            print(f"{d['label']:<34}{d['length_mm']:>7} mm  {d['id']}")
+        return
     if a.list_thin:
         info = printprep.analyze(glb, opts)
         for d in info["slender"]:
@@ -140,7 +164,7 @@ def cmd_print(a, s):
         print(f"-- {info['size_mm']} mm at {info['scale']}, minimum {info['min_feature_mm']} mm")
         return
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem).strip("_")
-    out = Path(a.out) if a.out else config.home() / "exports" / f"{safe}_{printprep.file_tag(opts)}_{opts.mode}"
+    out = Path(a.out) if a.out else config.home() / "exports" / f"{safe}_{printprep.file_tag(opts)}_{printprep.body_tag(opts)}"
     rep = printprep.prepare(glb, out, opts)
     printlog.add(stem, key, opts, rep)
     print(json.dumps(rep, indent=2))
@@ -253,6 +277,16 @@ def main(argv=None):
     pr.add_argument("--thicken-part", action="append", default=[], metavar="NAME=MM", help="thicken one part to MM")
     pr.add_argument("--remove", action="append", default=[], metavar="NAME", help="leave a part out")
     pr.add_argument("--hollow", type=float, help="hollow with walls this thick in mm (resin)")
+    pr.add_argument("--pieces", choices=["one", "turrets", "guns", "kit"],
+                    help="turrets print separately and pin back on; guns: single guns on hardpoints too; "
+                         "kit: missile racks, tool arms and landing gear too")
+    pr.add_argument("--list-items", action="store_true", help="list the turrets, guns, racks and gear that can come off, and stop")
+    pr.add_argument("--separate", action="append", default=[], metavar="ID", help="print this item (from --list-items) separately")
+    pr.add_argument("--keep", action="append", default=[], metavar="ID", help="leave this item on the hull")
+    pr.add_argument("--fit", action="store_true", help="cut the hull into pieces that fit the printer, one per plate")
+    pr.add_argument("--pose", choices=["flat", "nose_up", "nose_down", "nose_up_45", "nose_down_45"], help="how the hull prints")
+    pr.add_argument("--printer", help='Bambu Lab printer for --pieces and --fit, like "H2C" or "X1 Carbon"')
+    pr.add_argument("--bed", metavar="WxDxH", help="build volume of another printer in mm, like 220x220x250")
     pr.add_argument("--stand", choices=["none", "peg", "attached"])
     pr.add_argument("--stand-height", type=float, help="mm between stand base and model")
     pr.add_argument("--tilt", type=float, help="incline in degrees: nose up (+) or down (-)")

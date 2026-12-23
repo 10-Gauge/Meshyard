@@ -82,6 +82,22 @@ Click **Export printable file** and you get a single watertight 3MF or STL that 
 
 Paint lines are cut right through the mesh where the color changes, so edges come out clean instead of following the triangles. Each line is also smoothed out over the smallest paint detail, so a canopy edge or panel line prints as one clean stroke instead of wobbling or stair-stepping. A long thin stripe, like the ribs on a fin, is kept whole and widened to about 0.8 mm so a nozzle can print it; one far too thin for the scale is left out from end to end. **Smallest paint detail** sets how small a color patch can be before it takes the color around it. The default of 1 mm clears specks where one hull layer peeks through another. Go up to 1.5 or 2 mm for even cleaner panels, or pick Keep all to hold on to tiny lights and decals.
 
+### Printing in pieces
+
+Thin barrels and long supports don't mix: the barrel usually snaps when the support comes off. Under **Pieces**, pick what prints on its own:
+
+- **Turrets separate** takes off the real turrets, guns and all, and lays them right on the plate.
+- **Turrets and single guns separate** also takes off guns that sit on a hardpoint of their own.
+- **Kit** adds missile racks, tool arms and landing gear.
+
+Point defense turrets always print as part of the hull, and so does anything built into it. **Choose what comes off** lists the turrets, guns, racks and gear on the ship, so you can split one off, keep it on the hull or leave it out of the print. Anything too small or too thin to hold a pin stays on the hull, and the result says so.
+
+Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need.
+
+**Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up.
+
+The pieces are cut after painting, so every one keeps its colors. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
+
 Some other options worth knowing:
 
 - **Stand.** *Separate stand, pegs into a socket* prints a base and post, and cuts a matching socket under the model so you can print it flat and press it on. The other option fuses the stand to the model. The app puts the peg under the model's balance point on a broad part of the underside, clear of fins. The viewer shows where it will go, as an orange socket and a see-through post, and follows along when you change **Peg forward** or **Peg right** to move it somewhere else. Turn on **Show on stand** to see the whole model sitting on the stand those settings make, seen from the stand's front: base, post height, incline and tilt included. The front edge (where the name plate goes) shows lighter, with FRONT on the floor in front of it. A few seconds after you change a setting, the viewer swaps in the exact stand the export will build: plate, lettering, logo, posts and colors. Click **Refresh stand** to build it again right away after changing the plate text, logo, colors or base size.
@@ -193,6 +209,9 @@ meshyard print <name> --size 200           printable 3MF, 200 mm long
 meshyard print <name> --scale 100          printable 3MF at 1:100
 meshyard print <name> --mode parts --format stl    one STL per part
 meshyard print <name> --stand peg --list-thin      list parts too thin to print at that size
+meshyard print <name> --pieces turrets --stand peg    turrets on their own plate, pinned back on
+meshyard print <name> --scale 100 --fit --printer H2C    cut to fit the printer, one piece per plate
+meshyard print <name> --list-items         list the turrets, guns and racks that can come off
 meshyard print my_model.glb --glb          make any GLB printable
 meshyard export <name> -f fbx              FBX, OBJ, glTF, DAE, USDZ and so on
 meshyard blender install | open            set up or open the Blender sandbox
@@ -210,7 +229,7 @@ The desktop app (`desktop/`, C# and WinUI 3) is a front end. The real work happe
 - `installs.py` finds games and works out which build each one is.
 - `catalog.py` builds the search index.
 - `models.py` exports models, and `gear.py` poses landing gear, weapons, folded wings, VTOL and flight mode.
-- `printprep.py` is the print pipeline.
+- `printprep.py` is the print pipeline. `split.py` cuts a print into pieces, and `bambu.py` writes Bambu Studio projects.
 - `characters.py` and `rig.py` build and pose figures.
 - `server.py` and `web/` are the API and the viewer.
 - `blender/` holds the sandbox add-on.

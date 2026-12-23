@@ -77,6 +77,27 @@ def test_slots_reach_guns_through_mounts_and_offer_the_same_type_and_size(build)
     assert slots["hardpoint_missilerack_left"]["label"] == "Missile rack left"
 
 
+def test_mount_kinds_go_by_what_each_mount_carries(build):
+    inst, ship = build
+    root = catalog.build_dir(inst) / "records" / ROOT / "spaceships/test_turrets.json"
+    turret = lambda name, *nested: {"itemPortName": f"hardpoint_{name}", "entityClassReference": _turret(name, nested)}  # noqa: E731
+
+    def _turret(name, nested):
+        r = _item(f"TEST_{name}_turret", "Turret", 3)
+        r["_RecordValue_"]["Components"].append({"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": list(nested)}})
+        return r
+    gimbal = _entry("turret_left", ref=f"file://./../../{ROOT}/scitem/ships/weapon_mounts/mount_gimbal_s3.json",
+                    nested=[_entry("hardpoint_class_2", "BEHR_LaserCannon_S3")])
+    root.write_text(json.dumps({"_RecordName_": "EntityClassDefinition.TEST_Turrets", "_RecordValue_": {"Components": [
+        {"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [
+            turret("top", gimbal), turret("camera"), turret("tail", _entry("tool", "Mining_Laser_S3")),
+            gimbal, _entry("hardpoint_missilerack_left", "MRCK_S03_Single")]}}]}}))
+    kinds = loadout.mount_kinds(inst, {"record_path": f"{ROOT}/spaceships/test_turrets.json"})
+    assert {k: next(iter(v.values())) for k, v in kinds.items()} == {
+        "hardpoint_top": "turret", "hardpoint_camera": "", "hardpoint_tail": "tool", "turret_left": "gun",
+        "hardpoint_missilerack_left": "rack"}
+
+
 def test_picks_are_checked_against_their_slot(build):
     inst, ship = build
     assert loadout.check(inst, ship, {"hardpoint_gun_nose/hardpoint_class_2": "behr_lasercannon_s3"}) == \

@@ -50,9 +50,9 @@ fieldset.print { margin-bottom: 12px; }
 fieldset.print > button, #p-result, .result, fieldset.print .span { grid-column: 1 / -1; }
 fieldset.print h4 { margin: 6px 0 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 fieldset.print .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-#p-thin table { width: 100%; border-collapse: collapse; font-size: 13px; }
-#p-thin th, #p-thin td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); }
-#p-thin td.n { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#p-thin table, #p-items table { width: 100%; border-collapse: collapse; font-size: 13px; }
+#p-thin th, #p-thin td, #p-items th, #p-items td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); }
+#p-thin td.n, #p-items td.n { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #p-thin .thin { color: var(--warn); }
 #p-thin input[type=number] { width: 64px; }
 .result a, .result button { margin-top: 4px; }

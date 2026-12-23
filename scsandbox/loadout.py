@@ -157,6 +157,85 @@ def slots(install: Install, asset: dict) -> list[dict]:
     return _slot_cache[key]
 
 
+def _lookup(install: Install, con, cache: dict, entry: dict) -> tuple[str, dict | None]:
+    """The record name and record an entry puts on its port."""
+    ref = entry.get("entityClassReference")
+    name = str(entry.get("entityClassName") or "")
+    if isinstance(ref, dict) and ref.get("_RecordValue_"):
+        return _record_name(ref) or name, ref
+    rel = _rel(ref) if isinstance(ref, str) else ""
+    if not rel and name:
+        row = con.execute("SELECT record, record_path FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1",
+                          (name,)).fetchone()
+        if row:
+            name, rel = row[0], row[1]
+    if not rel:
+        return name, None
+    if rel not in cache:
+        cache[rel] = _read(install, rel)
+    r = cache[rel]
+    if r and not name:
+        name = _record_name(r)
+    if not name:
+        row = con.execute("SELECT record FROM assets WHERE record_path = ? LIMIT 1", (rel,)).fetchone()
+        name = row[0] if row else Path(rel).stem
+    return name, r
+
+
+def mount_kinds(install: Install, asset: dict) -> dict[str, dict[str, str]]:
+    """What hangs on each of the ship's mount points, by the game's own item types:
+    {mount: {item: "turret" | "gun" | "pdc" | "rack" | "tool" | ""}}, names in lower case.
+    Only the outermost item counts: the guns of a turret belong to the turret. A turret
+    that carries no weapon (a camera, a radar, a blanking cover) is "" and stays put."""
+    from .split import game_kind
+    rec = _read(install, asset.get("record_path") or "")
+    if not rec:
+        return {}
+    con = catalog.connect(install)
+    cache: dict[str, dict | None] = {}
+    out: dict[str, dict[str, str]] = {}
+
+    def arms(entries: list, depth: int) -> set[str]:
+        """What the item carries, at any depth: guns, racks, tools."""
+        got = set()
+        for e in entries or []:
+            if isinstance(e, dict) and e.get("itemPortName") and depth < 6:
+                name, r = _lookup(install, con, cache, e)
+                info = item_info(r) if r else {"type": "", "subtype": ""}
+                kind = game_kind(info["type"], info["subtype"], name)
+                if info["type"] in ("TractorBeam", "WeaponMining", "SalvageHead"):
+                    kind = "tool"
+                if kind in ("rack", "tool") or info["type"] == "WeaponGun":
+                    got.add(kind)
+                else:
+                    got |= arms(((e.get("loadout") or {}).get("entries")) or (_default_entries(r) if r else []), depth + 1)
+        return got
+
+    def walk(entries: list, depth: int):
+        for e in entries or []:
+            if not isinstance(e, dict) or not e.get("itemPortName") or depth > 6:
+                continue
+            name, r = _lookup(install, con, cache, e)
+            if not name or r is None:
+                continue
+            info = item_info(r)
+            nested = ((e.get("loadout") or {}).get("entries")) or _default_entries(r)
+            kind = game_kind(info["type"], info["subtype"], name)
+            if kind in ("turret", "gun") and info["type"] != "WeaponGun":
+                carried = arms(nested, depth + 1)
+                if not carried & {"gun", "rack"}:
+                    kind = "tool" if "tool" in carried else ""
+            out.setdefault(str(e["itemPortName"]).lower(), {})[name.lower()] = kind
+            if not kind:
+                walk(nested, depth + 1)
+
+    try:
+        walk(_default_entries(rec), 0)
+    finally:
+        con.close()
+    return out
+
+
 def _slots(install: Install, asset: dict) -> list[dict]:
     """The ship's swappable slots in loadout order: {id, label, type, size, default
     {record, name}, options [{record, name}]}. The id is the chain of port names
@@ -168,37 +247,13 @@ def _slots(install: Install, asset: dict) -> list[dict]:
     found: list[dict] = []
     cache: dict[str, dict | None] = {}
 
-    def lookup(entry: dict) -> tuple[str, dict | None]:
-        """The record name and record an entry puts on its port."""
-        ref = entry.get("entityClassReference")
-        name = str(entry.get("entityClassName") or "")
-        if isinstance(ref, dict) and ref.get("_RecordValue_"):
-            return _record_name(ref) or name, ref
-        rel = _rel(ref) if isinstance(ref, str) else ""
-        if not rel and name:
-            row = con.execute("SELECT record, record_path FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1",
-                              (name,)).fetchone()
-            if row:
-                name, rel = row[0], row[1]
-        if not rel:
-            return name, None
-        if rel not in cache:
-            cache[rel] = _read(install, rel)
-        r = cache[rel]
-        if r and not name:
-            name = _record_name(r)
-        if not name:
-            row = con.execute("SELECT record FROM assets WHERE record_path = ? LIMIT 1", (rel,)).fetchone()
-            name = row[0] if row else Path(rel).stem
-        return name, r
-
     def walk(entries: list, path: tuple, depth: int):
         if depth > 6:
             return
         for e in entries or []:
             if not isinstance(e, dict) or not e.get("itemPortName"):
                 continue
-            name, r = lookup(e)
+            name, r = _lookup(install, con, cache, e)
             if not name or r is None:
                 continue
             here = path + (str(e["itemPortName"]),)

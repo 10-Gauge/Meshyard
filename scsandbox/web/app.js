@@ -96,6 +96,7 @@ async function loadInstalls() {
   sel.value = pick.channel;
   state.channel = pick.channel;
   state.installs = d.installs;
+  fillPrinters(d.printers);
   applyPrintDefaults(d.print);
   api("/api/logos?" + qs({ channel: state.channel })).then((l) => {
     const sel = $("p-logo");
@@ -242,6 +243,8 @@ function select(a, li) {
   $("fins-row").hidden = !(a.category === "scitem" && (/weapons\/missiles/i.test(a.subcategory || "") || /^(bomb|misl|missile|torp|torpedo)_/i.test(a.record || "")));
   $("p-thin").hidden = true;
   $("p-thin").innerHTML = "";
+  $("p-items").hidden = true;
+  $("p-items").innerHTML = "";
   loadPaints(a);
   loadModel("preview");
 }
@@ -327,8 +330,67 @@ function applyPrintDefaults(p) {
   for (const [k, id] of Object.entries(STAND_COLORS)) $(id).value = p[k] || "";
   $("p-standshape").value = p.stand_shape || "round";
   $("p-thicken").checked = p.thicken !== false;
+  $("p-pieces").value = p.pieces || "one";
+  $("p-fit").checked = localStorageGet("printFit") ? localStorageGet("printFit") === "1" : !!p.fit_printer;
+  $("p-pose").value = localStorageGet("printPose") || p.print_pose || "flat";
+  $("p-printer").value = localStorageGet("printer") || p.printer || "other";
+  const bed = (localStorageGet("printBed") || "").split("x").map(Number);
+  ["w", "d", "h"].forEach((k, i) => { $("p-bed" + k).value = bed[i] || p[`bed_${k}_mm`] || 256; });
+  updatePrinter();
   updateMinMm();
 }
+// ---------- printing in pieces ----------
+let printers = {};
+function fillPrinters(list) {
+  printers = Object.fromEntries((list || []).map(([n, ...size]) => [n, size]));
+  const sel = $("p-printer");
+  sel.innerHTML = "";
+  for (const n of Object.keys(printers)) sel.append(new Option(n, n));
+  sel.append(new Option("Another printer", "other"));
+}
+function updatePrinter() {
+  const size = printers[$("p-printer").value];
+  ["w", "d", "h"].forEach((k, i) => {
+    if (size) $("p-bed" + k).value = size[i];
+    $("p-bed" + k).disabled = !!size;
+  });
+}
+for (const id of ["p-printer", "p-fit", "p-pose", "p-bedw", "p-bedd", "p-bedh"]) $(id).addEventListener("change", () => {
+  updatePrinter();
+  localStorageSet("printer", $("p-printer").value);
+  localStorageSet("printFit", $("p-fit").checked ? "1" : "0");
+  localStorageSet("printPose", $("p-pose").value);
+  localStorageSet("printBed", ["w", "d", "h"].map((k) => $("p-bed" + k).value).join("x"));
+});
+$("b-items").onclick = async () => {
+  const a = state.selected;
+  const box = $("p-items");
+  box.hidden = false;
+  box.textContent = "Looking for turrets, guns, racks and gear…";
+  try {
+    const { job } = await api("/api/print/analyze", { channel: state.channel, ...target(a), options: printOptions() });
+    trackJob(job, (r) => { if (state.selected === a) renderItems(r.items || []); }, (err) => { box.textContent = err; });
+  } catch (e) { box.textContent = e.message; }
+};
+function renderItems(items) {
+  const box = $("p-items");
+  box.innerHTML = "";
+  if (!items.length) { box.textContent = "Nothing on this model comes off."; return; }
+  const t = document.createElement("table");
+  t.innerHTML = "<thead><tr><th>Item</th><th>Length</th><th>Print</th></tr></thead><tbody></tbody>";
+  for (const i of items) {
+    const tr = document.createElement("tr");
+    tr.dataset.item = i.id;
+    tr.innerHTML = `<td class="n"></td><td></td><td><select><option value="auto">Auto</option><option value="separate">Separate</option>` +
+      `<option value="keep">On the hull</option><option value="remove">Leave out</option></select></td>`;
+    const [n, len] = tr.querySelectorAll("td");
+    n.textContent = i.label; n.title = i.id;
+    len.textContent = i.length_mm + " mm";
+    t.tBodies[0].append(tr);
+  }
+  box.append(t);
+}
+
 function updateMinMm() {
   const mm = (+$("p-nozzle").value || 0) * (+$("p-minn").value || 0);
   $("p-minmm").textContent = `= ${mm.toFixed(2)} mm`;
@@ -366,6 +428,13 @@ function printOptions() {
     if (action !== "auto") overrides[row.dataset.name] = { action, mm: +row.querySelector("input").value };
   }
   o.part_overrides = overrides;
+  o.pieces = $("p-pieces").value;
+  o.fit_printer = $("p-fit").checked;
+  o.print_pose = $("p-pose").value;
+  o.printer = $("p-printer").value;
+  for (const k of ["w", "d", "h"]) o[`bed_${k}_mm`] = +$("p-bed" + k).value || 256;
+  o.item_choices = Object.fromEntries([...$("p-items").querySelectorAll("tr[data-item]")]
+    .map((tr) => [tr.dataset.item, tr.querySelector("select").value]).filter(([, c]) => c !== "auto"));
   return o;
 }
 
@@ -437,11 +506,19 @@ $("b-print").onclick = async () => {
                             : `${r.watertight_bodies}/${r.bodies} parts watertight`) +
         (extras.length ? " · " + extras.join(" · ") : "");
       box.append(s);
+      if (r.plates) {
+        const lines = [`${r.pieces} pieces on ${r.plates.length} plates.` + (r.project
+          ? ` This is a finished Bambu Studio project for the ${r.project}: open it (File > Open Project), don't import it.` : "")];
+        if (r.pins.length) lines.push("To put it together: " + r.pins.join("; ") + ".");
+        if (r.kept_on.length) lines.push("Left on the hull: " + r.kept_on.join("; ") + ".");
+        if (r.too_big.length) lines.push("Too big for the plate: " + r.too_big.join(", ") + ".");
+        for (const text of lines) { const d = document.createElement("div"); d.textContent = text; box.append(d); }
+      }
       if (r.colors && r.colors.length) {
         // painted 3MF: which color goes in which filament slot
         const c = document.createElement("div");
         c.className = "swatches";
-        c.append("Painted for Bambu Studio: import it into a project (Ctrl+I) to match the colors to your filaments. Colors: ");
+        c.append(r.project ? "Colors: " : "Painted for Bambu Studio: import it into a project (Ctrl+I) to match the colors to your filaments. Colors: ");
         r.colors.forEach((hex, i) => {
           const sw = document.createElement("span");
           sw.className = "swatch";

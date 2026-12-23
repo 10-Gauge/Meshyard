@@ -48,7 +48,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import paints, patterns
+from . import bambu, paints, patterns, split
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
 # The ship on its stand: nose to +x (the right, seen from the stand's front, the -y
@@ -142,6 +142,16 @@ class PrintOptions:
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
     paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
     figure: bool = False            # character figure: the stand goes under its feet
+    # printing in pieces (split.py; solid mode)
+    pieces: str = "one"             # one | turrets | guns (single guns too) | kit (racks, tools and gear too)
+    item_choices: dict = field(default_factory=dict)   # {item id: separate|keep|remove|auto}, over the mode's own pick
+    mount_kinds: dict = field(default_factory=dict)    # what the ship's records say is on each mount (loadout.mount_kinds)
+    fit_printer: bool = False       # cut the hull into pieces that fit the build volume
+    print_pose: str = "flat"        # flat | nose_up | nose_down | nose_up_45 | nose_down_45
+    printer: str = "Bambu Lab X1 Carbon"   # whose settings the project file carries; "" = another printer
+    bed_w_mm: float = 256.0         # build volume
+    bed_d_mm: float = 256.0
+    bed_h_mm: float = 256.0
 
     @classmethod
     def from_settings(cls, s: dict, **override) -> "PrintOptions":
@@ -156,7 +166,7 @@ class PrintOptions:
 
 # --- loading, per-part fixes, pose --------------------------------------------
 
-def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh]]:
+def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -> list[tuple[str, trimesh.Trimesh]]:
     scene = trimesh.load(str(glb), force="scene")
     soft = [re.compile(p) for p in exclude if HELPER_PATTERN.search(p)]
     skip = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
@@ -197,6 +207,7 @@ def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh
         parts.append((node, m))
     if not parts:
         raise ValueError(f"No printable geometry in {glb.name} (everything was empty or excluded)")
+    split.tag_items(scene, parts, mount_kinds)
     return parts + _fill_glassless_canopies(scene, dict(parts))
 
 
@@ -793,14 +804,15 @@ def slender_parts(parts, min_mm: float, limit: int = 60) -> list[dict]:
 
 def analyze(glb: Path, opts: PrintOptions) -> dict:
     """What the print would look like before running it: size, scale and the slender parts."""
-    parts = load_parts(Path(glb), opts.exclude_nodes)
+    parts = load_parts(Path(glb), opts.exclude_nodes, opts.mount_kinds)
     real = real_size(parts)
     scale = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg,
                               not opts.figure)
     lo, hi = _bounds(parts)
     return {"parts": len(parts), "scale": _scale_text(scale), "size_mm": [round(float(x), 1) for x in hi - lo],
             "real_m": [round(x, 2) for x in real],
-            "min_feature_mm": round(opts.min_feature_mm, 2), "slender": slender_parts(parts, opts.min_feature_mm)}
+            "min_feature_mm": round(opts.min_feature_mm, 2), "slender": slender_parts(parts, opts.min_feature_mm),
+            "items": split.list_items(parts)}
 
 
 def apply_overrides(parts, opts: PrintOptions, log=print):
@@ -968,6 +980,11 @@ def file_tag(opts: PrintOptions) -> str:
     if opts.scale > 0:
         return "1-" + f"{round(opts.scale, 1):g}".replace(".", "_")
     return f"{int(opts.size_mm)}mm"
+
+
+def body_tag(opts: PrintOptions) -> str:
+    """The body part of an export's file name: solid, parts or pieces."""
+    return "pieces" if opts.mode == "solid" and split.wanted(opts) and not opts.figure else opts.mode
 
 
 def _scale_text(scale: float) -> str:
@@ -2213,11 +2230,19 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         raise ValueError("stand_shape must be round or rect")
     if opts.stand not in ("none", "peg", "attached"):
         raise ValueError("stand must be none, peg or attached")
+    if opts.pieces not in split.MODES:
+        raise ValueError("pieces must be one, turrets, guns or kit")
+    if opts.print_pose not in split.POSES:
+        raise ValueError("print_pose must be one of " + ", ".join(split.POSES))
+    in_pieces = split.wanted(opts) and opts.mode == "solid" and not opts.figure
+    if in_pieces and opts.stand == "attached":
+        log("  a model in pieces gets a separate stand: an attached one couldn't be taken apart")
+        opts = replace(opts, stand="peg")
     out = out.with_suffix("." + fmt)
     out.parent.mkdir(parents=True, exist_ok=True)
     min_mm = opts.min_feature_mm
 
-    parts = load_parts(glb, opts.exclude_nodes)
+    parts = load_parts(glb, opts.exclude_nodes, opts.mount_kinds)
     log(f"  {len(parts)} parts loaded")
     real = real_size(parts)
     scale = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg,
@@ -2242,7 +2267,13 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             report.update(thicken_thin_features(g, min_mm, log))
         report["joined"] = connect_pieces(g, min_mm, max(JOIN_GAP_MM, JOIN_GAP_SHARE * opts.size_mm), log)
         report["loose_removed"] = drop_loose_bits(g, log)
-        spec = plan_stand(g, opts, log) if opts.stand != "none" else None
+        plan = split.plan_items(g, parts, opts, _file_turn(opts), log) if in_pieces else None
+        # the post goes into the hull, not into a turret that comes off
+        spec = plan_stand(plan.hull_grid(g) if plan else g, opts, log) if opts.stand != "none" else None
+        tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
+        if plan:
+            split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.peg_depth) for x, y, z, _ in all_posts(spec)]
+                           if spec else [], tower, log)
         if spec is not None:
             report["posts"] = len(all_posts(spec))
             report["balance_mm"] = None if spec.balance is None else round(spec.balance, 1)
@@ -2255,6 +2286,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             stand_h = max(0.0, spec.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
         if opts.hollow_mm > 0:
             keep = socket_reinforcement(g, spec, opts.hollow_mm) if spec and opts.stand == "peg" else None
+            solid = g.v.copy() if plan else None
+            if plan:
+                pins = split.solid_around_pins(plan, g, opts.hollow_mm)
+                keep = pins if keep is None else keep | pins
             hollow(g, opts.hollow_mm, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
         if spec and opts.stand == "peg":
@@ -2277,6 +2312,15 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
                 lookup = np.array([part_slot[k] for k in range(4)], np.int32)
                 if len(bodies) > 1:
                     face_paint["stand"] = lookup[bodies[1][1].metadata["stand_parts"]]
+        if plan:
+            if opts.hollow_mm > 0:
+                g.v = solid      # the cuts go by the model's outside
+            report.update(_write_pieces(plan, g, bodies, face_paint, painted[1] if painted else [], out, fmt, tower, opts, log))
+            report["size_mm"] = [round(x, 1) for x in mesh.extents]
+            if painted:
+                report["color_names"] = [closest_filament(c) for c in painted[1]]
+            log(f"  wrote {report['files'][0]}" + (f" (+{len(report['files']) - 1} more)" if len(report["files"]) > 1 else ""))
+            return report
         if spec and opts.stand == "attached":
             mesh, part, source = join_stand(mesh, spec, stand_h, log)
             bodies[0] = ("model", mesh)
@@ -2327,6 +2371,83 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
                       size_mm=[round(x, 1) for x in combined.extents])
     log(f"  wrote {report['files'][0]}" + (f" (+{len(report['files']) - 1} more)" if len(report["files"]) > 1 else ""))
     return report
+
+
+def _file_turn(opts: PrintOptions) -> np.ndarray:
+    """The model file's directions to the level, display-ready ship's (rotation only)."""
+    return (Y_UP_TO_Z_UP if opts.figure else NOSE_RIGHT @ Y_UP_TO_Z_UP)[:3, :3]
+
+
+def _write_pieces(plan, g: Grid, bodies, face_paint: dict, colors: list[str], out: Path, fmt: str, tower: float,
+                  opts: PrintOptions, log=print) -> dict:
+    """Cut the finished model into the plan's pieces, lay them on plates and write them:
+    a Bambu Studio project (3MF, when Bambu Studio's settings for the printer are on this
+    PC), else one 3MF per plate, or one file per piece for the other formats."""
+    pieces = split.cut_pieces(plan, g, bodies[0][1], face_paint.get("model"), log)
+    pieces += split.pin_pieces(plan)
+    for name, m in bodies[1:]:
+        pieces.append(split.Piece("Stand", "stand", m, face_paint.get(name), np.eye(3)))
+    bed = (opts.bed_w_mm, opts.bed_d_mm, opts.bed_h_mm)
+    plates = split.lay_out(pieces, bed, tower, log)
+    report = {"pieces": len({p.name for p in pieces if p.kind == "item"}) + len({p.group for p in pieces if p.kind == "hull"}),
+              "plates": [p["name"] for p in plates], "pins": split.pin_list(plan),
+              "kept_on": [f"{label}: {why}" for label, why in plan.kept],
+              "too_big": [p["name"] for p in plates if not p["fits"]],
+              "bodies": len(pieces), "colors": colors,
+              "triangles": sum(len(p.mesh.faces) for p in pieces),
+              "watertight": all(p.mesh.is_watertight for p in pieces),
+              "volume_cm3": round(sum(abs(p.mesh.volume) for p in pieces) / 1000, 2)}
+    for p in plates:
+        if p["name"].startswith("Hull ") or p["name"] == "Hull":
+            log(f"  {p['name']}: {' x '.join(f'{v:.0f}' for v in _extent(p['items']))} mm")
+    for line in report["pins"]:
+        log(f"  to assemble: {line}")
+    if fmt == "3mf":
+        settings = None
+        profiles = bambu.Profiles.installed() if opts.printer else None
+        if profiles:
+            settings = bambu.project_settings(profiles, opts.printer, colors or ["#808080"], opts.nozzle_mm)
+        if settings:
+            sheets = [{"name": bambu.safe_plate_name(p["name"]), "tower": p["tower"] if tower else None,
+                       "items": [(q.name, m, q.paint, 1) for q, m in p["items"]]} for p in plates]
+            report["files"] = [str(bambu.write_project(out, sheets, settings, out.stem))]
+            report["project"] = opts.printer
+            return report
+        if opts.printer:
+            log(f"  no Bambu Studio settings for the {opts.printer} on this PC: writing one 3MF per plate")
+        folder = _fresh_folder(out)
+        report["files"] = []
+        for i, p in enumerate(plates, start=1):
+            f = folder / f"{i:02d}_{_safe(p['name'])}.3mf"
+            named = [(f"{n:02d} {q.name}", m, q.paint) for n, (q, m) in enumerate(p["items"], start=1)]
+            write_bambu_3mf(f, [(n, m) for n, m, _ in named], {n: c for n, _, c in named if c is not None},
+                            colors, f"{out.stem} {p['name']}")
+            report["files"].append(str(f))
+        return report
+    folder = _fresh_folder(out)
+    report["files"], n = [], 0
+    for p in plates:
+        for q, m in p["items"]:
+            n += 1
+            f = folder / f"{n:02d}_{_safe(q.name)}.{fmt}"
+            m.export(f, file_type=fmt)
+            report["files"].append(str(f))
+    return report
+
+
+def _extent(items) -> np.ndarray:
+    lo = np.min([m.bounds[0] for _, m in items], axis=0)
+    return np.max([m.bounds[1] for _, m in items], axis=0) - lo
+
+
+def _fresh_folder(out: Path) -> Path:
+    """The folder for an export of several files, without the last export's pieces."""
+    folder = out.with_suffix("")
+    folder.mkdir(exist_ok=True)
+    for old in folder.iterdir():
+        if re.fullmatch(r"\d{2,3}_.*\.(3mf|stl|obj|ply)", old.name):
+            old.unlink()
+    return folder
 
 
 def _layout(bodies) -> None:

@@ -34,7 +34,7 @@ def add(name: str, key: str, opts, report: dict) -> dict:
         "scale": report.get("scale", ""),
         "longest_side_mm": f"{report.get('longest_mm', opts.size_mm):g}",
         "size_mm": " x ".join(f"{v:.0f}" for v in report.get("size_mm") or []),
-        "body": "solid" if opts.mode == "solid" else "parts",
+        "body": (f"{report['pieces']} pieces" if report.get("pieces", 1) > 1 else "solid") if opts.mode == "solid" else "parts",
         "detail_mm": f"{report.get('voxel_mm', opts.voxel_mm):g}" if opts.mode == "solid" else "",
         "stand": {"none": "", "peg": "separate", "attached": "attached"}.get(opts.stand, opts.stand),
         "plate": plate,
