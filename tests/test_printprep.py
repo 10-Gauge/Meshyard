@@ -241,8 +241,12 @@ def test_sloped_surfaces_are_flat_not_stair_stepped(tmp_path):
     rep = printprep.prepare(tmp_path / "w.glb", tmp_path / "w", printprep.PrintOptions(size_mm=60, voxel_mm=0.3, format="stl",
                             thicken=False), log=lambda *_: None)
     m = trimesh.load(rep["files"][0])
-    # neighboring faces on a flat slab should be almost coplanar; voxel steps give ~20-45 degrees
-    assert np.degrees(np.percentile(m.face_adjacency_angles, 90)) < 3
+    # the slab's top is one flat sheet; voxel steps would turn it 20-45 degrees every so often
+    top = m.face_normals[:, 2] > 0.7
+    n, area = m.face_normals[top], m.area_faces[top]
+    mean = (n * area[:, None]).sum(axis=0) / area.sum()
+    off = np.degrees(np.arccos(np.clip(n @ (mean / np.linalg.norm(mean)), -1, 1)))
+    assert area[off < 0.5].sum() > 0.93 * area.sum(), "all but its rounded rim"
     assert m.is_watertight
 
 

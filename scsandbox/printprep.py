@@ -48,7 +48,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import paints, patterns
+from . import finemesh, paints, patterns, relief
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
 # The ship on its stand: nose to +x (the right, seen from the stand's front, the -y
@@ -64,6 +64,29 @@ SMOOTH_SIGMA_VOXELS = 1.0
 # The printed surface is the source geometry offset outward by this much (also gives
 # zero-thickness panels some body).
 SKIN_MM = 0.15
+# Resin holds far finer detail, so there the finished surface settles back onto the model,
+# to this distance, and into gaps the grid had to close, up to this deep.
+RESIN_SKIN_MM = 0.05
+RESIN_DEEP_MM = 0.8
+# The grid then only has to get the shapes right: about this many voxels, of this size (mm).
+RESIN_VOXELS = 60_000_000
+RESIN_PITCH_MM = (0.08, 0.3)
+# Panel details: lines one nozzle (or finest resin line) wide and this share of it deep,
+# resin a little deeper than that so they still show under paint. Where the surface lies
+# flat, filament goes down in steps of up to half a nozzle, and a line one step deep gets
+# lost among them: there it goes through two.
+LINE_DEPTH = 0.6
+FLAT_LINE_DEPTH = 1.0
+RESIN_LINE_DEPTH_MM = 0.1
+# How thick the material under the surface is gets measured up to this much, in steps.
+THICK_MM = 2.0
+THICK_STEP_MM = 0.08
+# How far (mm) the finished surface may be off: this share of the detail, but nothing finer
+# than a resin printer's pixels.
+TOLERANCE = 0.1
+TOLERANCE_MM = 0.02
+# Work on the finished surface keeps to about this many triangles.
+FINE_FACES = 8_000_000
 # Loose pieces (a gun beside its turret) up to this far from the model, or this share of
 # the print size if that is more, get a strut to the main body.
 JOIN_GAP_MM = 3.0
@@ -103,17 +126,22 @@ def _is_flat(m: trimesh.Trimesh) -> bool:
     return ext[-1] <= 0 or ext[0] <= max(FLAT_SHARE * ext[-1], GLOW_MIN_M)
 
 
+MATERIALS = ("filament", "resin")
+
+
 @dataclass
 class PrintOptions:
+    material: str = "filament"      # filament | resin: resin printers show much finer detail
     size_mm: float = 150.0
     scale: float = 0.0              # N of a 1:N scale; when set it wins over size_mm
     mode: str = "solid"
-    voxel_mm: float = 0.2
+    voxel_mm: float = 0.2           # finest detail of the surface
     max_voxels: int = 250_000_000
     max_faces: int = 4_000_000
     format: str = "3mf"
     exclude_nodes: list[str] = field(default_factory=list)
     smooth: bool = True
+    panel_details: bool = True      # cut panel lines, bolts and vents into the surface
     # strength: features thinner than nozzle_mm * min_feature_nozzles get thickened
     nozzle_mm: float = 0.4
     min_feature_nozzles: float = 3.0
@@ -146,7 +174,10 @@ class PrintOptions:
     @classmethod
     def from_settings(cls, s: dict, **override) -> "PrintOptions":
         p = dict(s.get("print", {}))
-        p.update({k: v for k, v in override.items() if v is not None})
+        chosen = {k: v for k, v in override.items() if v is not None}
+        if chosen.get("material", p.get("material")) == "resin":
+            p.update(p.get("resin") or {})
+        p.update(chosen)
         return cls(**{k: p[k] for k in cls.__dataclass_fields__ if k in p})
 
     @property
@@ -715,15 +746,17 @@ def real_size(parts) -> list[float]:
 
 
 def _orient_and_scale(parts, size_mm: float, tilt_deg: float = 0.0, ratio: float = 0.0,
-                      roll_deg: float = 0.0, nose_right: bool = True) -> float:
+                      roll_deg: float = 0.0, nose_right: bool = True, sheets=None) -> float:
     """Turn the model Z-up with its nose to +x (see NOSE_RIGHT), tilt it (roll_deg about
     its length, right wing down for positive) and incline it (tilt_deg, nose up for
     positive), then size it. ratio is the N of a 1:N scale; without one the longest side
-    becomes size_mm. Characters (nose_right False) keep facing the stand's front.
-    Returns the scale in mm per game meter."""
+    becomes size_mm. Characters (nose_right False) keep facing the stand's front. The
+    detail sheets (relief.Relief) come along. Returns the scale in mm per game meter."""
     turn = NOSE_RIGHT @ Y_UP_TO_Z_UP if nose_right else Y_UP_TO_Z_UP
     for _, m in parts:
         m.apply_transform(turn)
+    if sheets is not None:
+        sheets.move(turn)
     lo, hi = _bounds(parts)
     c = (lo + hi) / 2
     rot = np.eye(4)
@@ -734,6 +767,8 @@ def _orient_and_scale(parts, size_mm: float, tilt_deg: float = 0.0, ratio: float
     if roll_deg or tilt_deg:
         for _, m in parts:
             m.apply_transform(rot)
+        if sheets is not None:
+            sheets.move(rot)
         lo, hi = _bounds(parts)
     extent = float(np.max(hi - lo))
     if extent <= 0:
@@ -741,6 +776,8 @@ def _orient_and_scale(parts, size_mm: float, tilt_deg: float = 0.0, ratio: float
     scale = 1000.0 / ratio if ratio > 0 else size_mm / extent
     for _, m in parts:
         m.apply_scale(scale)
+    if sheets is not None:
+        sheets.move(np.eye(4), scale)
     return scale
 
 
@@ -963,11 +1000,18 @@ def measure(glb: Path, exclude: list[str]) -> dict:
     return {"real_m": [round(x, 3) for x in real], "longest_m": round(max(real), 3)}
 
 
+def model_variant(opts: PrintOptions) -> str:
+    """The export of a model to print: with its decal sheets when their details are wanted."""
+    return "details" if opts.panel_details and opts.mode == "solid" else "print"
+
+
 def file_tag(opts: PrintOptions) -> str:
-    """The size part of an export's file name: 1-500 for a scale, 150mm for a size."""
+    """The size part of an export's file name: 1-500 for a scale, 150mm for a size. Resin
+    prints say so: the same model for both kinds of printer makes two different files."""
+    kind = "_resin" if opts.material == "resin" else ""
     if opts.scale > 0:
-        return "1-" + f"{round(opts.scale, 1):g}".replace(".", "_")
-    return f"{int(opts.size_mm)}mm"
+        return "1-" + f"{round(opts.scale, 1):g}".replace(".", "_") + kind
+    return f"{int(opts.size_mm)}mm" + kind
 
 
 def _scale_text(scale: float) -> str:
@@ -980,8 +1024,8 @@ def _scale_text(scale: float) -> str:
 
 def _surface_points(mesh: trimesh.Trimesh, pitch: float) -> np.ndarray:
     """Points on the surface dense enough that every voxel it crosses gets one."""
-    v, f = trimesh.remesh.subdivide_to_size(mesh.vertices, mesh.faces, max_edge=pitch * 0.9, max_iter=16)
-    return np.vstack([v[np.unique(f)], v[f].mean(axis=1)])  # only vertices the faces use
+    pts = [p for p, _ in finemesh.surface_samples(mesh.triangles, pitch * 0.5)]
+    return np.vstack(pts) if pts else np.zeros((0, 3))
 
 
 class Grid:
@@ -998,6 +1042,8 @@ class Grid:
         self.cut_sdf: list = []
         # small exact shapes added only within their box: (lo mm, hi mm, f)
         self.add_local: list = []
+        self.skin = 0.0                 # how far outside the model to_mesh puts the surface
+        self.base: Base | None = None   # what finish() needs to know about that surface
 
     def index(self, pts) -> np.ndarray:
         idx = np.floor((np.asarray(pts) - self.origin) / self.pitch).astype(np.int64)
@@ -1011,10 +1057,11 @@ class Grid:
         geometry (signed distance near the boundary) instead of voxel faces."""
         from scipy import ndimage
         from skimage.measure import marching_cubes
-        field, level = None, 0.5
+        field, level, exact = None, 0.5, None
         if smooth and parts:
             field = self._signed_field(parts, log)
             level = 0.0
+        fitted = field is not None
         if field is None:
             field = np.pad(self.v, 2).astype(np.float32)
             if smooth:
@@ -1022,22 +1069,56 @@ class Grid:
                 # a field whose 0.5 level crosses between voxel centers.
                 ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
         elif self.add_sdf or self.cut_sdf or self.add_local:
-            self._apply_exact(field)
+            exact = self._apply_exact(field)
         verts, faces, _, _ = marching_cubes(field, level=level)
-        del field
         verts = (verts - 2 + 0.5) * self.pitch + self.origin
         # marching_cubes already shares vertices; merging by distance would pinch thin sheets
         mesh = trimesh.Trimesh(verts, faces, process=False)
         mesh = _drop_small_pieces(mesh, MIN_PIECE_FACES)
         if smooth:
             trimesh.smoothing.filter_taubin(mesh, iterations=2)
-        mesh.fix_normals()
+        # Every shell already faces away from the solid. Turning them one by one would
+        # turn the inner wall of a hollow print outward too, and slicers would fill it.
+        if mesh.volume < 0:
+            mesh.invert()
+        if fitted:
+            self.base = self._measure(field, exact, mesh)
         return mesh
 
-    def _apply_exact(self, field) -> None:
+    def _measure(self, field, exact, mesh: trimesh.Trimesh) -> "Base":
+        """How thick the material is under each vertex, and which vertices have to stay."""
+        from scipy import ndimage
+        v = np.asarray(mesh.vertices)
+        n = finemesh.vertex_normals(v, mesh.faces, 1)
+        spot = (v - self.origin) / self.pitch - 0.5 + 2     # field indices
+        step = max(0.5, THICK_STEP_MM / self.pitch)         # in voxels
+        thick = np.full(len(v), THICK_MM)
+        go = np.arange(len(v))
+        before = np.full(len(v), -1e-6)
+        for k in range(1, int(math.ceil(THICK_MM / (step * self.pitch))) + 1):
+            now = ndimage.map_coordinates(field, (spot[go] - n[go] * (k * step)).T, order=1, mode="nearest")
+            out = (now > 0) & (k > 1)       # just under the surface the field is not settled yet
+            thick[go[out]] = (k - 1 + before[out] / (before[out] - now[out])) * step * self.pitch
+            go, before = go[~out], np.minimum(now[~out], -1e-6)
+        held = _inner_shells(mesh)
+        if exact is not None:       # the socket, and rods grown into place of thin cables
+            lo = np.floor(spot).astype(np.int64)
+            for d in np.ndindex(2, 2, 2):
+                i = np.clip(lo + d, 0, np.array(field.shape) - 1)
+                held |= exact[i[:, 0], i[:, 1], i[:, 2]]
+        # a thin part's rim is as deep as the part is wide: go by the thin faces beside it
+        for _ in range(2):
+            f = np.asarray(mesh.faces)
+            low = thick[f].min(axis=1)
+            np.minimum.at(thick, f.ravel(), np.repeat(low, 3))
+        return Base(v.copy(), thick, held)
+
+    def _apply_exact(self, field) -> np.ndarray:
         """Merge the exact shapes into a distance field (padded by 2 voxels), slice by
         slice: the stand's flat faces and bevel come out flat rather than terraced, and
-        the socket is cut after the skin, which would otherwise seal its mouth again."""
+        the socket is cut after the skin, which would otherwise seal its mouth again.
+        Returns where they decide the field."""
+        exact = np.zeros(field.shape, bool)
         p = self.pitch
         xs = self.origin[0] + (np.arange(field.shape[0]) - 2 + 0.5) * p
         ys = self.origin[1] + (np.arange(field.shape[1]) - 2 + 0.5) * p
@@ -1045,6 +1126,7 @@ class Grid:
         for k in range(field.shape[2]):
             z = float(self.origin[2] + (k - 2 + 0.5) * p)
             sl = field[:, :, k]
+            model = sl.copy()
             for f in self.add_sdf:
                 np.minimum(sl, f(X, Y, z), out=sl)
             for lo, hi, f in self.add_local:
@@ -1057,6 +1139,8 @@ class Grid:
                     np.minimum(part, f(X[i0:i1, j0:j1], Y[i0:i1, j0:j1], z), out=part)
             for f in self.cut_sdf:
                 np.maximum(sl, -f(X, Y, z), out=sl)
+            exact[:, :, k] = sl != model
+        return exact
 
     def _signed_field(self, parts, log=print):
         """Field (mm, negative inside) padded by 2 voxels whose zero level is the union of
@@ -1069,37 +1153,36 @@ class Grid:
         geometry offset by SKIN_MM, and the core only shows where it really sticks out
         (sealed gaps, thickened features). Returns None if no surface is near the boundary."""
         from scipy import ndimage
-        from scipy.spatial import cKDTree
         p, band_w = self.pitch, 2
         cap = np.float32((band_w + 1) * p)
         # thinner than ~0.9 voxel and the sampled sheet breaks up between voxel centers
         skin = np.float32(max(SKIN_MM, 0.9 * p))
+        self.skin = float(skin)
         cross = ndimage.generate_binary_structure(3, 1)
         edge = self.v & ~ndimage.binary_erosion(self.v, structure=cross)  # inner boundary layer
         near = ndimage.binary_dilation(edge, structure=cross, iterations=1)
         band = ndimage.binary_dilation(near, structure=cross, iterations=band_w - 1)
         del edge
-        samples = []
-        for _, m in parts:
-            v, f = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=p * 0.5, max_iter=24)
-            pts = np.vstack([v[np.unique(f)], v[f].mean(axis=1)])
+        tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
+        samples, faces = [], []
+        for pts, face in finemesh.surface_samples(tri, p):
             idx = self.index(pts)
             keep = near[idx[:, 0], idx[:, 1], idx[:, 2]]
             if keep.any():
-                samples.append(pts[keep].astype(np.float32))
+                samples.append(pts[keep])
+                faces.append(face[keep])
         del near
-        if not samples or sum(len(s) for s in samples) < 100:
+        if not samples or sum(len(s) for s in samples) < 30:
             return None
-        pts = np.concatenate(samples)
+        pts, faces = np.concatenate(samples), np.concatenate(faces)
         del samples
         log(f"  fitting the surface to the original geometry ({len(pts):,} samples)")
-        tree = cKDTree(pts)
+        near_src = finemesh.SurfaceDistance(tri, pts, faces, p)
         bi = np.nonzero(band)
         del band
         centers = self.origin + (np.stack(bi, axis=1) + 0.5) * p
-        d, _ = tree.query(centers, workers=-1, distance_upper_bound=float(cap))
-        del tree, pts, centers
-        d = np.minimum(d, cap).astype(np.float32)
+        d, _ = near_src.query(centers, float(cap))
+        del near_src, pts, centers
         # core: blurred occupancy as an approximate distance, shifted one voxel inward
         field = self.v.astype(np.float32)
         ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
@@ -1107,6 +1190,37 @@ class Grid:
         field = (0.5 - field) * np.float32(4 * p) + np.float32(p)
         field[bi] = np.minimum(field[bi], d - skin)
         return np.pad(field, 2, constant_values=cap)
+
+
+@dataclass
+class Base:
+    """The surface to_mesh made, for the finer work on it: its vertices, how thick (mm, up
+    to THICK_MM) the material is under each, and which ones have to stay where they are."""
+    v: np.ndarray
+    thick: np.ndarray
+    held: np.ndarray
+
+    def at(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(thickness, held) at any points of the surface."""
+        from scipy.spatial import cKDTree
+        if not hasattr(self, "_tree"):
+            self._tree = cKDTree(self.v, balanced_tree=False, compact_nodes=False)
+        i = self._tree.query(x, workers=-1)[1]
+        return self.thick[i], self.held[i]
+
+
+def _inner_shells(mesh: trimesh.Trimesh) -> np.ndarray:
+    """Vertices on shells that face inward: the walls of a hollow print's cavity."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    f, n = np.asarray(mesh.faces), len(mesh.vertices)
+    a, b = f[:, [0, 1]].ravel(), f[:, [1, 2]].ravel()
+    count, shell = connected_components(coo_matrix((np.ones(len(a), bool), (a, b)), shape=(n, n)), directed=False)
+    if count == 1:
+        return np.zeros(n, bool)
+    t = np.asarray(mesh.triangles)
+    part = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2]))
+    return (np.bincount(shell[f[:, 0]], part, count) < 0)[shell]
 
 
 def _drop_small_pieces(mesh: trimesh.Trimesh, min_faces: int) -> trimesh.Trimesh:
@@ -1139,8 +1253,9 @@ def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print) -> Grid:
     seal = max(1, int(round(SEAL_MM / pitch)))
     pad = max(pad, seal + 2)
     g = Grid(lo, hi, pitch, pad)
-    for _, m in parts:
-        idx = g.index(_surface_points(m, pitch))
+    tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
+    for pts, _ in finemesh.surface_samples(tri, pitch * 0.5):
+        idx = g.index(pts)
         g.v[idx[:, 0], idx[:, 1], idx[:, 2]] = True
     surface = g.v
     # Game hulls are open shells full of seams, intakes and gaps, so "fill what is
@@ -1154,6 +1269,15 @@ def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print) -> Grid:
     g.v = ndimage.binary_fill_holes(g.v)
     _drop_specks(g.v, 27)
     return g
+
+
+def _grid_pitch(parts, opts: PrintOptions) -> float:
+    """Voxel size (mm) for the grid. Filament prints take their detail from it; resin prints
+    get theirs afterwards, when the surface settles onto the model."""
+    if opts.material != "resin":
+        return opts.voxel_mm
+    lo, hi = _bounds(parts)
+    return max(opts.voxel_mm, float(np.clip((np.prod(hi - lo) / RESIN_VOXELS) ** (1 / 3), *RESIN_PITCH_MM)))
 
 
 def _enclosed_six_ways(v: np.ndarray) -> np.ndarray:
@@ -1274,8 +1398,8 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
     from skimage.morphology import skeletonize
 
     r = min_mm / 2 / g.pitch
-    if r < 1.0:
-        return {"thickened": 0, "note": f"detail ({g.pitch:.2f} mm) is too coarse to thicken {min_mm:g} mm features"}
+    if r < 1.0:     # to_mesh gives everything about that much body at this grid size
+        return {"thickened": 0}
     ri = int(math.ceil(r))
     ball = _ball(ri)
     opened = ndimage.binary_opening(g.v, structure=ball)
@@ -2172,6 +2296,78 @@ def decimate(mesh: trimesh.Trimesh, max_faces: int, log=print) -> trimesh.Trimes
         return mesh
 
 
+def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOptions, log=print):
+    """The finer work on the meshed model: cut the panel details into the surface, for
+    resin settle it onto the model, and drop the triangles flat areas can do without.
+    labels is the paint color per triangle, or None. Returns (mesh, labels); a closed mesh
+    stays closed."""
+    v, f = np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces, np.int64)
+    detail = opts.voxel_mm if opts.material == "resin" else g.pitch
+    resin = opts.material == "resin" and g.base is not None
+    tol = max(TOLERANCE * detail, TOLERANCE_MM)
+    drawn = None
+    if g.base is not None and (resin or opts.panel_details):
+        tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
+        width = opts.nozzle_mm
+        source, size = None, width / 5
+        if resin:
+            size = 0.9 * detail
+            source = finemesh.SurfaceDistance.around(tri, v, RESIN_DEEP_MM + RESIN_SKIN_MM + 0.1 + g.skin,
+                                                     max(0.08, 1.6 * detail), near=6)
+        if opts.panel_details:
+            depth, flat = LINE_DEPTH * width, FLAT_LINE_DEPTH * width
+            if resin:
+                depth, flat = max(depth, RESIN_LINE_DEPTH_MM), 0.0
+            drawn = relief.details(v, f, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat)
+        thick, held = g.base.at(v)
+        data = np.stack([thick, held.astype(float)], axis=1)
+        parent = np.arange(len(f))
+
+        def move(x, n, data):
+            thick, loose = data[:, 0], 1 - data[:, 1]
+            h = np.zeros(len(x))
+            if source is not None:
+                room = np.clip((thick - opts.min_feature_mm) / 2, 0, RESIN_DEEP_MM) * loose
+                h -= finemesh.settle(x, n, source, RESIN_SKIN_MM, room)
+            if drawn is not None:
+                k = np.nonzero(drawn.near(x))[0]
+                h[k] += np.maximum(drawn.heights(x[k], n[k]), -relief.MAX_SHARE * thick[k]) * loose[k]
+            return h
+        if drawn is not None:
+            log("  cutting in the panel details" + ("" if sheets is not None else " (modeled seams only)"))
+            look = np.arange(len(f))
+            while len(look):    # no line may slip between the vertices
+                t = v[f[look]]
+                mid = t.mean(axis=1)
+                size_of = np.linalg.norm(t - mid[:, None], axis=2).max(axis=1)
+                wanted = np.zeros(len(f), bool)
+                wanted[look[drawn.near(mid, size_of)]] = True
+                cut = finemesh.split_edges(v, f, width / 2, wanted)
+                if cut is None:
+                    break
+                v, f, p, pairs, kept = cut
+                parent, data = parent[p], np.vstack([data, data[pairs].mean(axis=1)])
+                look = np.arange(kept, len(f))
+                look = look[np.linalg.norm(v[f[look]] - v[np.roll(f[look], 1, axis=1)], axis=2).max(axis=1) > width / 2]
+        if source is not None or drawn is not None:
+            v, f, p = finemesh.displace(v, f, data, move, size, 0.7 * tol, most=FINE_FACES)
+            parent = parent[p]
+        if labels is not None:
+            labels = np.asarray(labels)[parent]
+    before = len(f)
+    try:
+        v, f, labels = finemesh.reduce(v, f, tol, labels)
+        while len(f) > opts.max_faces and tol < 0.2:
+            tol *= 1.6
+            v, f, labels = finemesh.reduce(v, f, tol, labels)
+        log(f"  {before:,} -> {len(f):,} triangles, fewest on flat panels")
+    except Exception as e:  # noqa: BLE001  the print is the same without it, the file larger
+        log(f"  couldn't take out spare triangles ({e})")
+    out = trimesh.Trimesh(v, f, process=False)
+    out.metadata.update(mesh.metadata)
+    return out, labels
+
+
 def _place_on_bed(mesh: trimesh.Trimesh, x_offset: float = 0.0) -> None:
     lo, hi = mesh.bounds
     mesh.apply_translation([-(lo[0] + hi[0]) / 2 + x_offset, -(lo[1] + hi[1]) / 2, -lo[2]])
@@ -2213,15 +2409,18 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         raise ValueError("stand_shape must be round or rect")
     if opts.stand not in ("none", "peg", "attached"):
         raise ValueError("stand must be none, peg or attached")
+    if opts.material not in MATERIALS:
+        raise ValueError("material must be filament or resin")
     out = out.with_suffix("." + fmt)
     out.parent.mkdir(parents=True, exist_ok=True)
     min_mm = opts.min_feature_mm
 
     parts = load_parts(glb, opts.exclude_nodes)
     log(f"  {len(parts)} parts loaded")
+    sheets = relief.load(glb, opts.exclude_nodes) if opts.panel_details and opts.mode == "solid" else None
     real = real_size(parts)
     scale = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg,
-                              not opts.figure)
+                              not opts.figure, sheets)
     if opts.scale > 0:  # stand and peg sizes follow the printed size
         lo, hi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(hi - lo)))
@@ -2231,13 +2430,13 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         line2 = "   ".join(t for t in (opts.stand_text2.strip(), _scale_text(scale)) if t)
         opts = replace(opts, stand_text2=line2)
     parts = apply_overrides(parts, opts, log)
-    report = {"source": str(glb), "mode": opts.mode, "scale": _scale_text(scale),
+    report = {"source": str(glb), "mode": opts.mode, "material": opts.material, "scale": _scale_text(scale),
               "real_m": [round(x, 2) for x in real], "longest_mm": round(opts.size_mm, 1),
               "min_feature_mm": round(min_mm, 2), "stand": opts.stand}
 
     if opts.mode == "solid":
-        g = voxelize(parts, opts, extra_mm=0.0, log=log)
-        report["voxel_mm"] = round(g.pitch, 3)
+        g = voxelize(parts, replace(opts, voxel_mm=_grid_pitch(parts, opts)), extra_mm=0.0, log=log)
+        report["voxel_mm"] = round(opts.voxel_mm if opts.material == "resin" else g.pitch, 3)
         if opts.thicken and min_mm > 0:
             report.update(thicken_thin_features(g, min_mm, log))
         report["joined"] = connect_pieces(g, min_mm, max(JOIN_GAP_MM, JOIN_GAP_SHARE * opts.size_mm), log)
@@ -2255,7 +2454,9 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             stand_h = max(0.0, spec.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
         if opts.hollow_mm > 0:
             keep = socket_reinforcement(g, spec, opts.hollow_mm) if spec and opts.stand == "peg" else None
-            hollow(g, opts.hollow_mm, keep)
+            # a resin surface settles closer to the model than the grid puts it: leave that much more
+            closer = max(SKIN_MM, 0.9 * g.pitch) - RESIN_SKIN_MM if opts.material == "resin" else 0.0
+            hollow(g, opts.hollow_mm + closer, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
@@ -2263,12 +2464,14 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         bodies = [("model", mesh)]
         if spec and opts.stand == "peg":
             bodies.append(("stand", make_stand_mesh(spec, stand_h, peg=True)))
-        painted = None
+        painted = labels = None
         face_paint = {}
+        # before laying the bodies out: the model still sits where the original parts are
         if opts.paint_colors > 0 and fmt == "3mf":
-            # before laying the bodies out: the model still sits where the original parts are
             mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log, opts.paint_detail_mm)
-            bodies[0] = ("model", mesh)
+        mesh, labels = finish(mesh, labels, parts, sheets, g, opts, log)
+        bodies[0] = ("model", mesh)
+        if labels is not None:
             painted = (labels, hexes)
             face_paint["model"] = labels
             if spec:
