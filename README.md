@@ -129,7 +129,7 @@ A few weapons don't have proper game animations, so they use a stance we built b
 
 ### Blender sandbox
 
-Open the sandbox and Blender starts with a test scene: a ground grid, a sun, a camera and a 1.8 m figure for scale. Back in the app, choose **Spawn in Blender sandbox** on any asset and it appears in the scene. In Blender, press `N` and open the *Meshyard* tab.
+Open the sandbox and Blender starts with a test scene: a ground grid, a sun, a camera and a 1.8 m figure for scale. Back in the app, choose **Spawn in Blender sandbox** on any asset and it appears in the scene, standing on the ground with the view centered on it. Anything you spawned before opening the sandbox loads too. In Blender, press `N` and open the *Meshyard* tab to search for more, or untick **Spawn from Meshyard** to stop new models coming in.
 
 **Spawn animated** brings a vehicle in with its animations, so you can work the landing gear, cargo doors, ramps and canopies from the *StarBreaker* tab.
 

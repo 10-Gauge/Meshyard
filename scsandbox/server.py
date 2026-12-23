@@ -566,6 +566,8 @@ def make_handler(app: App):
                 if p == "/api/print/log":  # past print exports (all, or one item's)
                     return self.json({"items": printlog.entries(q.get("key") or None),
                                       "path": str(printlog.path())})
+                if p == "/api/sandbox/pending":
+                    return self.json({"items": sandbox.pending()})
                 if p == "/api/sandbox/queue":
                     return self.json({"items": sandbox.since(int(q.get("after", 0)))})
                 m = re.fullmatch(r"/files/model/([\w-]+)/([\w.\-]+)/(.+)", p)
@@ -618,6 +620,9 @@ def make_handler(app: App):
                     return self.json({"root": app.add_root(str(b.get("path") or ""))})
                 if p == "/api/blender":
                     return self.json({"job": app.job_blender(b.get("action") or "open")})
+                if p == "/api/sandbox/loaded":
+                    sandbox.mark_loaded(int(b["seq"]))
+                    return self.json({"ok": True})
                 if p == "/api/sandbox/clear":
                     sandbox.clear()
                     return self.json({"ok": True})
@@ -664,6 +669,7 @@ def start(settings: dict, port: int | None = None, auto: bool = True):
 
 def serve(settings: dict, open_browser: bool = True, port: int | None = None) -> None:
     httpd, app, url = start(settings, port)
+    sandbox.announce(url)
     print(f"Asset browser running at {url}  (Ctrl+C to stop)")
     if open_browser:
         import webbrowser

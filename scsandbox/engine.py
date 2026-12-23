@@ -69,11 +69,12 @@ def self_test() -> int:
 def main() -> None:
     if "--self-test" in sys.argv:
         raise SystemExit(self_test())
-    from . import server, tools
+    from . import sandbox, server, tools
     tools.release_bundle_dll_path()  # so Blender and the game tools load their own DLLs
     # MESHYARD_NO_AUTO=1: don't download tools or start indexing on launch (tests)
     auto = os.environ.get("MESHYARD_NO_AUTO") != "1"
     httpd, _app, url = server.start(config.load(), port=0, auto=auto)
+    sandbox.announce(url)
     print(f"READY {url}", flush=True)
 
     def watch_parent():

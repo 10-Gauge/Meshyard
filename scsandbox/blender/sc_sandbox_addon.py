@@ -1,19 +1,21 @@
 bl_info = {
     "name": "Meshyard",
     "author": "Meshyard",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (3, 6, 0),
     "location": "3D Viewport > Sidebar > Meshyard",
     "description": "Spawn game assets from your own game data into a sandbox scene, and prep them for 3D printing",
     "category": "Import-Export",
 }
 
-# Talks to the local asset browser (`meshyard serve`), which does the
+# Talks to the running Meshyard app (or `meshyard serve`), which does the
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
 import json
 import math
 import os
+import sys
+import threading
 import traceback
 import urllib.parse
 import urllib.request
@@ -30,8 +32,26 @@ def prefs():
     return bpy.context.preferences.addons[__name__].preferences
 
 
-def call(path, body=None, timeout=10):
-    url = prefs().server.rstrip("/") + path
+def server_url():
+    """Where Meshyard is listening. The app gets a new port on every launch and writes
+    its address down, so read it each time: it may have restarted since Blender opened."""
+    if prefs().server:
+        return prefs().server.rstrip("/")
+    folder = os.environ.get("MESHYARD_SANDBOX")
+    if not folder:  # Blender wasn't opened from the app
+        home = os.environ.get("MESHYARD_HOME")
+        if not home and sys.platform == "win32":
+            home = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Meshyard")
+        folder = os.path.join(home or os.path.expanduser("~/.local/share/meshyard"), "sandbox")
+    try:
+        with open(os.path.join(folder, "server.txt"), encoding="utf-8") as f:
+            return f.read().strip().rstrip("/")
+    except OSError:
+        return "http://127.0.0.1:8765"
+
+
+def call(path, body=None, timeout=10, base=None):
+    url = (base or server_url()) + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -51,6 +71,33 @@ def ensure_collection(name, parent=None):
 _spawn_offset = [0.0]
 
 
+def mesh_corners(objects):
+    return [o.matrix_world @ Vector(c) for o in objects if o.type == "MESH" and not o.hide_get()
+            for c in o.bound_box]
+
+
+def frame_view(objects):
+    """Point the 3D views at what was just spawned: a big ship would otherwise surround
+    the view, and one placed next to earlier spawns would be off screen."""
+    corners = mesh_corners(objects)
+    if not corners:
+        return
+    lo = Vector(min(c[i] for c in corners) for i in range(3))
+    hi = Vector(max(c[i] for c in corners) for i in range(3))
+    size = max((hi - lo).length, 0.1)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                space = area.spaces.active
+                space.clip_start = min(space.clip_start, size / 100)
+                space.clip_end = max(space.clip_end, size * 20)
+                rv = space.region_3d
+                if rv.view_perspective == "CAMERA":
+                    rv.view_perspective = "PERSP"
+                rv.view_location = (lo + hi) / 2
+                rv.view_distance = size * 1.3
+
+
 def import_glb(path, label):
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=path)
@@ -67,17 +114,24 @@ def import_glb(path, label):
         coll.objects.link(o)
         if o.parent is None:
             o.parent = root
+        if o.type == "EMPTY":
+            o.empty_display_size = 0.05  # hundreds of attachment points hide the model at full size
     # Place at the 3D cursor, stepping sideways so repeated spawns don't overlap.
     bpy.context.view_layer.update()
-    xs = [(o.matrix_world @ Vector(c)).x for o in new if o.type == "MESH" for c in o.bound_box]
+    corners = mesh_corners(new)
+    xs = [c.x for c in corners]
     width = (max(xs) - min(xs)) if xs else 5.0
     root.location = bpy.context.scene.cursor.location.copy()
     root.location.x += _spawn_offset[0]
+    if corners:  # models are centered on their origin: stand them on the ground
+        root.location.z -= min(c.z for c in corners)
     _spawn_offset[0] += width * 1.2
     for o in bpy.context.selected_objects:
         o.select_set(False)
     root.select_set(True)
     bpy.context.view_layer.objects.active = root
+    bpy.context.view_layer.update()
+    frame_view(new)
     return root
 
 
@@ -130,6 +184,8 @@ def append_package_scene(blend, label):
     if pkg_roots:
         st.last_package = pkg_roots[0].name
     st.status = f"Spawned {label}: pick a pose under Animations below"
+    bpy.context.view_layer.update()
+    frame_view([o for c in colls for o in c.all_objects])
     return roots[0] if roots else None
 
 
@@ -188,40 +244,74 @@ def wait_for_job(job_id, label, on_done):
     bpy.app.timers.register(tick, first_interval=0.5)
 
 
+_incoming = []  # queue entries fetched and waiting to be imported
+_fetcher = None
+_watching = False
+
+
+def _fetch(base):
+    # Runs in a thread: with the app closed, a connection can take seconds to fail.
+    try:
+        for it in call("/api/sandbox/pending", base=base)["items"]:
+            call("/api/sandbox/loaded", {"seq": it["seq"]}, base=base)
+            _incoming.append(it)
+    except Exception:
+        pass  # Meshyard isn't running: try again on the next poll
+
+
 def poll_queue():
-    """Import anything the browser's "Spawn in sandbox" button queued."""
+    """Import anything sent with Meshyard's Spawn button."""
+    global _fetcher
+    if not _watching:
+        return None
     st = bpy.context.window_manager.sc_sandbox
     if not st.watch:
-        return None
-    try:
-        items = call(f"/api/sandbox/queue?after={st.queue_seq}")["items"]
-    except Exception:
-        return 3.0
-    for it in items:
-        st.queue_seq = max(st.queue_seq, it["seq"])
+        st.watch = True  # File > New puts the checkbox back to its default
+    while _incoming:
+        it = _incoming.pop(0)
         try:
             spawn_path(it["glb"], it["name"])
-            st.status = f"Spawned {it['name']} from the browser"
+            st.status = f"Spawned {it['name']}"
         except Exception as e:
+            traceback.print_exc()
             st.status = f"Could not import {it['name']}: {e}"
-    return 2.0
+        redraw_sidebar()
+    if _fetcher is None or not _fetcher.is_alive():
+        _fetcher = threading.Thread(target=_fetch, args=(server_url(),), daemon=True)
+        _fetcher.start()
+    return 1.0
 
 
 def start_watch(st):
-    if not st.watch or bpy.app.timers.is_registered(poll_queue):
-        return
-    try:  # only spawn what is sent from now on, not the whole history
-        items = call("/api/sandbox/queue?after=0")["items"]
-        st.queue_seq = max([st.queue_seq] + [i["seq"] for i in items])
-    except Exception:
-        pass
-    bpy.app.timers.register(poll_queue)
+    global _watching
+    _watching = st.watch
+    # persistent: File > New drops ordinary timers
+    if st.watch and not bpy.app.timers.is_registered(poll_queue):
+        bpy.app.timers.register(poll_queue, persistent=True)
+
+
+def start_sandbox():
+    """What "Open sandbox" in the app runs once Blender is up."""
+    cube = bpy.data.objects.get("Cube")
+    if cube is not None and cube.type == "MESH" and len(cube.data.vertices) == 8:
+        bpy.data.objects.remove(cube)  # Blender's default cube would sit inside the first ship
+    with bpy.context.temp_override(**_view3d_override()):
+        bpy.ops.sc_sandbox.build_scene()
+    bpy.context.window_manager.sc_sandbox.watch = True
 
 
 # --- data ------------------------------------------------------------------------
 
 CATEGORIES = [("spaceships", "Ships", ""), ("groundvehicles", "Vehicles", ""), ("scitem", "Ship items", ""),
               ("ALL", "Everything", "")]
+
+
+def redraw_sidebar():
+    # Changes made from a timer don't show until the sidebar redraws.
+    for win in getattr(bpy.context.window_manager, "windows", []):
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
 
 
 def run_search(st):
@@ -232,8 +322,8 @@ def run_search(st):
     try:
         d = call("/api/assets?" + urllib.parse.urlencode(params))
     except Exception as e:
-        st.status = "Asset browser not running: start it with  meshyard serve"
-        return f"Asset browser not reachable at {prefs().server} ({e}). Run: meshyard serve"
+        st.status = "Meshyard isn't running: open the app, then search again"
+        return f"Meshyard not reachable at {server_url()} ({e}). Open the app first"
     st.results.clear()
     for a in d["items"]:
         r = st.results.add()
@@ -241,11 +331,7 @@ def run_search(st):
         r.detail = " · ".join(x for x in (a["manufacturer"], a["category"]) if x)
     st.index = 0
     st.status = f"{d['total']} matches" + (" (showing 100)" if d["total"] > 100 else "")
-    # Results filled from a timer don't show until the sidebar redraws.
-    for win in getattr(bpy.context.window_manager, "windows", []):
-        for area in win.screen.areas:
-            if area.type == "VIEW_3D":
-                area.tag_redraw()
+    redraw_sidebar()
     return None
 
 
@@ -276,9 +362,8 @@ class SCState(bpy.types.PropertyGroup):
     index: IntProperty()
     status: StringProperty()
     last_package: StringProperty()
-    watch: BoolProperty(name="Spawn from browser", description="Import assets sent from the web browser",
+    watch: BoolProperty(name="Spawn from Meshyard", description="Import assets sent with the Spawn button in Meshyard",
                         default=False, update=lambda self, ctx: start_watch(self))
-    queue_seq: IntProperty(default=0)
     print_size: FloatProperty(name="Longest side (mm)", default=150.0, min=10.0)
     print_voxel: FloatProperty(name="Detail (mm)", default=0.2, min=0.05, max=2.0)
 
@@ -589,7 +674,8 @@ class SC_PT_panel(bpy.types.Panel):
 
 class SCPrefs(bpy.types.AddonPreferences):
     bl_idname = __name__
-    server: StringProperty(name="Asset browser URL", default="http://127.0.0.1:8765")
+    server: StringProperty(name="Meshyard address", default="",
+                           description="Leave empty to find the running app by itself")
 
     def draw(self, context):
         self.layout.prop(self, "server")
@@ -609,6 +695,8 @@ def register():
 def unregister():
     if bpy.app.timers.is_registered(_initial_search):
         bpy.app.timers.unregister(_initial_search)
+    if bpy.app.timers.is_registered(poll_queue):
+        bpy.app.timers.unregister(poll_queue)
     del bpy.types.WindowManager.sc_sandbox
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

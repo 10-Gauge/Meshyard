@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from . import tools
+from . import sandbox, tools
 
 ADDON_SRC = Path(__file__).parent / "blender" / "sc_sandbox_addon.py"
 _INSTALL_EXPR = (
@@ -22,9 +22,13 @@ _INSTALL_EXPR = (
     "print('Add-ons installed to', d)"
 )
 _OPEN_EXPR = (
-    "import bpy\n"
+    "import bpy, sys\n"
+    # The splash screen would cover the model that's about to load.
+    "view = bpy.context.preferences.view\n"
+    "splash, view.show_splash = view.show_splash, False\n"
     "def _go():\n"
-    "    try: bpy.ops.sc_sandbox.build_scene()\n"
+    "    view.show_splash = splash\n"
+    "    try: sys.modules['sc_sandbox_addon'].start_sandbox()\n"
     "    except Exception as e: print('Meshyard:', e)\n"
     "bpy.app.timers.register(_go, first_interval=1.0)"
 )
@@ -50,4 +54,5 @@ def install_addons(settings: dict, log=print) -> None:
 
 def open_sandbox(settings: dict) -> None:
     exe = tools.find("blender", settings)
-    subprocess.Popen([str(exe), "--python-expr", _OPEN_EXPR], env=tools.child_env())
+    subprocess.Popen([str(exe), "--python-expr", _OPEN_EXPR],
+                     env=tools.child_env({"MESHYARD_SANDBOX": str(sandbox.queue_path().parent)}))
