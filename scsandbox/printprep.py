@@ -71,12 +71,14 @@ RESIN_DEEP_MM = 0.8
 # The grid then only has to get the shapes right: about this many voxels, of this size (mm).
 RESIN_VOXELS = 60_000_000
 RESIN_PITCH_MM = (0.08, 0.3)
-# Panel details: lines one nozzle (or finest resin line) wide and this share of it deep,
-# resin a little deeper than that so they still show under paint. Where the surface lies
-# flat, filament goes down in steps of up to half a nozzle, and a line one step deep gets
-# lost among them: there it goes through two.
-LINE_DEPTH = 0.6
-FLAT_LINE_DEPTH = 1.0
+# Panel details in filament: only the main lines, one nozzle wide and this many nozzles deep.
+# On the sides a shallow line shows well enough. Where the surface lies flat, the print goes
+# down in steps of up to half a nozzle, and a line has to go all the way through one.
+LINE_DEPTH = 0.4
+FLAT_LINE_DEPTH = 0.6
+# In resin: everything, one resin line wide and this share of it deep, but deep enough (mm)
+# to still show under paint.
+RESIN_LINE_DEPTH = 0.6
 RESIN_LINE_DEPTH_MM = 0.1
 # How thick the material under the surface is gets measured up to this much, in steps.
 THICK_MM = 2.0
@@ -2317,8 +2319,9 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
         if opts.panel_details:
             depth, flat = LINE_DEPTH * width, FLAT_LINE_DEPTH * width
             if resin:
-                depth, flat = max(depth, RESIN_LINE_DEPTH_MM), 0.0
-            drawn = relief.details(v, f, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat)
+                depth, flat = max(RESIN_LINE_DEPTH * width, RESIN_LINE_DEPTH_MM), 0.0
+            drawn = relief.details(v, f, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat,
+                                   main=not resin)
         thick, held = g.base.at(v)
         data = np.stack([thick, held.astype(float)], axis=1)
         parent = np.arange(len(f))

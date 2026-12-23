@@ -184,8 +184,8 @@
                             <ComboBox x:Name="PaintDetailBox" Grid.Row="2" Grid.Column="1" Header="Smallest paint detail" HorizontalAlignment="Stretch"
                                       ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
                         </Grid>
-                        <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, bolts, vents)" OnContent="On" OffContent="Off"
-                                      ToolTipService.ToolTip="Cuts the panel lines, hatches, bolts and vents the game paints on into the surface, as wide as your nozzle or finest line so they show on the print" />
+                        <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, hatches, vents)" OnContent="On" OffContent="Off"
+                                      ToolTipService.ToolTip="Cuts the panel lines and hatches the game paints on into the surface. Filament gets the main lines, one nozzle wide and shallow. Resin gets all of them, with bolts and vents" />
 
                         <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
                         <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />

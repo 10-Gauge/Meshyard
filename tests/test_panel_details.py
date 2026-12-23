@@ -4,7 +4,7 @@ import pytest
 import trimesh
 from PIL import Image
 
-from scsandbox import config, models, printprep, relief
+from scsandbox import config, models, panellines, printprep, relief
 
 QUIET = {"log": lambda *_: None}
 POM = {"semantic": {"is_decal": True, "bundled_fallbacks": ["occlusion_from_height"],
@@ -20,7 +20,7 @@ def height_map():
     return h
 
 
-def sheet(w=2.0, d=2.0, lift=1.002, name="panel_lines", at=(0, 0)):
+def sheet(w=2.0, d=2.0, lift=1.002, name="hull_Decal_POM", at=(0, 0)):
     """A flat decal lying on top of a hull whose top is 1 m up (Y up)."""
     m = trimesh.Trimesh([[-w / 2 + at[0], lift, -d / 2 + at[1]], [w / 2 + at[0], lift, -d / 2 + at[1]],
                          [w / 2 + at[0], lift, d / 2 + at[1]], [-w / 2 + at[0], lift, d / 2 + at[1]]],
@@ -78,14 +78,14 @@ def test_a_decals_groove_and_bolt_are_cut_into_the_print(ship, tmp_path):
     along = top_height(m, np.stack([s, np.full_like(s, 0.0)], axis=1))
     flat = np.median(along)
     deep = flat - np.nanmin(along)
-    assert 0.32 < deep < 0.46, "a groove one nozzle deep"
+    assert 0.2 < deep < 0.28, "through one layer"
     assert abs(s[along < flat - 0.8 * deep].mean()) < 0.1
     wide = (along < flat - deep / 2).sum() * (s[1] - s[0])
     assert 0.4 < wide < 1.0, "the groove of the map is 0.63 mm wide here"
-    # the bolt stands proud, somewhere on the decal
+    # the bolt stands proud, somewhere on the decal: it is 1.9 mm across
     g = np.stack(np.meshgrid(np.linspace(-9, 9, 121), np.linspace(-9, 9, 121)), axis=-1).reshape(-1, 2)
     z = top_height(m, g)
-    assert 0.15 < np.nanmax(z) - flat < 0.35
+    assert 0.1 < np.nanmax(z) - flat < 0.25
     # flat hull takes next to no triangles: the grid's surface has 370,000
     assert len(m.faces) < 8000
     off = printprep.prepare(ship, tmp_path / "b", printprep.PrintOptions(panel_details=False, **base), **QUIET)
@@ -95,13 +95,13 @@ def test_a_decals_groove_and_bolt_are_cut_into_the_print(ship, tmp_path):
 
 
 def test_a_line_on_the_side_is_shallower_than_one_on_top(ship, tmp_path):
-    """Lying flat it has to go through two layers to show. On a side the nozzle draws it."""
+    """Lying flat it has to go through a whole layer to show. On a side the nozzle draws it."""
     opts = printprep.PrintOptions(size_mm=80, voxel_mm=0.25, format="stl", roll_deg=90)
     m = trimesh.load(printprep.prepare(ship, tmp_path / "a", opts, **QUIET)["files"][0])
     m.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))     # back on its belly
     s = np.linspace(-6, 6, 241)
     along = top_height(m, np.stack([s, np.full_like(s, m.bounds[:, 1].mean())], axis=1))
-    assert 0.17 < np.median(along) - np.nanmin(along) < 0.3
+    assert 0.12 < np.median(along) - np.nanmin(along) < 0.19
 
 
 def test_a_hatch_seam_too_narrow_to_print_gets_a_line(tmp_path):
@@ -115,7 +115,7 @@ def test_a_hatch_seam_too_narrow_to_print_gets_a_line(tmp_path):
     s = np.linspace(-6, 6, 241)
     along = top_height(m, np.stack([s, np.full_like(s, 1.0)], axis=1))
     deep = np.median(along) - np.nanmin(along)
-    assert 0.32 < deep < 0.46 and abs(s[np.nanargmin(along)]) < 0.15
+    assert 0.2 < deep < 0.28 and abs(s[along < np.median(along) - 0.8 * deep].mean()) < 0.1
 
 
 @pytest.mark.parametrize("half", (0.1, 0.5))
@@ -132,9 +132,130 @@ def test_a_seam_that_closes_up_for_a_moment_is_one_line(tmp_path, half):
     m = trimesh.load(rep["files"][0])
     s = np.linspace(-6, 6, 241)
     middle, side = (np.median(z) - np.nanmin(z) for z in (top_height(m, np.stack([s, np.full_like(s, y)], axis=1)) for y in (0, 15)))
-    assert m.is_watertight and 0.32 < side < 0.46
+    assert m.is_watertight and 0.2 < side < 0.28
     # 2 mm of it closed: the line runs on. 10 mm: there is no seam
-    assert middle > 0.32 if half == 0.1 else middle < 0.03
+    assert middle > 0.2 if half == 0.1 else middle < 0.03
+
+
+def test_filament_leaves_out_what_it_would_blow_up(tmp_path):
+    """A groove 0.09 mm wide and 3 mm long, with a bolt of 0.3 mm beside it: resin shows both,
+    and a nozzle would draw them four times that size."""
+    glb = write(tmp_path / "small.glb", {"hull": trimesh.creation.box([4, 2, 8]), "plate": sheet(0.3, 0.3)})
+    s = np.linspace(-1.4, 1.4, 113)
+    g = np.stack(np.meshgrid(s, s), axis=-1).reshape(-1, 2)
+    for opts, shows in ((dict(voxel_mm=0.25), False), (dict(material="resin", voxel_mm=0.05, nozzle_mm=0.13), True)):
+        rep = printprep.prepare(glb, tmp_path / "a", printprep.PrintOptions(size_mm=80, format="stl", **opts), **QUIET)
+        z = top_height(trimesh.load(rep["files"][0]), g)
+        flat = np.median(z)
+        assert (flat - z.min() > 0.07 and z.max() - flat > 0.04) if shows else np.ptp(z) < 0.02
+
+
+@pytest.fixture(scope="module")
+def plate():
+    """A flat printed surface, 40 x 30 mm, with its top at z = 0."""
+    m = trimesh.creation.box([40, 30, 2]).subdivide_to_size(0.35, 12)
+    return relief.Surface(np.asarray(m.vertices) - [0, 0, 1], np.asarray(m.faces), 0.18, 0.68, np.zeros((1, 3, 3)))
+
+
+def main_lines(plate, *lines, width=0.4):
+    """The lines a nozzle that wide draws of these (corner points on the plate, in mm)."""
+    place = []
+    for p in lines:
+        p = np.array(p, float)
+        far = np.append(0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
+        at = np.arange(0, far[-1], 0.05)
+        place.append(np.stack([np.interp(at, far, p[:, 0]), np.interp(at, far, p[:, 1]), 0 * at], axis=1))
+    place = np.concatenate(place)
+    one = np.full(len(place), 0.05 * 0.08)
+    marks = relief.Marks(place, np.broadcast_to([0, 0, 1.0], place.shape), -one, one, one, 0 * one)
+    return panellines.main_lines(marks, plate, width)
+
+
+def ring(x, y, w, h):
+    return [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]]
+
+
+def off(line, lines):
+    """How far the spots of a line (corner points) are from what is drawn."""
+    p = np.array(line, float)
+    p = np.concatenate([np.linspace(a, b, 50) for a, b in zip(p, p[1:])])
+    drawn = np.concatenate(lines)[:, :2]
+    return np.linalg.norm(p[:, None] - drawn[None], axis=2).min(axis=1)
+
+
+def test_only_main_lines_stay_in_filament(plate):
+    line, hatch = [[-15, 5], [12, 5]], ring(-10, -10, 9, 6)
+    a = np.linspace(0, 2 * np.pi, 20)
+    bolt = np.stack([5 + 0.5 * np.cos(a), -5 + 0.5 * np.sin(a)], axis=1)
+    dash, slot = [[4, -9], [7, -9]], ring(4, 9, 6, 0.8)
+    lines = main_lines(plate, line, hatch, bolt, dash, slot)
+    assert len(lines) == 2
+    # they stay where they are, corners and all
+    assert off(line, lines).max() < 0.2 and off(hatch, lines).max() < 0.25
+    # a finer nozzle can show more of it
+    assert len(main_lines(plate, line, hatch, bolt, dash, slot, width=0.2)) > 2
+
+
+def test_lines_side_by_side_are_drawn_once(plate):
+    long = [[-15, 0], [15, 0]]
+    close, apart = ([[-9, y], [9, y]] for y in (1.0, 2.5))
+    lines = main_lines(plate, long, close)
+    assert len(lines) == 1 and off(long, lines).max() < 0.2 and off(close, lines).min() > 0.95
+    assert len(main_lines(plate, long, apart)) == 2
+    # of a panel right beside a line three sides are left, and they run into the line
+    panel = ring(-5, 1, 8, 5)
+    lines = main_lines(plate, long, panel)
+    assert off(panel[1:], lines).max() < 0.25 and off([[-3, 1], [1, 1]], lines).min() > 0.9
+    assert all(off([[x, 0.5], [x, 0.5]], lines).max() < 0.3 for x in (-5, 3))
+
+
+def test_a_line_goes_on_behind_a_bolt(plate):
+    a = np.linspace(0, 2 * np.pi, 30)
+    bolt = np.stack([0.4 * np.cos(a), 5 + 0.4 * np.sin(a)], axis=1)
+    halves = [[-9, 5], [-0.5, 5]], [[0.5, 5], [9, 5]]
+    lines = main_lines(plate, *halves, bolt)
+    assert len(lines) == 1 and off([[-9, 5], [9, 5]], lines).max() < 0.2
+    # a row of dashes doesn't make a line
+    assert not main_lines(plate, *([[x, 5], [x + 2, 5]] for x in np.arange(-15, 15, 3.2)))
+
+
+def test_an_outline_stays_whole_around_its_corners(plate):
+    """None of the sides would be long enough on its own."""
+    hatch = [[0, 0], [4, 0], [5.5, 3.5], [2, 5.5], [-1.5, 3.5], [0, 0]]
+    lines = main_lines(plate, hatch)
+    assert len(lines) == 1 and off(hatch, lines).max() < 0.2
+    assert np.linalg.norm(lines[0][0] - lines[0][-1]) < 0.15, "closed"
+
+
+def test_short_ends_past_a_crossing_go(plate):
+    frame, line = [[-15, 0], [15, 0]], [[0, -10], [0, 4]]
+    lines = main_lines(plate, frame, line)
+    assert len(lines) == 2 and off([[0, -10], [0, 0]], lines).max() < 0.25
+    assert off([[0, 1], [0, 4]], lines).min() > 0.7
+    # a long one is a line of its own
+    assert off([[0, -10], [0, 9]], main_lines(plate, frame, [[0, -10], [0, 9]])).max() < 0.25
+
+
+def test_lines_hard_against_an_edge_go(plate):
+    assert not main_lines(plate, [[-15, 14.7], [15, 14.7]])
+    assert len(main_lines(plate, [[-15, 12.5], [15, 12.5]])) == 1
+    # one that ends a hair before the edge runs on over it, one in the open doesn't
+    (up,) = main_lines(plate, [[0, -8], [0, 14.6]])
+    assert up[:, 1].max() > 15.0 and up[:, 1].min() > -8.3
+
+
+def test_grooves_are_even_and_as_wide_as_the_nozzle(plate):
+    line = np.stack([np.linspace(-10, 10, 200), np.zeros(200), np.zeros(200)], axis=1)
+    cut = panellines.Grooves([line], plate, 0.4, 0.16, 0.24)
+    x = np.stack([np.linspace(-9, 9, 100), 0.05 * np.sin(np.arange(100)), np.zeros(100)], axis=1)
+    up, steep = (np.broadcast_to(n, x.shape) for n in ([0, 0, 1.0], [0, 0.8, 0.6]))
+    assert np.allclose(cut.heights(x, up), -0.24) and np.allclose(cut.heights(x * [1, 0, 1], steep), -0.16)
+    y = np.linspace(-0.4, 0.4, 161)
+    h = cut.heights(np.stack([0 * y, y, 0 * y], axis=1), np.broadcast_to([0, 0, 1.0], (161, 3)))
+    assert 0.3 < (h < -0.12).sum() * 0.005 < 0.4 and (h[np.abs(y) > 0.25] == 0).all()
+    # lines on the far side of a thin part are not its own
+    assert (cut.heights(x, -up) == 0).all()
+    assert cut.near(x).all() and not cut.near(x + [0, 1, 0]).any()
 
 
 def test_an_open_edge_with_nothing_beside_it_is_no_seam(tmp_path):

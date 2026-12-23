@@ -4,7 +4,9 @@ The game draws many of them with height maps, on flat decal sheets a hair above 
 and leaves gaps of a few millimeters between modeled panels for others. A print loses
 both: the sheets would only make slabs, so they are left out, and a 5 mm gap is 0.03 mm
 wide on a 1:144 ship. So they are cut into the finished surface the way model kits do it:
-lines wide and deep enough for the printer to show, bolt heads and plates raised.
+lines wide and deep enough for the printer to show, bolt heads and plates raised. Resin
+gets them all. A filament nozzle would draw them far too wide, so there panellines picks
+the main lines, and only shapes that print at their own size come along.
 
 Every sheet and gap leaves marks on the printed surface: how much of a small spot is
 recessed or raised. Blurred to the width of a printed line, they give the shape, and the
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import finemesh
+from . import finemesh, panellines
 
 # Never cut or raise more than this (mm): a stretched sheet can ask for centimeters.
 MAX_DEPTH_MM = 1.0
@@ -52,6 +54,9 @@ LINE_WIDTHS = 5.0
 SHUT_WIDTHS = 8.0
 # Gaps are measured every so often along an edge (mm), or every blur if that is wider.
 PROBE_MM = 0.1
+# Shapes that fill this share of a printed line's width, over at least this many widths, can
+# be printed at their own size.
+OWN, OWN_WIDTHS = 0.7, 3.0
 
 
 def _image(doc: dict, bin_: bytes, texture: int):
@@ -501,18 +506,70 @@ class Details:
         return np.clip(np.where(np.abs(true) > np.abs(h), true, h), -MAX_DEPTH_MM, MAX_DEPTH_MM)
 
 
+class Together:
+    """Several kinds of details as one."""
+
+    def __init__(self, *kinds):
+        self.kinds = kinds
+
+    def near(self, x: np.ndarray, extra: np.ndarray | float = 0.0) -> np.ndarray:
+        return np.any([k.near(x, extra) for k in self.kinds], axis=0)
+
+    def heights(self, x: np.ndarray, n: np.ndarray) -> np.ndarray:
+        all_h = np.stack([k.heights(x, n) for k in self.kinds])
+        return np.take_along_axis(all_h, np.abs(all_h).argmax(axis=0)[None], axis=0)[0]
+
+
+def _own_size(marks: Marks, width: float) -> np.ndarray:
+    """Which marks belong to shapes the printer can show at their own size."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    full = Details(marks, width, width)
+    fill, share, _, _ = full._blurred(full.marks.place, full.marks.normal, True)
+    x = full.marks.place[np.abs(fill) >= OWN * np.maximum(share, NOISE)]
+    if len(x) < 2:
+        return np.zeros(len(marks), bool)
+    a, b = cKDTree(x).query_pairs(0.8 * width, output_type="ndarray").T
+    count, group = connected_components(coo_matrix((np.ones(len(a), bool), (a, b)), shape=(len(x),) * 2), directed=False)
+    low, high = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    np.minimum.at(low, group, x)
+    np.maximum.at(high, group, x)
+    x = x[(np.linalg.norm(high - low, axis=1) >= OWN_WIDTHS * width)[group]]
+    if not len(x):
+        return np.zeros(len(marks), bool)
+    d, _ = cKDTree(x).query(marks.place, distance_upper_bound=width, workers=-1)
+    return np.isfinite(d)
+
+
 def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None, width: float, depth: float,
-            skin: float, far: float, source=None, flat: float = 0.0) -> Details | None:
+            skin: float, far: float, source=None, flat: float = 0.0, main: bool = False):
     """The panel details for a printed surface (v, f) of the source triangles tri: lines at
-    least `width` mm wide and `depth` mm deep, up to `flat` where the surface lies flat."""
+    least `width` mm wide and `depth` mm deep, up to `flat` where the surface lies flat. With
+    main, only those lines a coarse nozzle can draw without crowding the model (panellines),
+    and the shapes that are large enough to print as they are. None if there is nothing."""
     on = Surface(v, f, skin, far, tri, source)
     drawn = sheets.marks(on, SIGMA * width) if sheets is not None and len(sheets) else None
     gaps = seams(on, width)
     found = [m for m in (drawn, gaps) if m is not None]
     if not found:
         return None
-    out = Details(Marks.join(found), width, depth, flat)
-    return out if out.busy is not None else None
+    if not main:
+        out = Details(Marks.join(found), width, depth, flat)
+        return out if out.busy is not None else None
+    kinds = []
+    if drawn is not None:
+        own = _own_size(drawn, width)
+        if own.any():
+            kinds.append(Details(drawn.pick(own), width, depth, flat))
+            found[0] = drawn.pick(~own)
+    full = Details(Marks.join(found), width, 1.0)
+    shows = full.heights(full.marks.place, full.marks.normal) < -0.35
+    lines = panellines.main_lines(full.marks.pick(shows), on, width)
+    if lines:
+        kinds.append(panellines.Grooves(lines, on, width, depth, flat))
+    kinds = [k for k in kinds if not isinstance(k, Details) or k.busy is not None]
+    return Together(*kinds) if kinds else None
 
 
 def load(glb: Path, exclude: list[str] | None = None) -> Relief | None:
