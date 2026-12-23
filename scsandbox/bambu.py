@@ -147,7 +147,15 @@ def project_settings(profiles: Profiles, printer: str, colors: list[str], nozzle
     variants = len(filament.get("filament_extruder_variant") or ["Direct Drive Standard"])
     extruders = max(1, len(machine.get("nozzle_diameter") or [1]))
     fid = filament.get("filament_id") or "GFA00"
+    ours = {
+        # painted models change filament all the time: without a tower the colors smear
+        "enable_prime_tower": "1" if n > 1 else "0",
+        # wings, bellies and barrels hang in the air, and opening a project puts its settings first
+        "enable_support": "1",
+    }
+    changed = ";".join(k for k, v in ours.items() if process.get(k) != v)
     out.update({
+        **ours,
         "name": "project_settings", "from": "project", "version": profiles.version,
         "printer_settings_id": machine_name, "print_settings_id": process_name,
         "filament_settings_id": [fil_name] * n, "filament_ids": [fid] * n,
@@ -155,13 +163,11 @@ def project_settings(profiles: Profiles, printer: str, colors: list[str], nozzle
         "filament_self_index": [str(i + 1) for i in range(n) for _ in range(variants)],
         "filament_map": ["1"] * n, "filament_map_mode": "Auto For Flush",
         "print_compatible_printers": [machine_name],
-        "inherits_group": [""] * (n + 2), "different_settings_to_system": [""] * (n + 2),
+        "inherits_group": [""] * (n + 2), "different_settings_to_system": [changed] + [""] * (n + 1),
         # purging between any two colors; Bambu Studio recalculates it when a color changes
         "flush_volumes_matrix": [("0" if i == j else str(_flush(colors[i], colors[j])))
                                  for _ in range(extruders) for i in range(n) for j in range(n)],
         "flush_volumes_vector": ["140"] * (2 * n), "flush_multiplier": ["1"] * extruders,
-        # painted models change filament all the time: without a tower the colors smear
-        "enable_prime_tower": "1" if n > 1 else "0",
     })
     return out
 

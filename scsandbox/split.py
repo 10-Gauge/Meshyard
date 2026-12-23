@@ -19,6 +19,7 @@ color through the cut, so nothing has to be split or repainted in the slicer.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from dataclasses import dataclass, field
@@ -46,14 +47,25 @@ _KINDS = [("pdc", re.compile(r"(?i)(^|_)pdc(_|$)|point_?defen[cs]e")),
 # pieces of a gun that some exports hang on the ship instead of on the gun
 _GUN_PART = re.compile(r"(?i)barrel|firing_?mech|power_?array|ventilation|_(bar|mec|pow|ven)(_|$)")
 _MOUNT = re.compile(r"(?i)^(hardpoint|helper|port|itemport|turret|hp)_")
+# the joint a turret turns on ("turret_yaw", "yaw_point"); a gun's gimbal on it has its own
+_YAW = re.compile(r"(?i)yaw")
+_GIMBAL = re.compile(r"(?i)gimbal")
+TURNING = ("turret", "pdc", "tool")
 
 FILAMENT_R = 0.875                 # a piece of 1.75 mm filament as a pin
 PIN_RADII = (4.0, 3.0, 2.5, 2.0)   # printed pins, largest that fits wins
 PIN_GAP = 0.15                     # play around a printed pin, each side
 FILAMENT_GAP = 0.13
 PIN_WALL = 1.0                     # least material around a pin hole
-JOINT_GAP = 0.15                   # play between an item and the hull around it
+THIN_NECK = 0.45                   # half the least width of a neck that is thickened to hold a pin
+JOINT_GAP = 0.2                    # play between an item and the hull around it
+CREVICE_MM = 1.5                   # the hull doesn't reach into gaps in an item under twice this
+SHALLOW_MM = 3.0                   # a recess under an item is a hole when it's deeper than this
+SHEET_MM = 1.2                     # what is left of an item under the cut is thicker than this
+GAP_MM = 4.0                       # how wide the space between an item and the hull gets, looking for its neck
 MIN_ITEM_MM = 6.0                  # items smaller than this stay on the hull
+MOST_COST = 0.8                    # a cut as bad as this (see _rate_cuts) isn't a neck: the item is part of the hull
+FAIR_COST = 0.4                    # and racks and gear, which print well enough in place, need a better one
 BED_MARGIN = 5.0                   # free rim around the plate (brim, skirt)
 MAX_PIECES = 60
 
@@ -136,6 +148,41 @@ def tag_items(scene, parts, kinds: dict | None = None) -> None:
         if best:
             m.metadata["item"] = best
     _adopt_loose(parts, parents)
+    for item in items_of(parts).values():
+        if item["kind"] in TURNING:
+            _find_turning(item, scene.graph, children)
+
+
+def _find_turning(item: dict, graph, children: dict) -> None:
+    """Mark the parts of a turret that turn with it, and where it turns: the outermost joint
+    the game named for it that carries most of the turret. Its z axis is the one it turns about."""
+    def below(node: str) -> set:
+        out, todo = set(), [node]
+        while todo:
+            n = todo.pop()
+            out.add(n)
+            todo += children.get(n, [])
+        return out
+    everything, todo = below(item["id"]), [item["id"]]
+    while todo:
+        found = [c for n in todo for c in children.get(n, [])]
+        for node in found:
+            if not _YAW.search(node):
+                continue
+            still = everything - below(node)
+            turns = [m for name, m in item["parts"] if name not in still]
+            if 2 * len(turns) >= len(item["parts"]):
+                for m in turns:
+                    m.metadata["joint"] = np.asarray(graph[node][0], float)
+                return
+        todo = [c for c in found if not _GIMBAL.search(c)]
+
+
+def move_joints(parts, matrix: np.ndarray) -> None:
+    """Keep the turning points with the parts when the model is turned and sized."""
+    for _, m in parts:
+        if "joint" in m.metadata:
+            m.metadata["joint"] = matrix @ m.metadata["joint"]
 
 
 def _adopt_loose(parts, parents) -> None:
@@ -249,6 +296,7 @@ class Pin:
     r: float
     up: float            # hole depth along +axis
     down: float          # and along -axis
+    boss: bool = False   # the neck is too thin for it and gets thicker around it
 
     @property
     def printed(self) -> bool:
@@ -304,26 +352,40 @@ class Joint:
     pin: Pin | None
     box: tuple                  # grid slices of the item's surroundings
     mask: np.ndarray            # the item's voxels above the plane, in that box
+    gap: np.ndarray             # filler around it that is open space on the real thing
+    left: np.ndarray            # voxels of its own above the plane that stay on the hull
     down: np.ndarray            # the item's side that prints on the plate
+    own: set                    # ids of the part meshes that come off
+    turns: bool = False         # its pin sits where the item turns, so it can point another way
+    cost: float = 0.0           # how far the cut is from a clean neck
 
 
-def _part_points(parts, lo, hi, step: float) -> np.ndarray:
-    """Points on the parts' surface inside a box, about a step apart."""
-    out = []
+def points_on(parts, lo, hi, step: float) -> np.ndarray:
+    """Points on the parts' surface inside a box, no more than a step apart."""
+    found = []
     for _, m in parts:
-        blo, bhi = m.bounds
-        if (blo > hi).any() or (bhi < lo).any():
-            continue
-        tri = np.asarray(m.triangles)
-        near = ((tri.min(axis=1) <= hi) & (tri.max(axis=1) >= lo)).all(axis=1)
-        if not near.any():
-            continue
-        tri = tri[near]
-        v, f = trimesh.remesh.subdivide_to_size(tri.reshape(-1, 3), np.arange(len(tri) * 3).reshape(-1, 3),
-                                                max_edge=step, max_iter=16)
-        p = np.vstack([v[np.unique(f)], v[f].mean(axis=1)])
-        out.append(p[((p >= lo) & (p <= hi)).all(axis=1)])
-    return np.vstack(out) if out else np.zeros((0, 3))
+        if (m.bounds[0] <= hi).all() and (m.bounds[1] >= lo).all():
+            tri = np.asarray(m.triangles, float)
+            found.append(tri[((tri.min(axis=1) <= hi) & (tri.max(axis=1) >= lo)).all(axis=1)])
+    tri = np.vstack(found) if found else np.zeros((0, 3, 3))
+    if not len(tri):
+        return np.zeros((0, 3))
+    # rows along each triangle's longest side, up to the corner across from it
+    side = np.linalg.norm(np.roll(tri, -1, axis=1) - tri, axis=2)
+    first = np.argmax(side, axis=1)
+    n = np.arange(len(tri))
+    a, b, c = tri[n, first], tri[n, (first + 1) % 3], tri[n, (first + 2) % 3]
+    long = side[n, first]
+    tall = np.linalg.norm(np.cross(b - a, c - a), axis=1) / np.maximum(long, 1e-9)
+    rows = np.ceil(tall / step).astype(int) + 1
+    of = np.repeat(n, rows)
+    up = (np.arange(len(of)) - np.repeat(np.cumsum(rows) - rows, rows)) / np.maximum(rows[of] - 1, 1)
+    start, end = a[of] + up[:, None] * (c - a)[of], b[of] + up[:, None] * (c - b)[of]
+    many = np.ceil(long[of] * (1 - up) / step).astype(int) + 1
+    row = np.repeat(np.arange(len(of)), many)
+    along = (np.arange(len(row)) - np.repeat(np.cumsum(many) - many, many)) / np.maximum(many[row] - 1, 1)
+    p = start[row] + along[:, None] * (end - start)[row]
+    return p[((p >= lo) & (p <= hi)).all(axis=1)]
 
 
 def _mark(points, origin, pitch: float, shape) -> np.ndarray:
@@ -335,13 +397,179 @@ def _mark(points, origin, pitch: float, shape) -> np.ndarray:
     return v
 
 
-def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray) -> tuple[Joint | None, str]:
+def _closed(v: np.ndarray, n: int) -> np.ndarray:
+    """A surface with its gaps of up to 2n cells closed, the way the whole model is filled."""
+    from scipy import ndimage
+    cross = ndimage.generate_binary_structure(3, 1)
+    big = ndimage.binary_dilation(np.pad(v, n, mode="edge"), cross, iterations=n)
+    return ndimage.binary_erosion(big, cross, iterations=n, border_value=1)[(slice(n, -n),) * 3] | v
+
+
+def _sides(v: np.ndarray, past=None) -> np.ndarray:
+    """On how many of its six sides each cell has something of v, however far off.
+    past(axis, low): the same for what lies beyond the array's ends."""
+    n = np.zeros(v.shape, np.int8)
+    for ax in range(3):
+        for low in (True, False):
+            w = np.logical_or.accumulate(v if low else np.flip(v, ax), axis=ax)
+            if past is not None:
+                w = w | np.expand_dims(past(ax, low), ax)
+            n += w if low else np.flip(w, ax)
+    return n
+
+
+@dataclass
+class _Near:
+    """The model around an item, on a grid that can be coarser than the print's."""
+    origin: np.ndarray
+    step: float
+    solid: np.ndarray
+    own: np.ndarray             # cells the item's surfaces run through
+    mine: np.ndarray            # nearer to those than to the rest's surfaces, or enclosed by them
+    within: np.ndarray          # the latter
+    apart: np.ndarray           # mm between item and hull here
+    outside: np.ndarray         # open air
+    alone: np.ndarray           # what the hull is without the item
+    walls: np.ndarray           # that and the item: solid, but not as filler between the two
+    pit: np.ndarray             # where the hull is open to one side at most
+
+    def heights(self, axis) -> np.ndarray:
+        x, y, z = [self.origin[i] + (np.arange(self.solid.shape[i]) + 0.5) * self.step for i in range(3)]
+        return axis[0] * x[:, None, None] + axis[1] * y[None, :, None] + axis[2] * z[None, None, :]
+
+    def gap(self, allowed=True) -> np.ndarray:
+        """The filler between item and hull that would be open air without the other."""
+        from scipy import ndimage
+        lab, n = ndimage.label((self.solid & ~self.walls & allowed) | self.outside)
+        reached = np.zeros(n + 1, bool)
+        reached[lab[self.outside]] = True
+        reached[0] = False
+        return reached[lab] & self.solid
+
+
+def _look_around(g, mine, parts, box, q: int) -> _Near:
+    from scipy import ndimage
+
+    from .printprep import SEAL_MM
+    step = g.pitch * q
+    origin = g.origin + np.array([s.start for s in box]) * g.pitch
+    solid = g.v[box][q // 2::q, q // 2::q, q // 2::q]
+    top = origin + np.array(solid.shape) * step
+    ids = {id(m) for _, m in mine}
+    own = _mark(points_on(mine, origin, top, step * 0.25), origin, step, solid.shape)
+    rest = _mark(points_on([(n, m) for n, m in parts if id(m) not in ids], origin, top, step * 0.25), origin, step, solid.shape)
+    d_own, d_rest = [ndimage.distance_transform_edt(~v).astype(np.float32) * step if v.any()
+                     else np.full(v.shape, 1e6, np.float32) for v in (own, rest)]
+    # only the outside counts as air, not pockets sealed inside the hull
+    lab, _ = ndimage.label(np.pad(~solid, 1, constant_values=True))
+    outside = lab[1:-1, 1:-1, 1:-1] == lab[0, 0, 0]
+    size = max(float(np.linalg.norm(np.max([m.bounds[1] for _, m in mine], axis=0) - np.min([m.bounds[0] for _, m in mine], axis=0))), step)
+
+    def past(ax, low):
+        cut = [slice(s.start + q // 2, s.stop, q) for s in box]
+        cut[ax] = slice(0, box[ax].start) if low else slice(box[ax].stop, None)
+        return g.v[tuple(cut)].any(axis=ax)
+    n = max(1, int(round(SEAL_MM / step)))
+    item, hull = _closed(own, n), _closed(rest, n)
+    around, within = _sides(hull, past), _sides(item) >= 5
+    nearer = d_own < d_rest
+    alone, item = hull | (around == 6), item & nearer | within
+    added = getattr(g, "added", None)
+    if added is not None:       # what was thickened belongs to one of them, but not a strut from one to the other
+        a = np.unpackbits(added[box[0], box[1]], axis=2, count=g.shape[2])[:, :, box[2]].astype(bool)
+        lab, k = ndimage.label(a[q // 2::q, q // 2::q, q // 2::q], structure=np.ones((3, 3, 3)))
+        if k:
+            share = ndimage.mean(nearer, lab, np.arange(k + 1))
+            alone |= (lab > 0) & (share < 0.2)[lab]
+            item |= (lab > 0) & (share > 0.8)[lab]
+    return _Near(origin, step, solid, own, (nearer & (d_own < 0.5 * size)) | within, within, d_own + d_rest, outside, alone,
+                 alone | item, around >= 5)
+
+
+class _View:
+    """The space around an item turned so that an axis points up. look(v) gives a grid array
+    as (across, across, height); lines are the positions along those three."""
+
+    def __init__(self, near: _Near, axis, cells: np.ndarray):
+        self.F = _frame(axis)
+        rim = max(6, int(math.ceil(3.5 / near.step)))
+        at = (near.origin + (np.argwhere(cells) + 0.5) * near.step) @ self.F
+        self.lines = [lo + np.arange(-rim, int(round((hi - lo) / near.step)) + rim + 1) * near.step
+                      for lo, hi in zip(at.min(axis=0), at.max(axis=0))]
+        self._at = np.zeros([len(x) for x in self.lines], np.int32)
+        self._in = np.ones(self._at.shape, bool)
+        for d, size in enumerate(near.solid.shape):
+            a, b, c = [x * self.F[d, i] for i, x in enumerate(self.lines)]
+            i = np.floor(((a[:, None, None] + b[None, :, None] - near.origin[d]) + c[None, None, :]) / near.step + 1e-6).astype(np.int32)
+            self._in &= (i >= 0) & (i < size)
+            self._at = self._at * size + i
+        self._at[~self._in] = 0
+
+    def look(self, v: np.ndarray) -> np.ndarray:
+        return v.ravel()[self._at] & self._in
+
+
+def _rate_cuts(t, s, e, step: float) -> dict[str, np.ndarray]:
+    """What a flat cut under each layer of an item does. t, s, e: the item's cells, all the
+    solid ones and the item's visible ones, as (across, across, height). The neck is where the
+    cut goes through little and frees the item: nothing of it stays behind, it touches
+    nothing above the cut, and nothing is in its way out. All but the last two in shares of
+    the item's visible surface."""
+    from scipy import ndimage
+
+    def count(v):
+        return v.sum(axis=(0, 1)).astype(float)
+
+    def up(a):                                              # everything from a layer up
+        return a[::-1].cumsum()[::-1]
+    h = s & ~t
+    whole = max(1.0, float(e.sum()))
+    side = count(t[1:] & h[:-1]) + count(t[:-1] & h[1:]) + count(t[:, 1:] & h[:, :-1]) + count(t[:, :-1] & h[:, 1:])
+    under = np.r_[0, count(t[:, :, 1:] & h[:, :, :-1])]
+    over = np.r_[count(t[:, :, :-1] & h[:, :, 1:]), 0]
+    inside = t.copy()
+    for ax in (0, 1):
+        for a, b in ((slice(1, None), slice(None, -1)), (slice(None, -1), slice(1, None))):
+            cut, by = [slice(None)] * 3, [slice(None)] * 3
+            cut[ax], by[ax] = a, b
+            inside[tuple(cut)] &= t[tuple(by)]
+    w = 2 * int(round(2.0 / step)) + 1
+    way = np.flip(np.logical_or.accumulate(np.flip(h, 2), axis=2), 2)
+    shade = count(np.flip(np.logical_or.accumulate(np.flip(t, 2), axis=2), 2))
+    return dict(lost=np.r_[0, np.cumsum(count(e))[:-1]] / whole,
+                through=np.r_[0, count(t[:, :, 1:] & s[:, :, :-1])] / whole,
+                touch=(up(side + over) + np.r_[up(under)[1:], 0]) / whole,
+                close=up(count(t & ~inside & ndimage.maximum_filter(h, size=(w, w, 1)))) / whole,
+                stuck=up(count(t & way)) / np.maximum(1, up(count(t))),
+                flat=count(t) / np.maximum(1, shade))
+
+
+def _what_comes_off(item: dict) -> tuple[list, np.ndarray | None]:
+    """The parts of an item that leave the hull, and the frame of the joint they turn on. Of a
+    turret only what turns comes off: its doors, rails and frames stay where they are."""
+    turning = [(n, m) for n, m in item["parts"] if "joint" in m.metadata]
+    if not turning:
+        return item["parts"], None
+    joint = turning[0][1].metadata["joint"]
+    return turning + [(n, m) for n, m in item["parts"] if "joint" not in m.metadata and _is_round(m, joint)], joint
+
+
+def _is_round(m, joint: np.ndarray) -> bool:
+    """Whether a part looks the same however far it's turned on a joint (a ring around it)."""
+    ang = np.arange(24) * math.pi / 12
+    across = (np.asarray(m.vertices) - joint[:3, 3]) @ _frame(joint[:3, 2])[:, :2]
+    reach = (across @ np.stack([np.cos(ang), np.sin(ang)])).max(axis=0)
+    return bool(reach.min() > 0 and reach.max() < 1.12 * reach.min())
+
+
+def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, way=None) -> tuple[Joint | None, str]:
     """Where and which way the item comes off the hull; (None, why) if it can't.
     axes: the ship's own directions in the grid; turn: the model file's directions to the
-    grid's (item["axes"] is in the file's)."""
+    grid's (item["axes"] is in the file's); way: try this direction only."""
     from scipy import ndimage
-    lo = np.min([m.bounds[0] for _, m in item["parts"]], axis=0)
-    hi = np.max([m.bounds[1] for _, m in item["parts"]], axis=0)
+    mine, joint = _what_comes_off(item)
+    lo = np.min([m.bounds[0] for _, m in mine], axis=0)
+    hi = np.max([m.bounds[1] for _, m in mine], axis=0)
     if float(np.max(hi - lo)) < MIN_ITEM_MM:
         return None, f"only {float(np.max(hi - lo)):.1f} mm at this size"
     p = g.pitch
@@ -349,107 +577,238 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray) -> tupl
     a = np.maximum(np.floor((lo - g.origin) / p).astype(int) - margin, 0)
     b = np.minimum(np.ceil((hi - g.origin) / p).astype(int) + margin, np.array(g.shape))
     box = tuple(slice(int(s), int(e)) for s, e in zip(a, b))
-    solid = g.v[box]
-    origin = g.origin + a * p
-    # work on a coarser copy: the joint's place needs no more than about 120 cells a side
-    q = max(1, int(math.ceil(max(solid.shape) / 160)))
-    step = p * q
-    shape = tuple(int(math.ceil(s / q)) for s in solid.shape)
-    small = solid[q // 2::q, q // 2::q, q // 2::q]
-    small = small[tuple(slice(0, n) for n in shape)]
-    shape = small.shape
-    mine = {id(m) for _, m in item["parts"]}
-    top = origin + np.array(shape) * step
-    own = _mark(_part_points(item["parts"], origin, top, step * 0.9), origin, step, shape)
-    rest = _mark(_part_points([(n, m) for n, m in parts if id(m) not in mine], origin, top, step * 0.9), origin, step, shape)
-    if not own.any():
+    # the cut's place is looked for on a copy of at most about 160 cells a side
+    q = max(1, int(math.ceil(max(b - a) / 160)))
+    near = _look_around(g, mine, parts, box, q)
+    gap = near.gap(near.apart <= GAP_MM)
+    solid = near.solid & ~gap
+    body = solid & near.mine
+    if body.sum() < 20:
         return None, "nothing of it shows"
-    d_own = ndimage.distance_transform_edt(~own)
-    d_rest = ndimage.distance_transform_edt(~rest) if rest.any() else np.full(shape, 1e6)
-    T = small & (d_own < d_rest) & (d_own * step < 0.5 * float(np.linalg.norm(hi - lo)))
-    if T.sum() < 20:
-        return None, "nothing of it shows"
-    cross = ndimage.generate_binary_structure(3, 1)
-    air = ~small
-    # only the outside counts, not pockets sealed inside the hull
-    lab, _ = ndimage.label(np.pad(air, 1, constant_values=True))
-    outside = lab[1:-1, 1:-1, 1:-1] == lab[0, 0, 0]
-    shell = T & ndimage.binary_dilation(outside, structure=cross)
+    shell = body & ndimage.binary_dilation(near.outside | gap, structure=ndimage.generate_binary_structure(3, 1))
     if shell.sum() < 12:
         return None, "it sits inside the hull"
 
-    cands = []
+    cands = [(s * joint[:3, 2] / np.linalg.norm(joint[:3, 2]), 0.0) for s in (1, -1)] if joint is not None else []
+    general = []
     for A in (turn @ item["axes"], axes):
         for col in (2, 1, 0):
             for s in (1, -1):
                 v = s * A[:, col]
-                if not any(v @ c > 0.97 for c, _ in cands):
-                    cands.append((v, 0.06 if col == 2 and A is not axes else 0.0))
-    idx = np.argwhere(T)
-    center = origin + (idx.mean(axis=0) + 0.5) * step
-    half = float(np.linalg.norm((idx.max(axis=0) - idx.min(axis=0) + 1) * step)) / 2 + 6 * step
-    n = int(math.ceil(2 * half / step))
+                if not any(v @ c > 0.97 for c, _ in cands + general):
+                    general.append((v, 0.06 if col == 2 and A is not axes else 0.0))
     best, seats = None, False
-    line = (np.arange(n) + 0.5) * step - n * step / 2
-    for axis, bonus in cands:
-        F = _frame(axis)
-        at, ok = np.zeros((n, n, n), np.int32), np.ones((n, n, n), bool)
-        for d in range(3):
-            c = ((center - origin)[d] + line * F[d, 0])[:, None, None] + (line * F[d, 1])[None, :, None]
-            c = np.floor((c + (line * F[d, 2])[None, None, :]) / step).astype(np.int32)
-            ok &= (c >= 0) & (c < shape[d])
-            at = at * shape[d] + c
-        at[~ok] = 0
-        look = lambda v: v.ravel()[at] & ok  # noqa: E731
-        t, s_, e = look(T), look(small), look(shell)
-        hull = s_ & ~t
-        over = np.flip(np.logical_or.accumulate(np.flip(hull, 2), axis=2), 2)   # hull above, in the way out
-        stuck = np.cumsum((t & over).sum(axis=(0, 1))[::-1])[::-1]
-        total = np.cumsum(t.sum(axis=(0, 1))[::-1])[::-1]
-        shown = np.cumsum(e.sum(axis=(0, 1))[::-1])[::-1] / max(1, e.sum())
-        need_up, need_down = max(1, int(round(2.6 / step))), max(1, int(round(2.6 / step)))
-        ways = []
-        for k in range(need_down, n - need_up):
-            if total[k] == 0 or shown[k] < 0.55:
-                break
-            blocked = stuck[k] / total[k]
-            if blocked > 0.35:
-                continue
-            seat = t[:, :, k:k + need_up].all(axis=2) & s_[:, :, k - need_down:k].all(axis=2)
-            if not seat.any():
-                continue
-            room = float(ndimage.distance_transform_edt(np.pad(seat, 1)).max()) * step
-            ways.append((shown[k] - 0.8 * blocked + 0.2 * min(1.0, room / 3.5) + bonus, k, seat))
-        # the best cut that also has room for a pin
-        for score, k, seat in sorted(ways, key=lambda w: -w[0]):
-            seats = True
-            if best is not None and score <= best[0] + 1e-9:
-                break
-            offset = float(axis @ center + line[k] - step / 2)
-            pin = _seat_pin(seat, t, s_, k, step, line, center, F, axis, offset)
-            if pin is not None:
-                best = (score, axis, offset, pin, _best_side(t[:, :, k:], F))
-                break
+    for tries in (cands, general) if way is None else ([(way, 0.0)],):
+        for axis, bonus in tries:
+            found, any_seat = _best_cut(near, body, solid, shell, axis, joint, bonus)
+            seats |= any_seat
+            if found is not None and (best is None or found[0] < best[0]):
+                best = found
+        if best is not None:
+            break
     if best is None:
         return None, "too thin at its base for a pin" if seats else "it is built into the hull"
-    _, axis, offset, pin, down = best
-    # the item's own voxels, at full resolution
-    big = np.repeat(np.repeat(np.repeat(T, q, 0), q, 1), q, 2) if q > 1 else T
-    full = np.zeros(solid.shape, bool)
-    e = [min(x, y) for x, y in zip(solid.shape, big.shape)]
-    full[:e[0], :e[1], :e[2]] = big[:e[0], :e[1], :e[2]]
-    full &= solid
-    x, y, z = [origin[i] + (np.arange(solid.shape[i]) + 0.5) * p for i in range(3)]
-    height = axis[0] * x[:, None, None] + axis[1] * y[None, :, None] + axis[2] * z[None, None, :]
-    full &= height >= offset
+    cost, axis, offset, pin, turns, down = best
+    if cost > FAIR_COST and item["kind"] in ("rack", "gear"):
+        return None, "there is no clean place to cut it off"
+    offset = _under_its_belly(near, mine, axis, offset, p)
+    pin.at = pin.at + axis * (offset - axis @ pin.at)
+    fine = max(1, int(math.ceil((float(np.prod(b - a)) / 16e6) ** (1 / 3))))
+    if fine != q:
+        near = _look_around(g, mine, parts, box, fine)
+    mask, gap, left = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin)]
+    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost), ""
+
+
+def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float):
+    """The best flat cut across an axis: (cost, axis, offset, pin, whether the pin sits on the
+    joint, the side to print on), or None; and whether there was any seat for a pin at all."""
+    from scipy import ndimage
+    step = near.step
+    view = _View(near, axis, body)
+    t, s, e = view.look(body), view.look(solid), view.look(shell)
+    c = _rate_cuts(t, s, e, step)
+    cost = 0.7 * c["lost"] + c["through"] + 0.5 * c["touch"] + 0.3 * c["close"] + 0.8 * c["stuck"] - 0.25 * c["flat"] - bonus
+    spot = None
+    if joint is not None:
+        spot = tuple(int(round((x - line[0]) / step)) for x, line in zip(joint[:3, 3] @ view.F[:, :2], view.lines))
+        spot = spot if all(0 <= i < n for i, n in zip(spot, t.shape)) else None
+    need = max(1, int(round(2.6 / step)))
+    ways = []
+    for k in range(need, t.shape[2] - need):
+        if c["lost"][k] > 0.45 or c["stuck"][k] > 0.35 or cost[k] > MOST_COST:
+            continue
+        seat = t[:, :, k:k + need].all(axis=2) & s[:, :, k - need:k].all(axis=2)
+        if not seat.any():
+            continue
+        room = ndimage.distance_transform_edt(np.pad(seat, 1))[1:-1, 1:-1] * step
+        middle = spot is not None and room[spot] >= FILAMENT_R + 0.6
+        ways.append((cost[k] - 0.2 * min(1.0, (room[spot] if middle else room.max()) / 3.5)
+                     + (0.1 if joint is not None and not middle else 0.0)
+                     + (0.03 if room.max() < FILAMENT_R + 0.6 else 0.0), k, room, middle))
+    # the best cut that also has room for a pin; a thin wing gets a shallow one if it must
+    corners = np.ones((3, 3, 3))
+    rooms: dict[int, np.ndarray] = {}
+    for least in (1.6, 1.2):
+        for rank, k, room, middle in sorted(ways, key=lambda w: w[:2]):
+            if k not in rooms:
+                # in the item itself, not in a bit of it that hangs on nothing but the hull
+                lab, n = ndimage.label(t[:, :, k:], structure=corners)
+                if n > 1:
+                    whole = lab == 1 + int(np.argmax(np.bincount(lab.ravel())[1:]))
+                    room = np.where(whole[:, :, 0] & (whole.sum() >= 0.8 * (lab > 0).sum()), room, 0.0)
+                # and on the hull, not on an end of the item that nothing else holds
+                rest = s.copy()
+                rest[:, :, k:] &= ~t[:, :, k:]
+                lab, n = ndimage.label(rest)
+                if n > 1:
+                    hull = 1 + int(np.argmax(np.bincount(lab[rest & ~t], minlength=n + 1)[1:]))
+                    room = np.where(lab[:, :, k - 1] == hull, room, 0.0)
+                rooms[k] = room
+            offset = float(view.lines[2][k] - step / 2)
+            for at in ((joint[:3, 3], None) if middle else (None,)):
+                pin = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, least)
+                if pin is not None:
+                    # another direction beats one that doesn't free a good part of the item
+                    rank += 1.5 * max(0.0, float(c["lost"][k] + c["touch"][k]) - 0.1)
+                    return (rank, axis, offset, pin, at is not None, _best_side(t[:, :, k:], view.F)), True
+    return None, bool(ways)
+
+
+def _under_its_belly(near: _Near, mine, axis, offset: float, pitch: float) -> float:
+    """The cut moved to the item's flat underside when that is about where it is: the item
+    then prints on it without support, and none of its neck is left hanging."""
+    from .printprep import SKIN_MM
+    found = []
+    skin = max(SKIN_MM, 0.9 * pitch)        # how far out the print's surface lies
+    for _, m in mine:
+        tri = np.asarray(m.triangles)
+        h = tri @ axis - skin
+        on = (np.ptp(h, axis=1) < 0.05) & (np.abs(h[:, 0] - offset) < 1.6 * near.step)
+        if on.any():
+            found.append(np.column_stack([tri[on].mean(axis=1), h[on].mean(axis=1), np.asarray(m.area_faces)[on]]))
+    if not found:
+        return offset
+    found = np.vstack(found)
+    # only what faces open space below counts
+    open_ = near.outside | near.gap(near.apart <= GAP_MM)
+    free = np.zeros(len(found), bool)
+    for d in (1.0, 1.6):
+        i = np.floor((found[:, :3] - axis * d * near.step - near.origin) / near.step).astype(int)
+        ok = ((i >= 0) & (i < np.array(open_.shape))).all(axis=1)
+        i[~ok] = 0
+        free |= ok & open_[i[:, 0], i[:, 1], i[:, 2]]
+    area = np.histogram(found[free, 3], bins=np.arange(offset - 2 * near.step, offset + 2 * near.step, 0.05), weights=found[free, 4])
+    if area[0].sum() < 4.0:
+        return offset
+    return float(area[1][int(np.argmax(area[0]))]) + 0.075
+
+
+def _as_fine(v: np.ndarray, q: int, solid: np.ndarray) -> np.ndarray:
+    """A coarse mask on the print's own grid."""
+    if q > 1:
+        v = np.repeat(np.repeat(np.repeat(v, q, 0), q, 1), q, 2)
+        v = np.pad(v, [(0, max(0, n - m)) for n, m in zip(solid.shape, v.shape)], mode="edge")
+        v = v[tuple(slice(0, n) for n in solid.shape)]
+    return v & solid
+
+
+def _take_off(near: _Near, axis, offset: float, pin: Pin) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(the item's cells above the cut, the filler around it that goes, what stays of the item)."""
+    from scipy import ndimage
+    p = near.step
+    h = near.heights(axis)
+    x, y, z = [near.origin[i] + (np.arange(near.solid.shape[i]) + 0.5) * p - pin.at[i] for i in range(3)]
+    core = x[:, None, None] ** 2 + y[None, :, None] ** 2 + z[None, None, :] ** 2 - (h - offset) ** 2 < (pin.r + PIN_WALL) ** 2
+    # the item's own surface cells count by the surface in them, not by their middle
+    above = h >= offset - np.where(near.own, 0.5 * p, 0.0)
+    # a hole in the deck under the item stays filled, or the hull would be open. In a shallow
+    # recess the deck itself shows again
+    shallow = _passes(near.alone & (h > offset - SHALLOW_MM), axis, SHALLOW_MM / p)
+    gap = near.gap((above | ~near.pit | shallow) & ~core)
+    lab, _ = ndimage.label(near.gap(~core) & ~gap)      # not in slivers, where a recess is just deep enough
+    gap |= ((np.bincount(lab.ravel()) * p ** 3 < 10.0)[lab] & (lab > 0))
+    solid = near.solid & ~gap
+    item = solid & above & near.mine
     # scraps cut off from the item stay with the hull
-    lab, count = ndimage.label(full, structure=np.ones((3, 3, 3)))
+    lab, count = ndimage.label(item, structure=np.ones((3, 3, 3)))
     if count > 1:
         sizes = np.bincount(lab.ravel())
         sizes[0] = 0
-        full = np.isin(lab, np.nonzero(sizes >= 0.02 * sizes.max())[0])
-    full = _whole_item(full, solid, height >= offset, p)
-    return Joint(item, axis, offset, pin, box, full, down), ""
+        item = (sizes >= 0.02 * sizes.max())[lab] & (lab > 0)
+    whole, taken = _whole_item(item, solid, above, near.alone, p)
+    # over its own foot the item has its way, so the seat is flat; around it the hull's body
+    # keeps its shape, and what the item has inside it goes
+    lab, _ = ndimage.label(whole & (h < offset + 1.2 * p), structure=np.ones((3, 3, 3)))
+    foot = np.isin(lab, np.unique(lab[core & (lab > 0)])) & (lab > 0)
+    hull = near.alone & ~taken & ~_passes(foot, axis, float(np.ptp(h)) / p)
+    lab, count = ndimage.label(_sturdy(hull, 0.9 / p))
+    body = lab > 0
+    if count:
+        body &= (ndimage.mean(whole, lab, np.arange(count + 1)) < 0.5)[lab]
+    firm = hull & ndimage.binary_dilation(body, structure=np.ones((3, 3, 3)))
+    item = _free_to_leave(whole, solid, firm, axis, travel(pin), core, p)
+    # nor does the lowest millimeter of an underside just under the cut stay, as a loose sheet
+    air = near.outside | gap
+    under = solid & ~above & near.mine & ~near.alone & ~core
+    sheet = under & _passes(air, axis, SHEET_MM / p) & _passes(item, -axis, SHEET_MM / p)
+    lab, n = ndimage.label(sheet)
+    if n:                       # but a slit in the seat stays shut
+        ids = np.arange(1, n + 1)
+        air, body = [ndimage.sum(_touching(v), lab, ids) for v in (air, solid & ~above & ~sheet)]
+        loose = (body == 0) | (air > body) & (np.bincount(lab.ravel())[1:] * p ** 3 > 2.0)
+        gap |= np.isin(lab, ids[loose])
+    return item, gap, solid & above & near.mine & ~item & ~near.alone
+
+
+def travel(pin: Pin) -> float:
+    """How far a piece has to move straight along its pin before it's free of it."""
+    return max(pin.up, pin.down) + 0.5
+
+
+def _swept(v: np.ndarray, way: np.ndarray, far: float) -> np.ndarray:
+    """The lowest value of a field along the way behind each cell: what a shape (negative
+    inside) passes over when it moves `far` cells along `way`."""
+    from scipy import ndimage
+    done, step = 0.0, 0.7
+    while done < far:
+        step = min(step, far - done)
+        v = np.minimum(v, ndimage.shift(v, way * step, order=1, mode="nearest"))
+        done += step
+        step = done
+    return v
+
+
+def _passes(cells: np.ndarray, way: np.ndarray, far: float) -> np.ndarray:
+    """All the cells these are in or pass when they move `far` cells along `way`."""
+    return _swept(np.where(cells, np.float32(-1), np.float32(1)), way, far) < 0
+
+
+def _free_to_leave(item: np.ndarray, solid: np.ndarray, firm: np.ndarray, axis: np.ndarray, far: float, core: np.ndarray,
+                   pitch: float) -> np.ndarray:
+    """The item without what is inside the hull's own shape (firm) or tucks in under the hull:
+    it couldn't go in or out past it. Those bits stay on the hull, where they are hardly seen,
+    unless the item would fall apart."""
+    from scipy import ndimage
+    in_way = _passes((solid & ~item) | firm, -axis, far / pitch)
+    lab, n = ndimage.label(item & in_way & ~core, structure=np.ones((3, 3, 3)))
+    if not n:
+        return item
+    sizes = np.bincount(lab.ravel())
+    total = int(item.sum())
+    for k in np.argsort(-sizes[1:]) + 1:
+        if sizes[k] > 0.15 * total:
+            continue
+        left = item & (lab != k)
+        parts, m = ndimage.label(left)
+        if m > 1:
+            c = np.bincount(parts.ravel())
+            c[0] = 0
+            if c.max() < 0.97 * left.sum():
+                continue                    # a barrel would lose its gun: the hull gives way there
+            left = parts == int(np.argmax(c))
+        item = left
+    return item
 
 
 def _sturdy(v: np.ndarray, r: float) -> np.ndarray:
@@ -463,51 +822,67 @@ def _sturdy(v: np.ndarray, r: float) -> np.ndarray:
     return (ndimage.distance_transform_edt(~core) <= k)[(slice(k, -k),) * 3] & v
 
 
-def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, pitch: float) -> np.ndarray:
-    """The item with the bits of hull that reach into it. Frames, ladders and seats inside a
-    turret belong to the ship, so by distance alone they'd stay behind as spikes in the
-    opening, and the line between the two would be as ragged as those parts are. Above the
-    cut, hull that touches the item more than the open air goes with it, and the line is evened out."""
+def _touching(v: np.ndarray) -> np.ndarray:
+    """How many of the six cells next to each one are in v."""
     from scipy import ndimage
     cross = ndimage.generate_binary_structure(3, 1).astype(np.float32)
     cross[1, 1, 1] = 0
-    near = lambda v: ndimage.convolve(v.astype(np.float32), cross, mode="constant")  # noqa: E731
-    air = near(~solid)
+    return ndimage.convolve(v.astype(np.float32), cross, mode="constant")
+
+
+def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, alone: np.ndarray,
+                pitch: float) -> tuple[np.ndarray, np.ndarray]:
+    """The item with the bits of hull that reach into it, and those bits. Frames, ladders and
+    seats inside a turret belong to the ship, so by distance alone they'd stay behind as spikes
+    in the opening, and the line between the two would be as ragged as those parts are. Above
+    the cut, hull that touches the item more than the open air goes with it, and the line is
+    evened out where it isn't the hull's own surface."""
+    from scipy import ndimage
+    air, whole = _touching(~solid), item
     for thin in (False, True):          # what stands free inside it, then what hangs on the rim
-        hull = solid & ~item
+        hull = solid & ~whole
         lab, n = ndimage.label(hull & above & ~_sturdy(hull, 0.9 / pitch) if thin else hull & above)
         if n:
             ids = np.arange(1, n + 1)
-            item = item | np.isin(lab, ids[ndimage.sum(near(item), lab, ids) > ndimage.sum(air, lab, ids)])
+            whole = whole | np.isin(lab, ids[ndimage.sum(_touching(whole), lab, ids) > ndimage.sum(air, lab, ids)])
     # even out the line: each cell near it goes to whichever has more of the space around it
     s = 0.8 / pitch
-    mine = ndimage.gaussian_filter(item.astype(np.float32), s)
-    theirs = ndimage.gaussian_filter((solid & ~item).astype(np.float32), s)
-    return item | (solid & above & (mine > theirs))
+    mine = ndimage.gaussian_filter(whole.astype(np.float32), s)
+    theirs = ndimage.gaussian_filter((solid & ~whole).astype(np.float32), s)
+    return whole | (solid & above & ~alone & (mine > theirs)), whole & ~item
 
 
-def _seat_pin(seat, t, s_, k: int, step: float, line, center, F, axis, offset: float) -> Pin | None:
-    from scipy import ndimage
-    room = ndimage.distance_transform_edt(np.pad(seat, 1))[1:-1, 1:-1] * step
-    for r in (*PIN_RADII, FILAMENT_R):
-        wall = PIN_WALL if r > FILAMENT_R else 0.6
-        ok = room >= r + wall
-        if not ok.any():
-            continue
-        # the roomiest spot, near the middle of the seat
-        c = np.argwhere(seat).mean(axis=0)
-        ij = np.argwhere(ok)
-        i, j = ij[np.argmax(room[ok] - 0.1 * step * np.linalg.norm(ij - c, axis=1))]
-        rr = max(1, int(math.ceil(r / step)))
-        win = (slice(max(0, i - rr), i + rr + 1), slice(max(0, j - rr), j + rr + 1))
-        up_run = _run(t[win][:, :, k:].all(axis=(0, 1)))
-        down_run = _run(np.flip(s_[win][:, :, :k].all(axis=(0, 1))))
+def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float, at, spot, least: float) -> Pin | None:
+    """The thickest pin that fits a seat and goes in at least that deep (mm): on the joint when
+    `at` is given, else in the roomiest spot near the middle of the seat. A neck too thin for
+    a bit of filament is thickened around it."""
+    across = np.arange(-20, 21) * step
+    for r, boss in (*((r, False) for r in (*PIN_RADII, FILAMENT_R)), (FILAMENT_R, True)):
+        ok = room >= (THIN_NECK if boss else r + (PIN_WALL if r > FILAMENT_R else 0.6))
+        if at is not None:
+            if not ok[spot]:
+                continue
+            i, j = spot
+        else:
+            if not ok.any():
+                continue
+            ij = np.argwhere(ok)
+            i, j = ij[np.argmax(room[ok] - 0.1 * step * np.linalg.norm(ij - np.argwhere(room > 0).mean(axis=0), axis=1))]
+
+        def column(v, reach):           # the layers of v that are whole this far around the pin
+            u, w = np.nonzero(across[:, None] ** 2 + across[None, :] ** 2 <= reach * reach)
+            u, w = u + i - 20, w + j - 20
+            if u.min() < 0 or w.min() < 0 or u.max() >= v.shape[0] or w.max() >= v.shape[1]:
+                return np.zeros(v.shape[2], bool)
+            return v[u, w].all(axis=0)
+        up_run = _run(column(t, max(0.0, THIN_NECK - step) if boss else r)[k:])
+        down_run = _run(np.flip(column(s, r)[:k]))
         most = min(9.0, max(4.5, 3 * r))
         up, down = min(most, up_run * step - 0.8), min(most, down_run * step - 0.8)
-        if up < max(1.6, r) or down < max(1.6, r):
+        if min(up, down) < (max(least, r) if r > FILAMENT_R else least):
             continue
-        at = center + line[i] * F[:, 0] + line[j] * F[:, 1]
-        return Pin(at + axis * (offset - axis @ at), axis, r, up, down)
+        c = np.asarray(at, float) if at is not None else view.F[:, 0] * view.lines[0][i] + view.F[:, 1] * view.lines[1][j]
+        return Pin(c + axis * (offset - axis @ c), axis, r, up, down, boss)
     return None
 
 
@@ -538,36 +913,6 @@ def _best_side(t: np.ndarray, F: np.ndarray) -> np.ndarray:
             if best is None or cost < best[0]:
                 best = (cost, -sign * F[:, ax])
     return best[1]
-
-
-def _cutters(g, j: Joint):
-    """Two closed shapes around an item: one that keeps it, one (a little larger) that
-    makes its place in the hull."""
-    from manifold3d import Manifold
-    from scipy import ndimage
-    from skimage.measure import marching_cubes
-    p = g.pitch
-    pad = int(math.ceil(1.6 / p)) + 2
-    item = np.pad(j.mask, pad)
-    hull = np.pad(g.v[j.box] & ~j.mask, pad)
-    d_item = ndimage.distance_transform_edt(~item).astype(np.float32) * p
-    d_hull = ndimage.distance_transform_edt(~hull).astype(np.float32) * p
-    origin = g.origin + (np.array([s.start for s in j.box]) - pad) * p
-    x, y, z = [origin[i] + (np.arange(item.shape[i]) + 0.5) * p for i in range(3)]
-    plane = (j.offset - (j.axis[0] * x[:, None, None] + j.axis[1] * y[None, :, None]
-                         + j.axis[2] * z[None, None, :])).astype(np.float32)
-    reach = max(1.0, 2.5 * p)
-    # halfway between the two, without the steps of the grid
-    halfway = ndimage.gaussian_filter(np.clip(d_item - d_hull, -2.0, 2.0), 0.6 / p)
-    out = []
-    for gap in (0.0, JOINT_GAP):
-        f = np.maximum.reduce([d_item - (reach + gap), halfway - 2 * gap, plane])
-        f[[0, -1]] = f[:, [0, -1]] = f[:, :, [0, -1]] = reach
-        f[np.abs(f) < 0.02 * p] = 0.02 * p          # a corner right on the surface pinches it
-        v, faces, _, _ = marching_cubes(f, level=0.0)
-        m = _solid(v.astype(float) * p + origin + p / 2, faces)
-        out.append(m if not m.is_empty() else Manifold())
-    return out
 
 
 # --- cutting the hull to fit ----------------------------------------------------
@@ -985,14 +1330,12 @@ class Plan:
     kept: list[tuple[str, str]] = field(default_factory=list)   # (label, why it stays on)
     cuts: Cuts | None = None
 
-    def hull_grid(self, g):
-        """The grid without the items that come off."""
-        import copy
-        h = copy.copy(g)
-        h.v = g.v.copy()
+    def hull(self, g) -> np.ndarray:
+        """The model's voxels without the items that come off and the filler around them."""
+        v = g.v.copy()
         for j in self.joints + self.dropped:
-            h.v[j.box] &= ~j.mask
-        return h
+            v[j.box] &= ~(j.mask | j.gap)
+        return v
 
     @property
     def pins(self) -> list[Pin]:
@@ -1004,13 +1347,14 @@ SCRAP_SHARE = 0.0005
 
 
 def _tidy_scraps(plan: Plan, g) -> None:
-    """Bits of the hull that only hung on an item (a cable, a cover) would float free once it
-    is off. They go with the item when they lie on its side of the cut; crumbs are dropped."""
+    """Bits that only hung on an item (a cable, a cover, the lowest edge of a turret) would
+    float free once it is off. They go with the item when they lie on its side of the cut,
+    and are dropped otherwise, as are crumbs."""
     from scipy import ndimage
     joints = plan.joints + plan.dropped
     if not joints:
         return
-    labels, n = ndimage.label(plan.hull_grid(g).v)
+    labels, n = ndimage.label(plan.hull(g))
     if n < 2:
         return
     sizes = np.bincount(labels.ravel())
@@ -1040,14 +1384,16 @@ def _tidy_scraps(plan: Plan, g) -> None:
             j = best[1]
             out = (g.origin + (at + [s.start for s in wide] + np.array(0.5)) * g.pitch) @ j.axis >= j.offset
             if out.mean() > 0.8:
-                box2 = tuple(slice(min(a.start, b.start), max(a.stop, b.stop)) for a, b in zip(wide, j.box))
-                mask = np.zeros([s.stop - s.start for s in box2], bool)
-                mask[tuple(slice(a.start - b.start, a.stop - b.start) for a, b in zip(j.box, box2))] = j.mask
-                x = at[out] + [a.start - b.start for a, b in zip(wide, box2)]
+                box = tuple(slice(min(a.start, b.start), max(a.stop, b.stop)) for a, b in zip(wide, j.box))
+                here = tuple(slice(a.start - b.start, a.stop - b.start) for a, b in zip(j.box, box))
+                mask, gap, left = np.zeros((3, *[s.stop - s.start for s in box]), bool)
+                mask[here], gap[here], left[here] = j.mask, j.gap, j.left
+                x = at[out] + [a.start - b.start for a, b in zip(wide, box)]
                 mask[x[:, 0], x[:, 1], x[:, 2]] = True
-                j.box, j.mask = box2, mask
+                j.box, j.mask, j.gap, j.left = box, mask, gap & ~mask, left & ~mask
                 continue
-        if sizes[lab] < SCRAP_SHARE * sizes[main]:
+        # an edge under the cut that is on nothing but the item, or a crumb
+        if sizes[lab] < max(SCRAP_SHARE * sizes[main], 0.1 * best[1].mask.sum() if best is not None else 0):
             g.v[wide] &= ~bit
 
 
@@ -1067,12 +1413,36 @@ def _twin(item: dict, items: list[dict], axes: np.ndarray) -> dict | None:
     return None
 
 
+def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.ndarray) -> bool:
+    """Make the two of a pair come off the same way, the one that suits both of them best;
+    False when there is none."""
+    def mirrored(v):
+        return v - 2 * (v @ axes[:, 1]) * axes[:, 1]
+    a, b = [found[i["id"]][0] for i in pair]
+    if mirrored(a.axis) @ b.axis > 0.97:
+        return True
+    one, other = [find_joint(g, parts, i, axes, turn, way=mirrored(j.axis))[0] for i, j in ((pair[0], b), (pair[1], a))]
+    ways = [w for w in ((one, b), (a, other)) if None not in w]
+    if ways:
+        for i, j in zip(pair, min(ways, key=lambda w: w[0].cost + w[1].cost)):
+            found[i["id"]] = j, ""
+    return bool(ways)
+
+
 def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
     """Decide where each item that should come off leaves the hull."""
     plan = Plan(opts, ship_axes(opts))
     turn = plan.axes @ file_turn
     items = [i for i in items_of(parts).values() if choice(i, opts) != "keep"]
     found = {i["id"]: find_joint(g, parts, i, plan.axes, turn) for i in items}
+    for item in items:
+        twin = _twin(item, items, plan.axes)
+        if twin is None or items.index(twin) < items.index(item) or not (found[item["id"]][0] and found[twin["id"]][0]):
+            continue
+        if not _same_way(g, parts, [item, twin], found, plan.axes, turn) and item["kind"] in ("rack", "gear"):
+            for i in (item, twin):
+                if opts.item_choices.get(i["id"], "auto") == "auto":
+                    found[i["id"]] = None, "it can't come off the same way on both sides"
     for item in items:
         c, (j, why) = choice(item, opts), found[item["id"]]
         # racks and gear come in pairs: when one side can't come off, neither does the other
@@ -1092,12 +1462,11 @@ def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
     return plan
 
 
-def add_cuts(plan: Plan, g, posts, tower: float, log=print) -> None:
-    """Cut the hull to fit the printer, away from the stand's posts [(x, y, z, r, depth)]
-    and the items' pins."""
+def add_cuts(plan: Plan, hull, posts, tower: float, log=print) -> None:
+    """Cut the hull (its grid, without the items) to fit the printer, away from the stand's
+    posts [(x, y, z, r, depth)] and the items' pins."""
     if not plan.opts.fit_printer:
         return
-    hull = plan.hull_grid(g)
     keep = [(np.array([x, y, z + d / 2]), max(r, d / 2) + 3.0) for x, y, z, r, d in posts]
     keep += [(j.pin.at, max(j.pin.r + 2, j.pin.down) + 2.0) for j in plan.joints]
     plan.cuts = plan_cuts(hull, plan.opts, plan.axes, keep, tower, log)
@@ -1124,29 +1493,230 @@ def solid_around_pins(plan: Plan, g, wall_mm: float) -> np.ndarray:
     return keep
 
 
-def cut_pieces(plan: Plan, g, mesh: trimesh.Trimesh, labels: np.ndarray | None, log=print) -> list[Piece]:
-    """Cut the finished (painted) model along the plan. Pieces stay where they are in the
+# --- a surface for each piece -------------------------------------------------------
+
+@dataclass
+class Shape:
+    """What gets a surface and paint of its own: the hull, or an item that comes off it. Made
+    from the whole model and cut afterwards, the hull under a turret would be the filler
+    between the two, and the turret would only fit the way it sat."""
+    grid: object
+    joint: Joint | None = None                      # the item's; None: the hull
+    cells: np.ndarray | None = None                 # the item's own, on its grid
+    off: list = field(default_factory=list)         # hull: the shapes of what comes off
+    past: np.ndarray | None = None      # cells over the flat cut, so its face comes out whole: they're cut off again
+
+    def takes(self, part, points: np.ndarray) -> np.ndarray:
+        """Which of these points on a part's surface belong to it."""
+        if self.joint is None:
+            out = np.ones(len(points), bool)
+            for item in self.off:
+                j, g = item.joint, item.grid
+                out &= ~_in_cells(item.cells, g.origin, g.pitch, points)
+                if id(part) in j.own:
+                    out &= (points @ j.axis < j.offset) | _in_cells(j.left, item.corner, g.pitch, points)
+            return out
+        out = _in_cells(self.cells, self.grid.origin, self.grid.pitch, points)
+        if id(part) in self.joint.own:          # the neck goes on under the cut
+            out |= points @ self.joint.axis < self.joint.offset
+        return out
+
+    @property
+    def corner(self) -> np.ndarray:
+        """The first corner of the joint's box."""
+        return self.grid.origin + (np.array(self.cells.shape) - self.joint.mask.shape) / 2 * self.grid.pitch
+
+
+def _in_cells(mask: np.ndarray, corner, pitch: float, points: np.ndarray) -> np.ndarray:
+    i = np.floor((points - corner) / pitch).astype(np.int64)
+    ok = ((i >= 0) & (i < np.array(mask.shape))).all(axis=1)
+    out = np.zeros(len(points), bool)
+    i = i[ok]
+    out[ok] = mask[i[:, 0], i[:, 1], i[:, 2]]
+    return out
+
+
+PAST = 4        # how many cells a shape goes on past its flat cut
+
+
+def shapes(plan: Plan, g) -> list[Shape]:
+    """The hull and the plan's items, each on a grid of its own (the hull on all of g)."""
+    from .printprep import JOIN_GAP_MM, JOIN_GAP_SHARE, connect_pieces
+    joints = plan.joints + plan.dropped
+    if not joints:
+        return [Shape(g)]
+
+    def join(grid):             # what only the filler held gets a strut again
+        connect_pieces(grid, plan.opts.min_feature_mm, max(JOIN_GAP_MM, JOIN_GAP_SHARE * plan.opts.size_mm), lambda *_: None)
+    hull = copy.copy(g)
+    hull.v = plan.hull(g)
+    join(hull)
+    out = [Shape(hull)]
+    over = []
+    rods, posts = list(g.add_local), []
+    pad = PAST + 2
+    for j in joints:
+        first = np.array([s.start for s in j.box])
+        part = copy.copy(g)
+        cells = np.pad(j.mask, pad)
+        part.v = cells.copy()
+        part.shape = part.v.shape
+        part.origin = g.origin + (first - pad) * g.pitch
+        part.add_sdf, part.cut_sdf = [], []
+        # an exact rod goes with whatever its middle is in
+        middle = [_in_cells(j.mask, g.origin + first * g.pitch, g.pitch, (np.asarray(lo) + hi)[None] / 2)[0] for lo, hi, _ in rods]
+        part.add_local = [r for r, on in zip(rods, middle) if on]
+        rods = [r for r, on in zip(rods, middle) if not on]
+        if j.pin.boss:              # a thicker neck around the pin, on both sides of the cut
+            past = PAST * g.pitch
+            collar, ring = _post(j.pin, -past, j.pin.up + 0.5), _post(j.pin, -j.pin.down - 0.5, past)
+            part.add_local.append(collar)
+            posts.append(ring)
+            at = np.argwhere(np.ones(cells.shape, bool)).reshape(*cells.shape, 3)
+            at = part.origin + (at + 0.5) * g.pitch
+            above = at @ j.axis > j.offset
+            cells |= (collar[2](at[..., 0], at[..., 1], at[..., 2]) < 0) & above
+            part.v |= cells
+            i = np.argwhere((ring[2](at[..., 0], at[..., 1], at[..., 2]) < 0) & ~above) + first - pad
+            i = i[((i >= 0) & (i < np.array(g.shape))).all(axis=1)]
+            hull.v[i[:, 0], i[:, 1], i[:, 2]] = True
+        join(part)
+        # from the layer on the cut, both shapes go on a little way past it
+        at = np.argwhere(cells)
+        at = at[(part.origin + (at + 0.5) * g.pitch) @ j.axis - j.offset < 1.2 * g.pitch]
+        layer = np.zeros(cells.shape, bool)
+        layer[tuple(at.T)] = True
+        base = _passes(layer, -j.axis, 1.0) & _crop(hull.v, first - pad, cells.shape)
+        up = np.argwhere(_passes(base, j.axis, PAST + 2.0) & ~base) + first - pad
+        over.append(up[((up >= 0) & (up < np.array(g.shape))).all(axis=1)])
+        out.append(Shape(part, j, cells, past=np.argwhere(_passes(layer, -j.axis, PAST + 0.5) & ~cells)))
+        out[0].off.append(out[-1])
+    hull.add_local = rods + posts
+    out[0].past = np.vstack(over)
+    return out
+
+
+def _post(pin: Pin, lo: float, hi: float) -> tuple:
+    """A round post around a pin from lo to hi along its axis, as one of a grid's exact
+    shapes: (corners, distances)."""
+    R = pin.r + FILAMENT_GAP + 0.6
+    ends = np.array([pin.at + pin.axis * lo, pin.at + pin.axis * hi])
+
+    def distance(X, Y, z):
+        x, y, z = X - pin.at[0], Y - pin.at[1], z - pin.at[2]
+        h = pin.axis[0] * x + pin.axis[1] * y + pin.axis[2] * z
+        r = np.sqrt(np.maximum(0.0, x * x + y * y + z * z - h * h))
+        return np.maximum(r - R, np.maximum(h - hi, lo - h))
+    return ends.min(axis=0) - R - 1, ends.max(axis=0) + R + 1, distance
+
+
+def _crop(v: np.ndarray, first: np.ndarray, shape) -> np.ndarray:
+    """A box of a bool grid, empty where it reaches past the grid."""
+    out = np.zeros(shape, bool)
+    lo, hi = np.maximum(first, 0), np.minimum(first + shape, v.shape)
+    out[tuple(slice(a, b) for a, b in zip(lo - first, hi - first))] = v[tuple(slice(a, b) for a, b in zip(lo, hi))]
+    return out
+
+
+def go_past_the_cut(shape: Shape) -> None:
+    """Grow a shape a little way past its flat cuts, right before it is meshed."""
+    if shape.past is not None and len(shape.past):
+        c = shape.past
+        shape.grid.v[c[:, 0], c[:, 1], c[:, 2]] = True
+
+
+def _distance(inside: np.ndarray, corner: np.ndarray, p: float, points: np.ndarray, reach: float) -> np.ndarray:
+    """How far each cell is from a surface given by points on it, in mm, negative inside:
+    exact up to `reach` outside it, by the cell beyond."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    deep = ndimage.distance_transform_edt(inside)
+    f = np.where(inside, -deep, ndimage.distance_transform_edt(~inside)).astype(np.float32) * np.float32(p)
+    at = np.argwhere((f < reach) & (deep <= 2))
+    if len(at) and len(points):
+        f[tuple(at.T)] = cKDTree(points).query(corner + (at + 0.5) * p, workers=-1)[0] * np.where(inside[tuple(at.T)], -1, 1)
+    return f
+
+
+def _inside_of(f: np.ndarray, corner: np.ndarray, p: float):
+    """Where a field is negative, as a solid."""
+    from manifold3d import Manifold
+    from skimage.measure import marching_cubes
+    f = f.astype(np.float32)
+    f[[0, -1]] = f[:, [0, -1]] = f[:, :, [0, -1]] = p
+    f[np.abs(f) < 0.02 * p] = 0.02 * p      # a corner right on the surface pinches it
+    if not (f < 0).any():
+        return Manifold()
+    v, faces, _, _ = marching_cubes(f, level=0.0)
+    return _solid(v.astype(float) * p + corner + p / 2, faces)
+
+
+def _kept_clear(shape: Shape, hull: Shape, mesh: trimesh.Trimesh) -> np.ndarray:
+    """Distances to what an item has to stay clear of around its foot, on its grid: the
+    hull's surface with the play between them, where the item sits and on its way out."""
+    from scipy import ndimage
+    j, g = shape.joint, shape.grid
+    p = g.pitch
+    inside = _crop(hull.grid.v, np.round((g.origin - hull.grid.origin) / p).astype(int), g.shape)
+    # over its foot the hull is cut flat
+    at = np.argwhere(shape.cells)
+    at = at[(g.origin + (at + 0.5) * p) @ j.axis - j.offset < 1.2 * p]
+    foot = np.zeros(g.shape, bool)
+    foot[tuple(at.T)] = True
+    foot = _passes(foot, -j.axis, PAST) | _passes(foot, j.axis, float(np.linalg.norm(g.shape)))
+    foot = ndimage.distance_transform_edt(~foot) * p
+    points = points_on([("", mesh)], g.origin, g.origin + np.array(g.shape) * p, min(p, JOINT_GAP) * 0.5)
+    points = points[~_in_cells(foot < 1.5 * p, g.origin, p, points)]
+    f = _distance(inside & (foot >= 1.5 * p), g.origin, p, points, 3 * p + JOINT_GAP)
+    f = _swept(f, -j.axis, travel(j.pin) / p) - (JOINT_GAP + 0.1)
+    return np.maximum(f, 1.5 * p - foot)
+
+
+def _place(j: Joint, inside: np.ndarray, corner: np.ndarray, p: float, mesh: trimesh.Trimesh):
+    """The room an item needs in the hull, as a solid: itself with a little play above the
+    cut, and its way out. Its crevices are smoothed over, so the hull has no thin edges
+    reaching into them."""
+    from scipy import ndimage
+    pad = int(math.ceil(CREVICE_MM / p)) + 2
+    inside, corner = np.pad(inside, pad), corner - pad * p
+    points = points_on([("", mesh)], *mesh.bounds, min(p, JOINT_GAP) * 0.5)
+    f = _swept(_distance(inside, corner, p, points, CREVICE_MM + 2 * p), j.axis, travel(j.pin) / p)
+    # grown by the size of a crevice and shrunk again
+    way, to = ndimage.distance_transform_edt(f < CREVICE_MM, return_indices=True)
+    f = np.minimum(f, CREVICE_MM - way.astype(np.float32) * np.float32(p) + np.maximum(0, f[tuple(to)] - CREVICE_MM))
+    x, y, z = [corner[i] + (np.arange(f.shape[i]) + 0.5) * p for i in range(3)]
+    plane = j.offset - (j.axis[0] * x[:, None, None] + j.axis[1] * y[None, :, None] + j.axis[2] * z[None, None, :])
+    return _inside_of(np.maximum(f - JOINT_GAP, plane), corner, p)
+
+
+def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], paints: list | None = None) -> list[Piece]:
+    """Cut the finished (painted) shapes along the plan. Pieces stay where they are in the
     model; Piece.turn says how each one prints."""
     from manifold3d import Manifold, OpType
-    model, mid = model_solid(mesh)
-    holes = [p.hole() for p in plan.pins]
-    whole = model - Manifold.batch_boolean(holes, OpType.Add) if holes else model
+    from scipy import ndimage
+    paints = paints or [None] * len(meshes)
     pieces: list[Piece] = []
-    places = []
-    for j in plan.joints + plan.dropped:
-        keep, place = _cutters(g, j)
-        places.append(place)
-        if j in plan.dropped:
-            continue
-        part = whole ^ keep
+    away = [p.hole() for p in plan.pins]
+    for shape, mesh, labels in list(zip(shapes_, meshes, paints))[1:]:
+        j, g = shape.joint, shape.grid
+        clear = _kept_clear(shape, shapes_[0], meshes[0])
+        model, mid = model_solid(mesh)
+        part = model.trim_by_plane(j.axis.tolist(), float(j.offset)) - _inside_of(clear.copy(), g.origin, g.pitch)
         parts = sorted(part.decompose(), key=lambda s: -s.volume())
         parts = [s for s in parts if s.volume() > 0.03 * parts[0].volume()] if parts else []
         if not parts:
             continue
         body = Manifold.batch_boolean(parts, OpType.Add) if len(parts) > 1 else parts[0]
-        m, paint = _back(body, mid, labels)
+        inside = ndimage.binary_fill_holes(g.field <= 0) & (np.pad(clear, 2, mode="edge") > 0)
+        away.append(_place(j, inside, g.origin - 2 * g.pitch, g.pitch, _back(body, -1, None)[0]))
+        if any(j is d for d in plan.dropped):
+            continue
+        m, paint = _back(body - j.pin.hole(), mid, labels)
         pieces.append(Piece(j.item["label"], "item", m, paint, _face_down(j.down)))
-    hull = whole - Manifold.batch_boolean(places, OpType.Add) if places else whole
+    hull, mid = model_solid(meshes[0])
+    if away:
+        hull = hull - Manifold.batch_boolean(away, OpType.Add)
+    labels = paints[0]
     bed = pose_rotation(plan.opts.print_pose) @ plan.axes.T
     if plan.cuts is None:
         cells = {0: [s for s in hull.decompose()]}

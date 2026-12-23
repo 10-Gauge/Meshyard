@@ -92,11 +92,13 @@ Thin barrels and long supports don't mix: the barrel usually snaps when the supp
 
 Point defense turrets always print as part of the hull, and so does anything built into it. **Choose what comes off** lists the turrets, guns, racks and gear on the ship, so you can split one off, keep it on the hull or leave it out of the print. Anything too small or too thin to hold a pin stays on the hull, and the result says so.
 
+Each part is cut off flat at its neck, the narrowest spot where it meets the hull, and the hull keeps its own shape underneath. A turret's pin sits on the point it turns on in the game, so you can glue it on facing another way for a scene, as far as nothing on the hull is in its way.
+
 Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need.
 
 **Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up.
 
-The pieces are cut after painting, so every one keeps its colors. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
+The pieces are cut after painting, so every one keeps its colors. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). It comes with supports switched on, because nearly every ship needs some. Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
 
 Some other options worth knowing:
 

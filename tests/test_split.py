@@ -54,9 +54,63 @@ def make_turret_ship(path):
     return path
 
 
+def make_neck_ship(path):
+    """The same hull with a turret that turns on a narrow neck, its dome and barrels well over
+    the deck, and a gun under each wing on a lug too thin for a pin."""
+    s = trimesh.Scene()
+    s.add_geometry(_colored(trimesh.creation.box([4, 3, 20]), (200, 30, 30), "red"), node_name="body")
+    s.add_geometry(_colored(trimesh.creation.box([14, 0.6, 5]), (200, 30, 30), "red"), node_name="wings", parent_node_name="body")
+    up = trimesh.transformations.rotation_matrix(-math.pi / 2, [1, 0, 0])
+
+    def upright(r, h, at):
+        m = trimesh.creation.cylinder(radius=r, height=h, sections=32, transform=up)
+        m.apply_translation(at)
+        return m
+
+    def mount(name, item, meshes, joint=None):
+        s.graph.update(frame_to=name, frame_from="body")
+        s.graph.update(frame_to=item, frame_from=name)
+        if joint is not None:
+            s.graph.update(frame_to="turret_yaw", frame_from=item, matrix=joint)
+            item, move = "turret_yaw", np.linalg.inv(joint)
+        for i, m in enumerate(meshes):
+            if joint is not None:
+                m.apply_transform(move)
+            s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=f"{name}_{i}", parent_node_name=item)
+    joint = up.copy()
+    joint[:3, 3] = [0, 1.5, 2]
+    mount("hardpoint_turret_top", "TEST_Turret_Remote",
+          [upright(0.5, 0.7, [0, 1.75, 2]), upright(1.3, 1.0, [0, 2.6, 2]), _barrel([-0.6, 2.6, 4.2]), _barrel([0.6, 2.6, 4.2])], joint)
+    for x, side in ((5, "right"), (-5, "left")):
+        body = trimesh.creation.box([0.8, 0.8, 1.6])
+        body.apply_translation([x, -1.2, 0])
+        mount(f"hardpoint_weapon_{side}", f"Mount_Gimbal_S3_{side}", [upright(0.14, 0.6, [x, -0.55, 0]), body, _barrel([x, -1.2, 2.0])])
+    s.export(str(path))
+    return path
+
+
 @pytest.fixture(scope="module")
 def ship(tmp_path_factory):
     return make_turret_ship(tmp_path_factory.mktemp("ship") / "ship.glb")
+
+
+def _cut(plan, g, parts):
+    """The pieces, unpainted, the way prepare() makes them."""
+    todo = split.shapes(plan, g)
+    meshes = []
+    for shape in todo:
+        split.go_past_the_cut(shape)
+        meshes.append(shape.grid.to_mesh(True, parts, QUIET, shape.takes, keep_field=shape.joint is not None))
+    return split.cut_pieces(plan, todo, meshes)
+
+
+def _planned(path, turn=np.eye(3), **kw):
+    """(parts, grid, plan) of a model file at 150 mm."""
+    o = _opts(**{"voxel_mm": 0.5, "pieces": "turrets", "format": "stl", **kw})
+    parts = printprep.load_parts(path, [])
+    printprep._orient_and_scale(parts, 150)
+    g = printprep.voxelize(parts, o, 0.0, QUIET)
+    return parts, g, split.plan_items(g, parts, o, turn, QUIET)
 
 
 def _opts(**kw):
@@ -137,6 +191,72 @@ def test_turrets_print_on_the_plate_and_keep_their_paint(ship, tmp_path):
     greens = [c for c in used if int(c[3:5], 16) > int(c[1:3], 16) + 50]
     darks = [c for c in used if max(int(c[i:i + 2], 16) for i in (1, 3, 5)) < 60]
     assert greens and darks                                       # its dome and its barrels
+
+
+@pytest.fixture(scope="module")
+def on_necks(tmp_path_factory):
+    """(parts, grid, plan, pieces) of the ship whose turret and guns sit on narrow necks."""
+    parts, g, plan = _planned(make_neck_ship(tmp_path_factory.mktemp("neck") / "s.glb"), pieces="guns")
+    return parts, g, plan, _cut(plan, g, parts)
+
+
+def _overlap(item, hull, axis, up=0.0, turn=0.0, at=(0, 0, 0)) -> float:
+    m = item.copy()
+    m.apply_transform(trimesh.transformations.rotation_matrix(math.radians(turn), axis, at))
+    m.apply_translation(np.asarray(axis) * up)
+    return (split._solid(m.vertices, m.faces) ^ split._solid(hull.vertices, hull.faces)).volume()
+
+
+def test_a_turret_comes_off_flat_at_its_neck(on_necks):
+    _, _, plan, pieces = on_necks
+    j = next(j for j in plan.joints if j.item["kind"] == "turret")
+    turret, hull = pieces[plan.joints.index(j)].mesh, pieces[-1].mesh
+    deck, dome, neck = 1.5 * 7.5, 2.1 * 7.5, 0.5 * 7.5
+    assert j.axis @ [0, 0, 1] > 0.999 and deck < j.offset < dome + 0.1
+    assert turret.is_watertight and hull.is_watertight and len(hull.split()) == 1
+    # it stands on a flat foot, and pins on where the game says it turns
+    foot = np.abs((turret.vertices[turret.faces] @ j.axis - j.offset)).max(axis=1) < 1e-3
+    assert turret.area_faces[foot].sum() > 40 and turret.vertices[:, 2].min() > j.offset - 1e-3
+    joint = np.unique([m.metadata["joint"][:3, 3] for _, m in j.item["parts"]], axis=0)
+    assert j.turns and np.linalg.norm(np.cross(j.pin.at - joint, j.axis)) < 1e-6
+    # between the deck and the dome only the neck is left on the hull
+    v = hull.vertices - j.pin.at
+    near = np.linalg.norm(v[:, :2], axis=1) < 14
+    assert np.linalg.norm(v[near & (hull.vertices[:, 2] > deck + 1)][:, :2], axis=1).max() < neck + 0.8
+
+
+def test_a_turret_lifts_out_and_can_point_another_way(on_necks):
+    _, _, plan, pieces = on_necks
+    for j, piece in zip(plan.joints, pieces):
+        assert all(_overlap(piece.mesh, pieces[-1].mesh, j.axis, up=u) < 0.1 for u in (0.02, 0.2, 1, 3, 6))
+    j = next(j for j in plan.joints if j.turns)
+    turret = pieces[plan.joints.index(j)].mesh
+    assert all(_overlap(turret, pieces[-1].mesh, j.axis, up=0.02, turn=a, at=j.pin.at) < 0.1 for a in range(30, 360, 30))
+
+
+def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(on_necks):
+    _, _, plan, pieces = on_necks
+    guns = [j for j in plan.joints if j.item["kind"] == "gun"]
+    assert len(guns) == 2 and abs(guns[0].offset - guns[1].offset) < 0.5
+    for j in guns:                  # between the wing and the gun, not through the gun
+        assert j.axis @ [0, 0, -1] > 0.999 and j.pin.boss and 0.3 * 7.5 < j.offset < 0.8 * 7.5
+        v = pieces[-1].mesh.vertices - j.pin.at
+        far = np.linalg.norm(v[:, :2], axis=1)
+        post = far[(far < 4) & (np.abs(v[:, 2] - 1.5) < 1)]
+        assert post.max() > split.FILAMENT_R + 0.6 and post.min() > split.FILAMENT_R        # a wall all around the hole
+
+
+def test_the_hull_keeps_its_own_paint_under_a_turret(on_necks):
+    parts, g, plan, _ = on_necks
+    todo = split.shapes(plan, g)
+    meshes = [s.grid.to_mesh(True, parts, QUIET, s.takes, keep_field=s.joint is not None) for s in todo]
+    meshes, paints, colors = printprep.paint_meshes([(m, s.takes) for m, s in zip(meshes, todo)], parts, 4, QUIET)
+    greens = [n for n, c in enumerate(colors, start=1) if int(c[3:5], 16) > int(c[1:3], 16) + 50]
+    hull, turret = meshes[0], meshes[1 + next(i for i, j in enumerate(plan.joints) if j.turns)]
+    at = hull.triangles_center - next(j for j in plan.joints if j.turns).pin.at
+    deck = (np.linalg.norm(at[:, :2], axis=1) > 5) & (np.linalg.norm(at[:, :2], axis=1) < 12) & (hull.face_normals[:, 2] > 0.9)
+    assert deck.any() and not np.isin(paints[0][deck], greens).any()
+    assert np.isin(paints[meshes.index(turret)], greens).mean() > 0.9
 
 
 def test_items_can_be_kept_or_left_out(ship, tmp_path):
@@ -221,6 +341,8 @@ def test_bambu_project_holds_every_plate_painted(ship, tmp_path, monkeypatch):
     assert settings["filament_colour"] == [c.upper() for c in rep["colors"]]
     assert settings["layer_height"] == "0.2" and settings["printer_settings_id"] == "Test P1 0.4 nozzle"
     assert len(settings["filament_flow_ratio"]) == len(rep["colors"])
+    # Bambu Studio only keeps a setting that differs from its own profile when it's listed
+    assert settings["enable_support"] == "1" and "enable_support" in settings["different_settings_to_system"][0].split(";")
     n = len(rep["plates"])
     assert len(settings["wipe_tower_x"]) == n
     root = z.read("3D/3dmodel.model").decode()
@@ -257,7 +379,7 @@ def test_a_tip_the_cut_leaves_alone_stays_with_its_piece(tmp_path):
     plan = split.Plan(o, np.eye(3))
     split.add_cuts(plan, g, [], 0.0, QUIET)
     assert len(plan.cuts.slabs) == 2 and len(plan.cuts.strays) == 2
-    pieces = split.cut_pieces(plan, g, g.to_mesh(True, None, QUIET), None)
+    pieces = _cut(plan, g, None)
     assert [p.name for p in pieces] == ["Hull 1 of 2", "Hull 2 of 2"]      # no "part 2"
 
 
@@ -269,12 +391,8 @@ def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
         post.apply_translation([x, 1.8, z])
         s.add_geometry(_colored(post, (200, 30, 30), "red"), node_name=f"frame{x}", parent_node_name="body")
     s.export(str(tmp_path / "s.glb"))
-    o = _opts(voxel_mm=0.5, pieces="turrets", format="stl")
-    parts = printprep.load_parts(tmp_path / "s.glb", [])
-    printprep._orient_and_scale(parts, 150)
-    g = printprep.voxelize(parts, o, 0.0, QUIET)
-    plan = split.plan_items(g, parts, o, np.eye(3), QUIET)
-    pieces = split.cut_pieces(plan, g, g.to_mesh(True, None, QUIET), None)
+    parts, g, plan = _planned(tmp_path / "s.glb")
+    pieces = _cut(plan, g, parts)
     assert [p.kind for p in pieces] == ["item", "hull"] and all(p.mesh.is_watertight for p in pieces)
     j, hull = plan.joints[0], pieces[1].mesh
     middle = pieces[0].mesh.bounds.mean(axis=0)

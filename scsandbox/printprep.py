@@ -39,6 +39,7 @@ the bed (z = 0) and centered on the origin.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -268,7 +269,6 @@ class SurfacePaint:
     a camo show its pattern, or its average color when it is too fine to print."""
 
     def __init__(self, parts, budget: int = 4_000_000):
-        from scipy.spatial import cKDTree
         pts, nrm, cols, fids, tris = [], [], [], [], []
         uvs, worn, used = [], [], []          # per triangle: uvs, pattern number; the patterns
         # the hull's inside faces and damage layers sit right behind the skin: leave them out
@@ -279,6 +279,7 @@ class SurfacePaint:
         rng = np.random.default_rng(7)
         total_area = sum(float(m.area) for _, m in seen) or 1.0
         first = 0
+        self.of_part = []                         # (part, how many samples it has)
         shown = _printable_patterns(seen)
         for _, m in seen:
             area = np.asarray(m.area_faces, float)
@@ -309,6 +310,7 @@ class SurfacePaint:
                 cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
             fids.append(fi + first)
             first += len(area)
+            self.of_part.append((m, k))
         self.pts, self.nrm = np.vstack(pts), np.vstack(nrm)
         self.face_of = np.concatenate(fids)       # source triangle of each sample
         self.tris = np.vstack(tris)
@@ -320,10 +322,28 @@ class SurfacePaint:
         # each pattern's own color numbers -> ours
         ends = np.cumsum([len(self.pts)] + [len(p.colors) for p in used])
         self.pattern_colors = [color_of[a:b] for a, b in zip(ends[:-1], ends[1:])]
-        self.tree = cKDTree(self.pts)
-        self._worn_tree = None
+        self.ids = np.arange(len(self.pts))       # the samples it looks in
+        self._tree = self._worn_tree = None
         self.slot = None      # filament index (0-based) of each distinct source color
         self.hexes: list[str] = []
+
+    def only(self, takes) -> "SurfacePaint":
+        """The same paint, looked up only on the surface that takes(part, points) picks."""
+        ends = np.cumsum([0] + [k for _, k in self.of_part])
+        on = np.concatenate([takes(m, self.pts[a:b]) for (m, _), a, b in zip(self.of_part, ends[:-1], ends[1:])])
+        if not on.any():
+            return self
+        view = copy.copy(self)
+        view.ids = np.nonzero(on)[0]
+        view._tree = view._worn_tree = None
+        return view
+
+    @property
+    def tree(self):
+        from scipy.spatial import cKDTree
+        if self._tree is None:
+            self._tree = cKDTree(self.pts[self.ids])
+        return self._tree
 
     def nearest(self, points: np.ndarray, normals: np.ndarray, exact: bool = False) -> np.ndarray:
         """Index of the source color seen at each point (one per row of points). With
@@ -335,7 +355,9 @@ class SurfacePaint:
             return np.zeros(0, int)
         if exact:
             return self._in_steps(self._pick_exact, points, normals)
-        dist, idx = self.tree.query(points, k=8, workers=-1)
+        k = min(8, len(self.ids))
+        dist, idx = self.tree.query(points, k=k, workers=-1)
+        dist, idx = dist.reshape(-1, k), self.ids[idx.reshape(-1, k)]
         near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
         return self.color_of[idx[np.arange(len(idx)), near]]
 
@@ -346,9 +368,11 @@ class SurfacePaint:
     def _surface_under(self, points, normals, k: int = 16, tree=None, ids=None):
         """(source triangle each point shows, the spot on it, a sample of it), looked for
         in all the samples or only in those of `tree` (numbered `ids`)."""
-        k = min(k, len(self.pts) if ids is None else len(ids))
-        _, idx = (tree or self.tree).query(points, k=k, workers=-1)
-        idx = idx.reshape(-1, k) if ids is None else ids[idx.reshape(-1, k)]
+        if tree is None:
+            tree, ids = self.tree, self.ids
+        k = min(k, len(ids))
+        _, idx = tree.query(points, k=k, workers=-1)
+        idx = ids[idx.reshape(-1, k)]
         faces = np.sort(self.face_of[idx], axis=1)              # candidate source triangles
         dup = np.zeros(faces.shape, bool)
         dup[:, 1:] = faces[:, 1:] == faces[:, :-1]
@@ -402,7 +426,7 @@ class SurfacePaint:
         """Filament index of the pattern at each point, from the patterned panels alone."""
         from scipy.spatial import cKDTree
         if self._worn_tree is None:
-            ids = np.nonzero(self.worn[self.face_of] >= 0)[0]
+            ids = self.ids[self.worn[self.face_of[self.ids]] >= 0]
             self._worn_tree = cKDTree(self.pts[ids]), ids
 
         def look(p, n):
@@ -504,20 +528,34 @@ def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: 
     filament number 1..colors per face, filament colors as #RRGGBB, most used first).
     detail_mm: color patches narrower than about this, or smaller than its square, take
     the color around them (0 keeps everything a nozzle can print)."""
+    meshes, labels, hexes = paint_meshes([(mesh, None)], parts, colors, log, detail_mm)
+    return meshes[0], labels[0], hexes
+
+
+def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: float = 0.0):
+    """paint_mesh for the shapes of a model in pieces, in the same filaments: [(mesh, takes)],
+    where takes(part, points) says which points on the model's surface a shape shows (None:
+    all of them). Returns (cut meshes, filament numbers per face of each, filament colors)."""
     from .paintcut import cut_paint_lines, cut_pattern
-    sp = SurfacePaint(parts)
-    seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
-    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
-    k = len(sp.hexes)
-    if sp.patterns:
-        # the panels in a camo count as one color first, so that their outlines come out
-        # as smooth as any other paint line; then the camo is cut inside them
-        out, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log)
-        out, faces = cut_pattern(out, faces, k, sp.pattern_filament, k, detail_mm=detail_mm, log=log)
-    else:
-        out, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log)
-    log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
-    return out, (faces + 1).astype(np.int32), sp.hexes
+    paint = SurfacePaint(parts)
+    looks = [paint.only(takes) if takes is not None else paint for _, takes in meshes]
+    seen = [sp.nearest(m.triangles_center, m.face_normals) for sp, (m, _) in zip(looks, meshes)]
+    paint.choose_filaments(np.concatenate(seen), np.concatenate([np.asarray(m.area_faces) for m, _ in meshes]), colors)
+    k = len(paint.hexes)
+    out, labels = [], []
+    for sp, (mesh, _) in zip(looks, meshes):
+        sp.slot, sp.hexes = paint.slot, paint.hexes
+        if (sp.worn[sp.face_of[sp.ids]] >= 0).any():
+            # the panels in a camo count as one color first, so that their outlines come out
+            # as smooth as any other paint line; then the camo is cut inside them
+            m, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log)
+            m, faces = cut_pattern(m, faces, k, sp.pattern_filament, k, detail_mm=detail_mm, log=log)
+        else:
+            m, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log)
+        out.append(m)
+        labels.append((faces + 1).astype(np.int32))
+    log(f"  painted in {k} color(s): {', '.join(paint.hexes)}")
+    return out, labels, paint.hexes
 
 
 # Filament colors closer than this (CIE76 delta E) are merged into one
@@ -752,6 +790,7 @@ def _orient_and_scale(parts, size_mm: float, tilt_deg: float = 0.0, ratio: float
     scale = 1000.0 / ratio if ratio > 0 else size_mm / extent
     for _, m in parts:
         m.apply_scale(scale)
+    split.move_joints(parts, np.diag([scale, scale, scale, 1.0]) @ rot @ turn)
     return scale
 
 
@@ -1023,14 +1062,16 @@ class Grid:
     def centers(self, axis: int) -> np.ndarray:
         return self.origin[axis] + (np.arange(self.shape[axis]) + 0.5) * self.pitch
 
-    def to_mesh(self, smooth: bool, parts=None, log=print) -> trimesh.Trimesh:
+    def to_mesh(self, smooth: bool, parts=None, log=print, takes=None, keep_field: bool = False) -> trimesh.Trimesh:
         """Mesh the occupancy. With the source parts, the surface follows the original
-        geometry (signed distance near the boundary) instead of voxel faces."""
+        geometry (signed distance near the boundary) instead of voxel faces. takes(part,
+        points): which points on a part's surface count (None: all). keep_field: leave the
+        distances (mm, negative inside, two cells wider on each side) in self.field."""
         from scipy import ndimage
         from skimage.measure import marching_cubes
         field, level = None, 0.5
         if smooth and parts:
-            field = self._signed_field(parts, log)
+            field = self._signed_field(parts, log, takes)
             level = 0.0
         if field is None:
             field = np.pad(self.v, 2).astype(np.float32)
@@ -1041,6 +1082,8 @@ class Grid:
         elif self.add_sdf or self.cut_sdf or self.add_local:
             self._apply_exact(field)
         verts, faces, _, _ = marching_cubes(field, level=level)
+        if keep_field:
+            self.field = field if level == 0 else (0.5 - field) * np.float32(2 * self.pitch)
         del field
         verts = (verts - 2 + 0.5) * self.pitch + self.origin
         # marching_cubes already shares vertices; merging by distance would pinch thin sheets
@@ -1075,7 +1118,7 @@ class Grid:
             for f in self.cut_sdf:
                 np.maximum(sl, -f(X, Y, z), out=sl)
 
-    def _signed_field(self, parts, log=print):
+    def _signed_field(self, parts, log=print, takes=None):
         """Field (mm, negative inside) padded by 2 voxels whose zero level is the union of
         the filled core and a thin skin around the original surface.
 
@@ -1097,11 +1140,17 @@ class Grid:
         band = ndimage.binary_dilation(near, structure=cross, iterations=band_w - 1)
         del edge
         samples = []
-        for _, m in parts:
-            v, f = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=p * 0.5, max_iter=24)
-            pts = np.vstack([v[np.unique(f)], v[f].mean(axis=1)])
+        lo, hi = self.origin, self.origin + np.array(self.shape) * p
+        for n, m in parts:
+            if takes is not None:       # most of the model is out of reach of a piece's small grid
+                pts = split.points_on([(n, m)], lo, hi, p * 0.4)
+            else:
+                v, f = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=p * 0.5, max_iter=24)
+                pts = np.vstack([v[np.unique(f)], v[f].mean(axis=1)])
             idx = self.index(pts)
             keep = near[idx[:, 0], idx[:, 1], idx[:, 2]]
+            if takes is not None and keep.any():
+                keep[keep] = takes(m, pts[keep])
             if keep.any():
                 samples.append(pts[keep].astype(np.float32))
         del near
@@ -2263,13 +2312,19 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
     if opts.mode == "solid":
         g = voxelize(parts, opts, extra_mm=0.0, log=log)
         report["voxel_mm"] = round(g.pitch, 3)
+        drawn = g.v.copy() if in_pieces else None
         if opts.thicken and min_mm > 0:
             report.update(thicken_thin_features(g, min_mm, log))
         report["joined"] = connect_pieces(g, min_mm, max(JOIN_GAP_MM, JOIN_GAP_SHARE * opts.size_mm), log)
         report["loose_removed"] = drop_loose_bits(g, log)
-        plan = split.plan_items(g, parts, opts, _file_turn(opts), log) if in_pieces else None
-        # the post goes into the hull, not into a turret that comes off
-        spec = plan_stand(plan.hull_grid(g) if plan else g, opts, log) if opts.stand != "none" else None
+        plan, shapes = None, [split.Shape(g)]
+        if in_pieces:
+            g.added = np.packbits(g.v & ~drawn, axis=2)
+            del drawn
+            plan = split.plan_items(g, parts, opts, _file_turn(opts), log)
+            shapes = split.shapes(plan, g)
+            g = shapes[0].grid          # the hull: the post goes into it, not into a turret that comes off
+        spec = plan_stand(g, opts, log) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
             split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.peg_depth) for x, y, z, _ in all_posts(spec)]
@@ -2285,16 +2340,26 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             feet_z = g.origin[2] + zs[0] * g.pitch
             stand_h = max(0.0, spec.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
         if opts.hollow_mm > 0:
-            keep = socket_reinforcement(g, spec, opts.hollow_mm) if spec and opts.stand == "peg" else None
-            solid = g.v.copy() if plan else None
-            if plan:
-                pins = split.solid_around_pins(plan, g, opts.hollow_mm)
-                keep = pins if keep is None else keep | pins
-            hollow(g, opts.hollow_mm, keep)
+            for shape in shapes:
+                keep = split.solid_around_pins(plan, shape.grid, opts.hollow_mm) if plan else None
+                if shape.grid is g and spec and opts.stand == "peg":
+                    socket = socket_reinforcement(g, spec, opts.hollow_mm)
+                    keep = socket if keep is None else keep | socket
+                hollow(shape.grid, opts.hollow_mm, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
-        mesh = drop_small_shells(decimate(g.to_mesh(opts.smooth, parts, log), opts.max_faces, log), log)
+        meshes = []
+        for shape in shapes:
+            split.go_past_the_cut(shape)
+            whole = shape.joint is None
+            meshes.append(shape.grid.to_mesh(opts.smooth, parts, log if whole else lambda *_: None,
+                                             None if len(shapes) == 1 else shape.takes, keep_field=not whole))
+        if len(meshes) > 1:
+            log(f"  shaped {len(meshes) - 1} item(s) on their own")
+        share = min(1.0, opts.max_faces / max(1, sum(len(m.faces) for m in meshes)))
+        meshes = [drop_small_shells(decimate(m, int(share * len(m.faces)) if share < 1 else opts.max_faces, log), log) for m in meshes]
+        mesh = meshes[0]
         bodies = [("model", mesh)]
         if spec and opts.stand == "peg":
             bodies.append(("stand", make_stand_mesh(spec, stand_h, peg=True)))
@@ -2302,10 +2367,12 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         face_paint = {}
         if opts.paint_colors > 0 and fmt == "3mf":
             # before laying the bodies out: the model still sits where the original parts are
-            mesh, labels, hexes = paint_mesh(mesh, parts, opts.paint_colors, log, opts.paint_detail_mm)
+            meshes, labels, hexes = paint_meshes([(m, None if len(shapes) == 1 else shape.takes) for m, shape in zip(meshes, shapes)],
+                                                 parts, opts.paint_colors, log, opts.paint_detail_mm)
+            mesh = meshes[0]
             bodies[0] = ("model", mesh)
             painted = (labels, hexes)
-            face_paint["model"] = labels
+            face_paint["model"] = labels[0]
             if spec:
                 colors, part_slot = stand_filaments(opts, painted[1])
                 painted = (painted[0], colors)
@@ -2313,10 +2380,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
                 if len(bodies) > 1:
                     face_paint["stand"] = lookup[bodies[1][1].metadata["stand_parts"]]
         if plan:
-            if opts.hollow_mm > 0:
-                g.v = solid      # the cuts go by the model's outside
-            report.update(_write_pieces(plan, g, bodies, face_paint, painted[1] if painted else [], out, fmt, tower, opts, log))
-            report["size_mm"] = [round(x, 1) for x in mesh.extents]
+            pieces = split.cut_pieces(plan, shapes, meshes, painted[0] if painted else None)
+            report.update(_write_pieces(plan, pieces, bodies[1:], face_paint, painted[1] if painted else [], out, fmt, tower, opts, log))
+            corners = np.vstack([p.mesh.bounds for p in pieces])
+            report["size_mm"] = [round(x, 1) for x in np.ptp(corners, axis=0)]
             if painted:
                 report["color_names"] = [closest_filament(c) for c in painted[1]]
             log(f"  wrote {report['files'][0]}" + (f" (+{len(report['files']) - 1} more)" if len(report["files"]) > 1 else ""))
@@ -2378,14 +2445,13 @@ def _file_turn(opts: PrintOptions) -> np.ndarray:
     return (Y_UP_TO_Z_UP if opts.figure else NOSE_RIGHT @ Y_UP_TO_Z_UP)[:3, :3]
 
 
-def _write_pieces(plan, g: Grid, bodies, face_paint: dict, colors: list[str], out: Path, fmt: str, tower: float,
+def _write_pieces(plan, pieces: list, stand: list[tuple], face_paint: dict, colors: list[str], out: Path, fmt: str, tower: float,
                   opts: PrintOptions, log=print) -> dict:
-    """Cut the finished model into the plan's pieces, lay them on plates and write them:
-    a Bambu Studio project (3MF, when Bambu Studio's settings for the printer are on this
-    PC), else one 3MF per plate, or one file per piece for the other formats."""
-    pieces = split.cut_pieces(plan, g, bodies[0][1], face_paint.get("model"), log)
-    pieces += split.pin_pieces(plan)
-    for name, m in bodies[1:]:
+    """Lay the model's pieces, their pins and the stand on plates and write them: a Bambu
+    Studio project (3MF, when Bambu Studio's settings for the printer are on this PC), else
+    one 3MF per plate, or one file per piece for the other formats."""
+    pieces = pieces + split.pin_pieces(plan)
+    for name, m in stand:
         pieces.append(split.Piece("Stand", "stand", m, face_paint.get(name), np.eye(3)))
     bed = (opts.bed_w_mm, opts.bed_d_mm, opts.bed_h_mm)
     plates = split.lay_out(pieces, bed, tower, log)
