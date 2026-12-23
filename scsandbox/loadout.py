@@ -509,6 +509,244 @@ def swap_items(glb: Path, out: Path, swaps: list[tuple[list[str], str, str, Path
     return done
 
 
+# ---------- parts the export left off ----------
+#
+# A ship's loadout names an item either by a link to its record or by its class name. For
+# an item named the second way StarBreaker leaves out what the item carries by default:
+# the front turret of the Redeemer had two gatlings with no barrels, firing mechanisms,
+# power arrays or vents, while the same guns in the rear turret were whole. The missing
+# parts are copied from a whole copy of the item, on the ship or exported on its own.
+
+PARTS_VERSION = 1
+_ARMED = {"WeaponGun", "WeaponMount", "Turret", "TurretBase", "MissileLauncher", "BombLauncher",
+          "GroundVehicleMissileLauncher"}
+_PARTS = _ARMED | {"WeaponAttachment", "Missile", "Bomb"}
+
+
+def carried_parts(install: Install, asset: dict) -> dict[str, set[str]]:
+    """{item: parts it carries by default} in lower case, for every weapon, mount and turret
+    the ship leaves as the game sets it up. Items the ship fits out itself are left out."""
+    rec = _read(install, asset.get("record_path") or "")
+    if not rec:
+        return {}
+    con = catalog.connect(install)
+    cache: dict[str, dict | None] = {}
+    out: dict[str, set[str]] = {}
+    own: set[str] = set()
+
+    def modeled(name: str) -> bool:
+        row = con.execute("SELECT geometry FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1", (name,)).fetchone()
+        return bool(row and row[0] and json.loads(row[0]))
+
+    def walk(entries: list, depth: int):
+        for e in entries or []:
+            if not isinstance(e, dict) or not e.get("itemPortName") or depth > 6:
+                continue
+            name, r = _lookup(install, con, cache, e)
+            if not name or r is None:
+                continue
+            given = (e.get("loadout") or {}).get("entries")
+            defaults = _default_entries(r)
+            if item_info(r)["type"] in _ARMED:
+                if given:
+                    own.add(name.lower())
+                elif defaults and name.lower() not in out:
+                    parts = set()
+                    for d in defaults:
+                        part, pr = _lookup(install, con, cache, d) if isinstance(d, dict) else ("", None)
+                        if part and pr and item_info(pr)["type"] in _PARTS and modeled(part):
+                            parts.add(part.lower())
+                    if parts:
+                        out[name.lower()] = parts
+            walk(given or defaults, depth + 1)
+
+    try:
+        walk(_default_entries(rec), 0)
+    finally:
+        con.close()
+    return {k: v for k, v in out.items() if k not in own}
+
+
+class _Tree:
+    """A GLB's reachable nodes with their parents, names and places."""
+
+    def __init__(self, doc: dict):
+        self.nodes = doc.get("nodes", [])
+        self.parent: dict[int, int] = {}
+        self.world: dict[int, np.ndarray] = {}
+        roots = (doc.get("scenes") or [{}])[doc.get("scene", 0)].get("nodes", [])
+        todo = [(r, None) for r in roots]
+        while todo:
+            i, p = todo.pop()
+            if i in self.world:
+                continue
+            m = _matrix(self.nodes[i])
+            self.world[i] = m if p is None else self.world[p] @ m
+            if p is not None:
+                self.parent[i] = p
+            todo += [(c, i) for c in self.nodes[i].get("children", [])]
+
+    def name(self, i: int) -> str:
+        return (self.nodes[i].get("name") or "").lower()
+
+    def named(self, names: set[str]) -> list[int]:
+        return [i for i in self.world if self.name(i) in names]
+
+    def under(self, i: int) -> list[int]:
+        out, todo = [], list(self.nodes[i].get("children", []))
+        while todo:
+            k = todo.pop()
+            out.append(k)
+            todo += self.nodes[k].get("children", [])
+        return out
+
+    def parts(self, item: int, names: set[str]) -> list[int]:
+        """The item's parts: the ones under it, and the ones the export hung elsewhere but
+        put exactly on one of its empty mount points."""
+        inside = self.under(item)
+        got = [i for i in inside if self.name(i) in names]
+        held = set(got)
+        got = [i for i in got if not held & set(self._above(i, item))]
+        empty = [self.world[i][:3, 3] for i in inside if not self.nodes[i].get("children") and "mesh" not in self.nodes[i]]
+        skip = set(inside) | {item}
+        for i in self.named(names) if empty else []:
+            if i not in skip and np.linalg.norm(np.array(empty) - self.world[i][:3, 3], axis=1).min() < 1e-3:
+                got.append(i)
+        return got
+
+    def _above(self, i: int, top: int) -> list[int]:
+        out = []
+        while i in self.parent and self.parent[i] != top:
+            i = self.parent[i]
+            out.append(i)
+        return out
+
+
+def _hang(doc: dict, tree: _Tree, item: int, place: np.ndarray, copy) -> None:
+    """Hang a copied part on the item: on its empty mount point there, or on the item itself."""
+    at = tree.world[item] @ place
+    host = item
+    for i in tree.under(item):
+        if (i in tree.world and not tree.nodes[i].get("children") and "mesh" not in tree.nodes[i]
+                and np.linalg.norm(tree.world[i][:3, 3] - at[:3, 3]) < 1e-3):
+            host = i
+            break
+    k = copy()
+    nd = doc["nodes"][k]
+    for key in ("matrix", "translation", "rotation", "scale"):
+        nd.pop(key, None)
+    m = np.linalg.inv(tree.world[host]) @ at
+    if not np.allclose(m, np.eye(4), atol=1e-6):
+        nd["matrix"] = [float(x) for x in m.T.reshape(-1)]
+    doc["nodes"][host].setdefault("children", []).append(k)
+
+
+def _copy_nodes(doc: dict, src_nodes: list, i: int, mesh0: int = 0) -> int:
+    s = src_nodes[i]
+    nd = {k: v for k, v in s.items() if k in ("name", "matrix", "translation", "rotation", "scale", "extras")}
+    if "mesh" in s:
+        nd["mesh"] = s["mesh"] + mesh0
+    k = len(doc["nodes"])
+    doc["nodes"].append(nd)
+    kids = [_copy_nodes(doc, src_nodes, c, mesh0) for c in list(s.get("children", []))]
+    if kids:
+        doc["nodes"][k]["children"] = kids
+    return k
+
+
+def fill_parts(doc: dict, bin_: bytes, carried: dict[str, set[str]], export) -> tuple[bytes, list[str]]:
+    """Give every item that came out with none of its parts the ones it carries by default.
+    `export(item)` returns the item's own GLB, for a ship with no whole copy to take them
+    from. Returns the binary chunk and the names of the items filled."""
+    filled = []
+    # turrets before mounts before guns, so a gun that comes with its turret is seen too
+    done: set[str] = set()
+    while True:
+        tree = _Tree(doc)
+        todo = [n for n in carried if n not in done]
+        items = [i for i in tree.named(set(todo))]
+        if not items:
+            return bin_, filled
+        first = min(items, key=lambda i: len(tree._above(i, -1)))
+        name, names = tree.name(first), carried[tree.name(first)]
+        done.add(name)
+        copies = {i: tree.parts(i, names) for i in items if tree.name(i) == name}
+        bare = [i for i, got in copies.items() if not got]
+        if not bare:
+            continue
+
+        def skinned(parts, nodes, tree_):
+            return any("skin" in nodes[k] for p in parts for k in [p, *tree_.under(p)])
+
+        whole = max((i for i, got in copies.items() if got and not skinned(got, tree.nodes, tree)),
+                    key=lambda i: len(copies[i]), default=None)
+        if whole is not None:
+            inv = np.linalg.inv(tree.world[whole])
+            source = [(p, inv @ tree.world[p]) for p in copies[whole]]
+            src_nodes, mesh0 = doc["nodes"], 0
+        else:
+            glb = export(name)
+            if glb is None:
+                continue
+            src, src_bin, _ = models._read_glb(glb)
+            other = _Tree(src)
+            root = max(other.named({name}), key=lambda i: len(other.parts(i, names)), default=None)
+            if root is not None:
+                inv, found = np.linalg.inv(other.world[root]), other.parts(root, names)
+            else:
+                inv, found = np.array(models._Y_UP_TO_CRY, dtype=float).reshape(4, 4).T, other.named(names)
+            if not found:
+                continue
+            source = [(p, inv @ other.world[p]) for p in found]
+            bin_, merged = merge(doc, bin_, src, src_bin)
+            src_nodes, mesh0 = src["nodes"], merged["mesh0"]
+        for i in bare:
+            for p, place in source:
+                _hang(doc, tree, i, place, lambda: _copy_nodes(doc, src_nodes, p, mesh0))
+            filled.append(tree.nodes[i].get("name") or name)
+
+
+def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, variant: str, log=print) -> int:
+    """Put back the gun barrels and other default parts the export left off, once per file."""
+    mark = glb.with_name(glb.name + ".parts")
+    try:
+        if mark.exists() and mark.read_text().strip() == f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}":
+            return 0
+    except OSError:
+        pass
+
+    def export(name: str) -> Path | None:
+        con = catalog.connect(install)
+        try:
+            row = con.execute("SELECT * FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1", (name,)).fetchone()
+        finally:
+            con.close()
+        if not row or row["record"] == asset.get("record"):
+            return None
+        log(f"exporting {row['name']} for its missing parts")
+        try:
+            return models.glb_for(install, settings, dict(row), variant, log=log)
+        except (OSError, RuntimeError, ValueError) as e:
+            log(f"couldn't export {row['name']}: {e}")
+            return None
+
+    try:
+        carried = carried_parts(install, asset)
+        filled = []
+        if carried:
+            doc, bin_, version = models._read_glb(glb)
+            bin_, filled = fill_parts(doc, bin_, carried, export)
+            if filled:
+                models._write_glb(glb, doc, bin_, version)
+                log(f"put back the parts missing from {len(filled)} item(s): " + ", ".join(sorted(set(filled))))
+        mark.write_text(f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}")
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        log(f"couldn't check {glb.name} for missing parts: {e}")
+        return 0
+    return len(filled)
+
+
 def loadout_glb(install: Install, settings: dict, asset: dict, glb: Path, variant: str,
                 picks: dict | None, log=print) -> Path:
     """The model file with its weapons swapped for the picks ({slot id: record}),

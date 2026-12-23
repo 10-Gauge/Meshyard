@@ -60,6 +60,7 @@ def models_dir(install: Install) -> Path:
 def glb_for(install: Install, settings: dict, asset: dict, variant: str = "preview", log=print) -> Path:
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {list(VARIANTS)}")
+    from . import loadout
     out = models_dir(install) / f"{_safe(asset['record'])}.{FILE_TAG.get(variant, variant)}.glb"
     with _lock(str(out)):
         if out.exists() and out.stat().st_size > 0:
@@ -71,6 +72,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 fix_floating_parts(out, log)
                 reattach_orphans(out, log)
                 fix_port_parts(out, log)
+                loadout.fix_missing_parts(out, install, settings, asset, variant, log)
                 fix_tagged_geometry(out, install, settings, log)
                 drop_empty_meshes(out, log)
                 fix_borrowed_meshes(out, log)
@@ -105,6 +107,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     fix_floating_parts(out, log)
                     reattach_orphans(out, log)
                     fix_port_parts(out, log)
+                    loadout.fix_missing_parts(out, install, settings, asset, variant, log)
                     fix_tagged_geometry(out, install, settings, log)
                     drop_empty_meshes(out, log)
                     fix_borrowed_meshes(out, log)

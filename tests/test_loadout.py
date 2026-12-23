@@ -206,3 +206,93 @@ def test_loadout_glb_swaps_and_caches_beside_the_model(build, tmp_path, monkeypa
     assert out.stat().st_mtime_ns == stamp   # cached
     # the default loadout is the model itself
     assert loadout.loadout_glb(inst, {}, ship, glb, "preview", {}, log=lambda *_: None) == glb
+
+
+def _gun_ship(path, whole=(), loose=()):
+    """Three guns on their hardpoints, each with an empty port 2 m ahead for a barrel. The
+    ones in `whole` have their barrel on it, the ones in `loose` have it on the ship."""
+    tf = trimesh.transformations
+    sc = trimesh.Scene()
+    sc.graph.update(frame_to="CryEngine_Z_up", frame_from=sc.graph.base_frame, matrix=np.array(Z_UP).reshape(4, 4).T)
+    for k in range(3):
+        at = tf.translation_matrix([k * 5, 0, 0]) @ tf.rotation_matrix(k * 0.7, [0, 1, 0])
+        port = tf.translation_matrix([0, 2, 0.5])
+        sc.graph.update(frame_to=f"hp__{k}", frame_from="CryEngine_Z_up", matrix=at)
+        sc.graph.update(frame_to=f"TEST_Gun__{k}", frame_from=f"hp__{k}")
+        sc.add_geometry(trimesh.creation.box((1, 2, 1)), node_name=f"body__{k}", geom_name="body", parent_node_name=f"TEST_Gun__{k}")
+        sc.graph.update(frame_to=f"hardpoint_bar__{k}", frame_from=f"TEST_Gun__{k}", matrix=port)
+        if k in whole or k in loose:
+            on = f"hardpoint_bar__{k}" if k in whole else "CryEngine_Z_up"
+            sc.graph.update(frame_to=f"TEST_Barrel__{k}", frame_from=on, matrix=np.eye(4) if k in whole else at @ port)
+            sc.add_geometry(trimesh.creation.box((0.2, 4, 0.2)), node_name=f"tube__{k}", geom_name="tube", parent_node_name=f"TEST_Barrel__{k}")
+    sc.export(path)
+    doc, bin_, v = models._read_glb(path)
+    for nd in doc["nodes"]:
+        nd["name"] = re.sub(r"__\d+$", "", nd.get("name", ""))
+    models._write_glb(path, doc, bin_, v)
+    return doc, bin_
+
+
+def _barrels(doc):
+    tree = loadout._Tree(doc)
+    return tree, sorted(tree.named({"test_barrel"}), key=lambda i: tree.world[i][0, 3])
+
+
+CARRIED = {"test_gun": {"test_barrel"}}
+
+
+def test_a_gun_without_its_barrel_takes_a_copy_from_a_whole_one(tmp_path):
+    doc, bin_ = _gun_ship(tmp_path / "s.glb", whole=(1,))
+    _, filled = loadout.fill_parts(doc, bin_, CARRIED, lambda n: pytest.fail("no export needed"))
+    tree, got = _barrels(doc)
+    assert filled == ["TEST_Gun"] * 2 and len(got) == 3
+    ports = sorted(tree.named({"hardpoint_bar"}), key=lambda i: tree.world[i][0, 3])
+    for b, p in zip(got, ports):
+        assert np.allclose(tree.world[b], tree.world[p], atol=1e-6) and tree.parent[b] == p
+    _, again = loadout.fill_parts(doc, bin_, CARRIED, lambda n: None)
+    assert not again
+
+
+def test_a_barrel_hung_on_the_ship_counts_as_the_guns_own(tmp_path):
+    doc, bin_ = _gun_ship(tmp_path / "s.glb", loose=(0, 1, 2))
+    assert loadout.fill_parts(doc, bin_, CARRIED, lambda n: pytest.fail("nothing is missing"))[1] == []
+    doc, bin_ = _gun_ship(tmp_path / "s.glb", loose=(2,))      # and can be copied from there
+    loadout.fill_parts(doc, bin_, CARRIED, lambda n: None)
+    tree, got = _barrels(doc)
+    ports = sorted(tree.named({"hardpoint_bar"}), key=lambda i: tree.world[i][0, 3])
+    assert len(got) == 3 and all(np.allclose(tree.world[b], tree.world[p], atol=1e-6) for b, p in zip(got, ports))
+
+
+def test_with_no_whole_gun_on_the_ship_the_parts_come_from_the_guns_own_export(tmp_path):
+    ship, bin_ = _gun_ship(tmp_path / "s.glb")
+    _gun_ship(tmp_path / "gun.glb", whole=(1,))
+    asked = []
+    out, filled = loadout.fill_parts(ship, bin_, CARRIED, lambda n: asked.append(n) or tmp_path / "gun.glb")
+    models._write_glb(tmp_path / "s.glb", ship, out)
+    assert asked == ["test_gun"] and len(filled) == 3
+    sc = trimesh.load(tmp_path / "s.glb")
+    assert sum(len(sc.geometry[sc.graph[n][1]].faces) for n in sc.graph.nodes_geometry) == 6 * 12
+
+
+def test_carried_parts_skip_items_the_ship_fits_out(build):
+    inst, ship = build
+    rec = catalog.build_dir(inst) / "records" / ROOT
+    gun = rec / "scitem/ships/weapons/behr_lasercannon_s2.json"
+    doc = json.loads(gun.read_text())
+    doc["_RecordValue_"]["Components"].append({"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [
+        _entry("BAR1", "TEST_Barrel_S2"), _entry("AMMO", "TEST_Seat")]}})
+    gun.write_text(json.dumps(doc))
+    (rec / "scitem/ships/weapons/test_barrel_s2.json").write_text(json.dumps(_item("TEST_Barrel_S2", "WeaponAttachment", 2)))
+    con = catalog.connect(inst)
+    con.execute("CREATE TABLE more AS SELECT * FROM assets WHERE record = 'TEST_Seat'")
+    con.execute("UPDATE more SET id = 9999, record = 'TEST_Barrel_S2', geometry = '[\"a/barrel.cga\"]', "
+                "record_path = ?", (f"{ROOT}/scitem/ships/weapons/test_barrel_s2.json",))
+    con.execute("INSERT INTO assets SELECT * FROM more")
+    con.commit()
+    con.close()
+    assert loadout.carried_parts(inst, ship) == {"behr_lasercannon_s2": {"test_barrel_s2"}}
+    p = rec / "spaceships/test_ship.json"
+    p.write_text(p.read_text().replace('"entityClassName": "BEHR_LaserCannon_S2", "entityClassReference": null, "loadout": null',
+                                       '"entityClassName": "BEHR_LaserCannon_S2", "entityClassReference": null, "loadout": '
+                                       + json.dumps({"entries": [_entry("BAR1", "TEST_Seat")]})))
+    assert loadout.carried_parts(inst, ship) == {}
