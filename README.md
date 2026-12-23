@@ -168,6 +168,10 @@ The app stands on the shoulders of some excellent free tools. StarBreaker and cg
 | [Blender](https://www.blender.org) (not included) | The sandbox, the landing gear, weapon, VTOL and flight mode switches, and the FBX, USDZ and `.blend` exports | GPL-3.0 |
 | [three.js](https://threejs.org) | The 3D view | MIT |
 
+## Thanks
+
+A big thank you to **Subproxy** and **Zultek** for testing Meshyard and sending feedback. The app is better for it.
+
 ## For developers
 
 Clone the repo and run the setup script. You'll need Python 3.10 or newer.
