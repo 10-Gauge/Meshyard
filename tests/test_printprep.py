@@ -505,6 +505,39 @@ def test_paint_lines_are_cut_smooth_through_the_triangles():
     assert np.ptp(after) < 0.3 and abs(np.median(after) - 15) < 0.3
 
 
+def _rib_widths(width):
+    """Paint a dark 30 x 12 mm plate with a light rib `width` mm wide down its middle, and
+    measure the rib as printed at steps along it."""
+    plate = trimesh.creation.box(extents=[30, 12, 3])
+    plate.metadata["rgb"] = (60, 60, 60)
+    rib = trimesh.creation.box(extents=[30, width, 0.02])
+    rib.apply_transform(trimesh.transformations.rotation_matrix(0.3, [0, 0, 1]))
+    rib.apply_translation([0, 0, 1.51])
+    rib.metadata["rgb"] = (220, 220, 220)
+    hull = trimesh.creation.box(extents=[30.3, 12.3, 3.3])      # the print sits a skin outside the source
+    for _ in range(6):
+        hull = hull.subdivide()
+    cut, faces, colors = printprep.paint_mesh(hull, [("plate", plate), ("rib", rib)], 2,
+                                              log=lambda *_: None, detail_mm=1.0)
+    assert cut.is_watertight
+    light = cut.submesh([np.nonzero(faces == colors.index("#DCDCDC") + 1)[0]], append=True, repair=False) \
+        if "#DCDCDC" in colors and (faces == colors.index("#DCDCDC") + 1).any() else None
+    if light is None:
+        return np.zeros(1)
+    # area of the rib in each 2 mm step along it
+    c, s = np.cos(0.3), np.sin(0.3)
+    along = light.triangles_center @ [c, s, 0]
+    steps = np.arange(-10, 11, 2.0)
+    return np.histogram(along, steps, weights=light.area_faces)[0] / 2.0
+
+
+def test_thin_ribs_are_painted_whole_or_not_at_all():
+    # 0.3 mm (a Colossus fin rib at 1:100) used to survive in some spots and not in others
+    kept = _rib_widths(0.3)
+    assert kept.min() > 0.55 and kept.max() < 1.1
+    assert _rib_widths(0.05).max() == 0
+
+
 def test_painted_3mf_export_cuts_the_paint_lines(tmp_path):
     import zipfile
     slab = trimesh.creation.box(extents=[10, 6, 0.5])
