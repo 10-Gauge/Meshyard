@@ -251,7 +251,7 @@ class App:
                     log(f"no logo in the game files for {logos.NAMES.get(logo.upper(), logo)}: plate without a logo")
             po = printprep.PrintOptions.from_settings(self.settings, **o)
             log("exporting untextured full-detail model")
-            glb = glb_for("print", log)
+            glb = glb_for(printprep.model_variant(po), log)
             log(f"converting ({po.mode}, " + (f"1:{po.scale:g}" if po.scale > 0 else f"{po.size_mm:g} mm") + ")")
             stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "model"
             out = config.home() / "exports" / f"{stem}_{printprep.file_tag(po)}_{po.mode}"
@@ -411,7 +411,8 @@ def _hex(v) -> str:
     return "#" + h.upper() if len(h) == 6 else ""
 
 
-PRINT_OPTS = {"size_mm": float, "scale": float, "mode": str, "voxel_mm": float, "format": str, "nozzle_mm": float,
+PRINT_OPTS = {"material": str, "size_mm": float, "scale": float, "mode": str, "voxel_mm": float, "format": str,
+              "nozzle_mm": float, "panel_details": bool,
               "min_feature_nozzles": float, "thicken": bool, "hollow_mm": float, "tilt_deg": float, "roll_deg": float,
               "stand": str, "stand_height_mm": float, "part_overrides": dict,
               "stand_shape": str, "stand_text": lambda v: str(v)[:60], "stand_text2": lambda v: str(v)[:60],

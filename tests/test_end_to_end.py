@@ -135,6 +135,28 @@ def test_server_print_flow(env):
     httpd.shutdown()
 
 
+def test_the_model_to_print_carries_the_decal_layer(env, monkeypatch):
+    from scsandbox import catalog, installs, models, relief
+    s = env["settings"]
+    live = installs.pick("LIVE", s)
+    catalog.build(live, s, log=lambda *_: None)
+    con = catalog.connect(live)
+    asset = lambda q: dict(catalog.search(con, q, kind="entity")[1][0])  # noqa: E731
+    plain = models.glb_for(live, s, asset("gladius"), "print", log=lambda *_: None)
+    assert relief.load(plain) is None
+    glb = models.glb_for(live, s, asset("gladius"), "details", log=lambda *_: None)
+    assert len(relief.load(glb)) == 2
+    assert not [p.name for p in glb.parent.iterdir() if "tmp" in p.name or p.suffix == ".part"]
+    made = glb.stat().st_mtime_ns
+    assert models.glb_for(live, s, asset("gladius"), "details", log=lambda *_: None) == glb
+    assert glb.stat().st_mtime_ns == made       # kept, not exported again
+    # no decal layer to be had: the plain model still prints
+    monkeypatch.setenv("FAKE_NO_TEXTURES", "1")
+    said = []
+    arrow = models.glb_for(live, s, asset("arrow"), "details", log=lambda *a: said.append(str(a[0])))
+    assert relief.load(arrow) is None and arrow.exists()
+
+
 def test_cli_print(env, capsys):
     from scsandbox import cli
     assert cli.main(["update", "--channel", "PTU"]) == 0

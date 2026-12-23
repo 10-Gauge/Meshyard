@@ -112,13 +112,15 @@ def cmd_model(a, s):
 
 def cmd_print(a, s):
     inst = installs.pick(a.channel, s)
+    details = False if a.no_panel_details else None
     if a.glb:
         glb, stem = Path(a.asset), Path(a.asset).stem
         key = str(Path(a.asset).resolve())
     else:
         asset = _find_asset(catalog.connect(inst), a.asset)
         print(f"Exporting {asset['name']} from {inst.channel} {inst.version}")
-        glb = models.glb_for(inst, s, asset, "print")
+        wanted = printprep.PrintOptions.from_settings(s, mode=a.mode, panel_details=details)
+        glb = models.glb_for(inst, s, asset, "print" if a.list_thin else printprep.model_variant(wanted))
         if a.paint:
             glb = paints.painted_glb(inst, s, asset, glb, a.paint)
         stem = asset["name"]
@@ -126,8 +128,9 @@ def cmd_print(a, s):
     overrides = {n: {"action": "remove"} for n in a.remove}
     overrides.update({n: {"action": "thicken", "mm": float(mm)} for n, mm in (t.rsplit("=", 1) for t in a.thicken_part)})
     opts = printprep.PrintOptions.from_settings(
-        s, size_mm=a.size, scale=a.scale, mode=a.mode, voxel_mm=a.voxel, format=a.format, nozzle_mm=a.nozzle,
-        min_feature_nozzles=a.min_nozzles, thicken=False if a.no_thicken else None, hollow_mm=a.hollow,
+        s, material=a.material, size_mm=a.size, scale=a.scale, mode=a.mode, voxel_mm=a.voxel, format=a.format,
+        nozzle_mm=a.nozzle, min_feature_nozzles=a.min_nozzles, thicken=False if a.no_thicken else None,
+        panel_details=details, hollow_mm=a.hollow,
         tilt_deg=a.tilt, roll_deg=a.roll, stand=a.stand, stand_height_mm=a.stand_height, part_overrides=overrides or None,
         stand_shape="rect" if (a.plate is not None or a.plate_scale) else None,
         stand_text=a.plate if a.plate is not None else (stem if a.plate_scale else None),
@@ -237,16 +240,20 @@ def main(argv=None):
     channel_args(pr)
     pr.add_argument("asset", help="record name, search text, or a .glb path with --glb")
     pr.add_argument("--glb", action="store_true", help="treat ASSET as a local .glb file")
+    pr.add_argument("--material", choices=list(printprep.MATERIALS),
+                    help="resin keeps much finer detail than filament (default filament)")
     pr.add_argument("--size", type=float, help="longest side in mm")
     pr.add_argument("--scale", type=float, metavar="N", help="print at 1:N instead of a set size (wins over --size)")
     pr.add_argument("--mode", choices=["solid", "parts"])
-    pr.add_argument("--voxel", type=float, help="detail size in mm (solid mode)")
+    pr.add_argument("--voxel", type=float, help="detail size in mm (solid mode, default 0.2 or 0.05 for resin)")
     pr.add_argument("--format", choices=list(printprep.PRINT_FORMATS))
     pr.add_argument("--paint", metavar="PAINT", help="print in one of the ship's paints (a Paint_... item name)")
     pr.add_argument("--colors", type=int, metavar="N", help="3MF: paint the print in N filament colors for Bambu Studio")
     pr.add_argument("--paint-detail", type=float, metavar="MM",
                     help="painted 3MF: color patches smaller than this take the color around them (default 1)")
-    pr.add_argument("--nozzle", type=float, help="nozzle width in mm (default 0.4)")
+    pr.add_argument("--no-panel-details", action="store_true",
+                    help="don't cut the panel lines, bolts and vents into the surface")
+    pr.add_argument("--nozzle", type=float, help="nozzle width, or finest line of a resin printer, in mm (default 0.4 or 0.13)")
     pr.add_argument("--min-nozzles", type=float, help="thicken features thinner than this many nozzle widths (default 3)")
     pr.add_argument("--no-thicken", action="store_true", help="leave thin parts as they are")
     pr.add_argument("--list-thin", action="store_true", help="list slender parts at this size and stop")
