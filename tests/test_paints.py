@@ -1,4 +1,4 @@
-from scsandbox import paints
+from scsandbox import models, paints
 
 
 def _node(tags, palette, sub=()):
@@ -325,3 +325,73 @@ def test_the_hulls_own_material_is_used_not_the_first_one_listed(tmp_path):
     (pkg / "scene.json").write_text(json.dumps({"root_entity": {"material_sidecar": "ship_wikelo_a.materials.json"}}))
     stem, base, liv = paints.livery_sources(pkg, "Ship_Collector", "default")
     assert stem == "ship_wikelo_a" and list(base) == ["ship_wikelo_a"] and liv is None
+def _png_doc(pixels):
+    import io
+
+    import numpy as np
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(np.asarray(pixels, np.uint8)).save(buf, "PNG")
+    data = buf.getvalue()
+    doc = {"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}],
+           "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(data)}]}
+    return doc, data
+
+
+def test_near_black_texture_with_few_shades_goes_plain_instead_of_blotchy():
+    import numpy as np
+    px = np.zeros((32, 32, 3))
+    px[8:16, 8:16] = 2           # grease spots one or two shades off black
+    doc, bin_ = _png_doc(px)
+    pbr = {"baseColorTexture": {"index": 0}}
+    paints._neutral_base_texture(doc, bin_, pbr, {})
+    assert "baseColorTexture" not in pbr
+
+
+def test_dark_texture_with_real_detail_is_lifted():
+    import numpy as np
+    px = np.tile(np.linspace(0, 60, 32)[None, :, None], (32, 1, 3))   # a smooth dark gradient
+    doc, bin_ = _png_doc(px)
+    pbr = {"baseColorTexture": {"index": 0}}
+    paints._neutral_base_texture(doc, bin_, pbr, {})
+    assert pbr["baseColorTexture"]["index"] == 1                       # a lifted copy
+
+
+def _metal(**snap):
+    return {"layer_manifest": [{"layer_snapshot": {"diffuse": [0, 0, 0], "specular": [0.25] * 3, **snap},
+                                "authored_attributes": [{"name": "PaletteTint", "value": "0"},
+                                                        {"name": "TintColor", "value": "0.012,0.007,0.006"}]}]}
+
+
+def test_bare_metal_shows_its_spec_not_its_dark_tint_or_grease_texture():
+    pal = _pal([255, 255, 255], [0, 0, 0], [0, 0, 0])
+    for sm in (_metal(), _metal(metallic=1.0)):      # exports often leave "metallic" out
+        doc = {"materials": [{"name": "krig_wolf_mtl_metal_tilable_brown_086",
+                              "extras": {"source_name": "metal_tilable_brown"},
+                              "pbrMetallicRoughness": {"baseColorFactor": [0.012, 0.007, 0.006, 1],
+                                                       "baseColorTexture": {"index": 0}}}]}
+        paints.repaint(doc, b"", pal, pal, ("krig_wolf", {"metal_tilable_brown": sm}, None))
+        pbr = doc["materials"][0]["pbrMetallicRoughness"]
+        assert "baseColorTexture" not in pbr
+        assert pbr["baseColorFactor"] == [0.25, 0.25, 0.25, 1] and pbr["metallicFactor"] == 1.0
+
+
+def test_paint_with_a_white_spec_is_not_bare_metal():
+    assert models.bare_metal_color(_metal()) == [0.25] * 3
+    assert models.bare_metal_color(_metal(diffuse=[1, 1, 1], specular=[1, 1, 1])) is None
+    assert models.bare_metal_color(_metal(specular=[0.04] * 3)) is None
+    assert models.bare_metal_color({}) is None and models.bare_metal_color(None) is None
+
+
+def test_exported_metal_gets_its_color_once(tmp_path):
+    glb = tmp_path / "ship.glb"
+    mat = lambda **ex: {"extras": {"shader": "HardSurface", "semantic": _metal(), **ex},  # noqa: E731
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.012, 0.007, 0.006, 1], "metallicFactor": 0.0,
+                                                 "baseColorTexture": {"index": 0}}}
+    models._write_glb(glb, {"asset": {"version": "2.0"}, "materials": [mat(), mat(palette_tint=1)]}, b"")
+    assert models.fix_metal_color(glb, lambda *_: None) == 1
+    bare, painted = models._read_glb(glb)[0]["materials"]
+    assert bare["pbrMetallicRoughness"] == {"baseColorFactor": [0.25, 0.25, 0.25, 1], "metallicFactor": 1.0}
+    assert "baseColorTexture" in painted["pbrMetallicRoughness"]     # the paint step's job
+    before = glb.stat().st_mtime_ns
+    assert models.fix_metal_color(glb, lambda *_: None) == 0 and glb.stat().st_mtime_ns == before

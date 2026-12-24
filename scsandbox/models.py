@@ -78,6 +78,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 fix_borrowed_meshes(out, log)
                 fix_item_meshes(out, log)
                 clean_wear(out, log)
+                fix_metal_color(out, log)
             return out
         errors = []
         # this model's files under the old tags (with their paints and poses) are stale now
@@ -116,6 +117,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                         from . import wearpaint
                         wearpaint.paint_worn(out, install, settings, log)
                     clean_wear(out, log)
+                    fix_metal_color(out, log)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
@@ -533,6 +535,59 @@ def _edit_glb_json(glb: Path, edit) -> bool:
             shutil.copyfileobj(f, w, 16 * 1024 * 1024)
     tmp.replace(glb)
     return True
+
+
+def bare_metal_color(semantic: dict | None) -> list[float] | None:
+    """The spec color (linear rgb) of a material whose main layer is bare metal: next to no
+    diffuse and a bright spec. That spec is the color the game shows; the layer's tint only
+    touches its diffuse. None for anything else (paint, plastic, a white spec over white)."""
+    layers = (semantic or {}).get("layer_manifest") or []
+    snap = (layers[0].get("layer_snapshot") or {}) if layers else {}
+    try:
+        diffuse = [float(v) for v in snap["diffuse"][:3]]
+        spec = [float(v) for v in snap["specular"][:3]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(diffuse) < 3 or len(spec) < 3 or max(diffuse) > 0.02 or max(spec) < 0.2:
+        return None
+    return spec
+
+
+def fix_metal_color(glb: Path, log=print) -> int:
+    """Give bare metal its own color. The viewer's export multiplies a metal layer's diffuse
+    map and tint into the base color, though neither shows on metal: the Alpha Wolf's
+    engines came out black, with their grease texture as hard blotches. Parts in a palette
+    color are left to the paint step. Returns materials fixed."""
+    fixed = 0
+
+    def edit(doc) -> bool:
+        nonlocal fixed
+        for m in doc.get("materials", []):
+            ex = m.get("extras") or {}
+            if str(ex.get("shader") or "").lower() != "hardsurface" or ex.get("palette_tint"):
+                continue
+            spec = bare_metal_color(ex.get("semantic"))
+            if spec is None:
+                continue
+            pbr = m.setdefault("pbrMetallicRoughness", {})
+            cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+            color = [*spec, cur[3] if len(cur) > 3 else 1.0]
+            same = all(abs(x - y) < 1e-4 for x, y in zip(cur, color))
+            if same and "baseColorTexture" not in pbr and pbr.get("metallicFactor", 1.0) == 1.0:
+                continue
+            pbr["baseColorFactor"], pbr["metallicFactor"] = color, 1.0
+            pbr.pop("baseColorTexture", None)
+            fixed += 1
+        return fixed > 0
+
+    try:
+        _edit_glb_json(glb, edit)
+    except OSError:  # open elsewhere; fixed on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    if fixed:
+        log(f"gave {fixed} bare metal material(s) their own color")
+    return fixed
 
 
 def drop_empty_meshes(glb: Path, log=print) -> int:
