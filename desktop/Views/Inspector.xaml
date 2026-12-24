@@ -185,7 +185,7 @@
                                       ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
                         </Grid>
                         <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, hatches, vents)" OnContent="On" OffContent="Off"
-                                      ToolTipService.ToolTip="Cuts the panel lines and hatches the game paints on into the surface. Filament gets the main lines, one nozzle wide and shallow. Resin gets all of them, with bolts and vents" />
+                                      ToolTipService.ToolTip="Cuts the panel lines and hatches the game paints on into the surface. On filament, engines, guns and other bare parts get all of them, painted panels only the main lines. Resin gets everything" />
 
                         <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
                         <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />

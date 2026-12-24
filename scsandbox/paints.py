@@ -50,6 +50,18 @@ def ensure_palettes(install: Install, settings: dict, log=print) -> Path:
     return out
 
 
+def painted_materials(glb: Path) -> set[str]:
+    """The names of a model's materials that take its paint. The rest is bare metal, rubber
+    or glass, whatever the paint."""
+    found: set[str] = set()
+
+    def look(doc) -> bool:
+        found.update(m.get("name") or "" for m in doc.get("materials", []) if (m.get("extras") or {}).get("palette_tint"))
+        return False    # nothing to change
+    models._edit_glb_json(Path(glb), look)
+    return found
+
+
 def _rel(path: str) -> str:
     """'file://./../../libs/foundry/records/tintpalettes/x.json' -> 'libs/foundry/.../x.json'"""
     p = path.replace("\\", "/")

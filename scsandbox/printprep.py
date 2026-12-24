@@ -48,7 +48,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import finemesh, paints, patterns, relief
+from . import finemesh, paints, panellines, patterns, relief
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
 # The ship on its stand: nose to +x (the right, seen from the stand's front, the -y
@@ -71,11 +71,11 @@ RESIN_DEEP_MM = 0.8
 # The grid then only has to get the shapes right: about this many voxels, of this size (mm).
 RESIN_VOXELS = 60_000_000
 RESIN_PITCH_MM = (0.08, 0.3)
-# Panel details in filament: only the main lines, one nozzle wide and this many nozzles deep.
-# On the sides a shallow line shows well enough. Where the surface lies flat, the print goes
-# down in steps of up to half a nozzle, and a line has to go all the way through one.
-LINE_DEPTH = 0.4
-FLAT_LINE_DEPTH = 0.6
+# Panel details in filament: one nozzle wide and this many nozzles deep. In machinery that is
+# all of them, elsewhere only the main lines, and shallower ones. Where the surface lies flat,
+# the print goes down in steps of up to half a nozzle, and a line has to go through one.
+DETAIL_DEPTH, FLAT_DETAIL_DEPTH = 0.6, 1.0
+LINE_DEPTH, FLAT_LINE_DEPTH = 0.4, 0.6
 # In resin: everything, one resin line wide and this share of it deep, but deep enough (mm)
 # to still show under paint.
 RESIN_LINE_DEPTH = 0.6
@@ -195,6 +195,7 @@ def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh
     skip = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
                 and not GLOW.search(p)]
     glow_nodes = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if GLOW.search(p)]
+    painted = paints.painted_materials(glb)
     parts = []
     for node in scene.graph.nodes_geometry:
         try:
@@ -221,6 +222,8 @@ def load_parts(glb: Path, exclude: list[str]) -> list[tuple[str, trimesh.Trimesh
         m.apply_transform(transform)
         m.metadata["rgb"] = _part_color(geom, mat)  # for painted 3MF exports
         m.metadata["material"] = mat
+        m.metadata["kind"] = (panellines.PAINTED if mat in painted or not mat
+                              else panellines.GLASS if "glass" in mat.lower() else panellines.BARE)
         pattern = patterns.of_part(geom)
         uv = m.vertex_attributes.pop(paints.PATTERN_UV, None)
         if pattern is not None:
@@ -727,6 +730,7 @@ def _fill_glassless_canopies(scene, by_node: dict) -> list[tuple[str, trimesh.Tr
             hull = trimesh.convex.convex_hull(pts)
         except Exception:
             continue
+        hull.metadata["kind"] = panellines.GLASS
         out.append((f"{node}_glass", hull))
     return out
 
@@ -2317,11 +2321,12 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
             source = finemesh.SurfaceDistance.around(tri, v, RESIN_DEEP_MM + RESIN_SKIN_MM + 0.1 + g.skin,
                                                      max(0.08, 1.6 * detail), near=6)
         if opts.panel_details:
-            depth, flat = LINE_DEPTH * width, FLAT_LINE_DEPTH * width
+            depth, flat = DETAIL_DEPTH * width, FLAT_DETAIL_DEPTH * width
+            lines = LINE_DEPTH * width, FLAT_LINE_DEPTH * width
             if resin:
-                depth, flat = max(RESIN_LINE_DEPTH * width, RESIN_LINE_DEPTH_MM), 0.0
-            drawn = relief.details(v, f, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat,
-                                   main=not resin)
+                depth, flat, lines = max(RESIN_LINE_DEPTH * width, RESIN_LINE_DEPTH_MM), 0.0, None
+            kind = np.repeat([m.metadata.get("kind", panellines.PAINTED) for _, m in parts], [len(m.faces) for _, m in parts])
+            drawn = relief.details(v, f, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat, lines, kind)
         thick, held = g.base.at(v)
         data = np.stack([thick, held.astype(float)], axis=1)
         parent = np.arange(len(f))

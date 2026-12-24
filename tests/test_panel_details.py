@@ -20,12 +20,12 @@ def height_map():
     return h
 
 
-def sheet(w=2.0, d=2.0, lift=1.002, name="hull_Decal_POM", at=(0, 0)):
+def sheet(w=2.0, d=2.0, lift=1.002, name="hull_Decal_POM", at=(0, 0), heights=None):
     """A flat decal lying on top of a hull whose top is 1 m up (Y up)."""
     m = trimesh.Trimesh([[-w / 2 + at[0], lift, -d / 2 + at[1]], [w / 2 + at[0], lift, -d / 2 + at[1]],
                          [w / 2 + at[0], lift, d / 2 + at[1]], [-w / 2 + at[0], lift, d / 2 + at[1]]],
                         [[0, 2, 1], [0, 3, 2]], process=False)
-    occ = Image.fromarray(np.round((1 - height_map()) * 255).astype(np.uint8), "L")
+    occ = Image.fromarray(np.round((1 - (height_map() if heights is None else heights)) * 255).astype(np.uint8), "L")
     m.visual = trimesh.visual.TextureVisuals(
         uv=[[0, 0], [1, 0], [1, 1], [0, 1]],
         material=trimesh.visual.material.PBRMaterial(name=name, occlusionTexture=occ.convert("RGB")))
@@ -150,6 +150,34 @@ def test_filament_leaves_out_what_it_would_blow_up(tmp_path):
         assert (flat - z.min() > 0.07 and z.max() - flat > 0.04) if shows else np.ptp(z) < 0.02
 
 
+def test_bare_parts_keep_the_details_that_painted_ones_lose(tmp_path):
+    """The two halves of a ship have the same short grooves on top. The game's file says which
+    half takes the paint."""
+    grooves = np.full((128, 128), 0.75)
+    for y in range(2, 128, 7):      # 0.22 mm wide at this size, 2.2 mm long
+        grooves[y:y + 2] = np.where(np.arange(128) % 28 < 20, 0.0, 0.75)
+    parts = {}
+    for z, name in ((-1.5, "hull_paint_01"), (1.5, "engine_metal_02")):
+        half = trimesh.creation.box([1.5, 0.4, 3])
+        half.apply_translation([0, 0, z])
+        half.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(name=name))
+        parts |= {name: half, f"plate_{name}": sheet(0.85, 0.85, 0.202, f"{name}_Decal_POM", (0, z), grooves)}
+    glb = write(tmp_path / "ship.glb", parts)
+    doc, bin_, version = models._read_glb(glb)
+    for m in doc["materials"]:
+        if m["name"] == "hull_paint_01":
+            m["extras"] = {"palette_tint": 1}
+    models._write_glb(glb, doc, bin_, version)
+    kinds = {m.metadata["material"]: m.metadata["kind"] for _, m in printprep.load_parts(glb, [])}
+    assert kinds == {"hull_paint_01": panellines.PAINTED, "engine_metal_02": panellines.BARE}
+    rep = printprep.prepare(glb, tmp_path / "a", printprep.PrintOptions(size_mm=100, voxel_mm=0.25, format="stl"), **QUIET)
+    m = trimesh.load(rep["files"][0])
+    s, across = np.linspace(-6, 6, 61), np.linspace(-6, 6, 9)
+    fore, aft = (m.bounds[1, 2] - top_height(m, np.stack(np.meshgrid(x + s, across), axis=-1).reshape(-1, 2)) for x in (25, -25))
+    assert fore.max() < 0.02
+    assert 0.3 < (aft > 0.2).mean() < 0.6 and 0.35 < aft.max() < 0.45
+
+
 @pytest.fixture(scope="module")
 def plate():
     """A flat printed surface, 40 x 30 mm, with its top at z = 0."""
@@ -157,18 +185,25 @@ def plate():
     return relief.Surface(np.asarray(m.vertices) - [0, 0, 1], np.asarray(m.faces), 0.18, 0.68, np.zeros((1, 3, 3)))
 
 
-def main_lines(plate, *lines, width=0.4):
-    """The lines a nozzle that wide draws of these (corner points on the plate, in mm)."""
+def marks_of(*lines, wide=0.08):
+    """What grooves that wide leave on the plate, along these lines (corner points, in mm)."""
     place = []
     for p in lines:
         p = np.array(p, float)
         far = np.append(0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
         at = np.arange(0, far[-1], 0.05)
-        place.append(np.stack([np.interp(at, far, p[:, 0]), np.interp(at, far, p[:, 1]), 0 * at], axis=1))
+        q = np.stack([np.interp(at, far, p[:, 0]), np.interp(at, far, p[:, 1]), 0 * at], axis=1)
+        across = np.gradient(q, axis=0)[:, [1, 0, 2]] * [-1, 1, 0]
+        across /= np.linalg.norm(across, axis=1, keepdims=True)
+        place += [q + across * wide * s for s in (-1 / 3, 0, 1 / 3)]
     place = np.concatenate(place)
-    one = np.full(len(place), 0.05 * 0.08)
-    marks = relief.Marks(place, np.broadcast_to([0, 0, 1.0], place.shape), -one, one, one, 0 * one)
-    return panellines.main_lines(marks, plate, width)
+    one = np.full(len(place), 0.05 * wide / 3)
+    return relief.Marks(place, np.broadcast_to([0, 0, 1.0], place.shape), -one, one, one, 0 * one)
+
+
+def main_lines(plate, *lines, width=0.4):
+    """The lines a nozzle that wide draws of these."""
+    return panellines.main_lines(marks_of(*lines), plate, width)
 
 
 def ring(x, y, w, h):
@@ -242,6 +277,118 @@ def test_lines_hard_against_an_edge_go(plate):
     # one that ends a hair before the edge runs on over it, one in the open doesn't
     (up,) = main_lines(plate, [[0, -8], [0, 14.6]])
     assert up[:, 1].max() > 15.0 and up[:, 1].min() > -8.3
+
+
+# an engine on a hull 90 mm long: ribs and pipes 0.8 mm apart
+ENGINE = (-31.5, -5.5, -14.5, 5.5)
+RIBS = ([[[x, -5], [x, 5]] for x in np.arange(-31, -14.9, 0.8)]
+        + [[[-31, y], [-15, y]] for y in np.arange(-5, 5.5, 2.0)])
+
+
+def squares(x0, y0, x1, y1, step, z=0.0):
+    """A flat surface, as (vertices, triangles)."""
+    x, y = np.meshgrid(np.arange(x0, x1 + step / 2, step), np.arange(y0, y1 + step / 2, step), indexing="ij")
+    i = np.arange(x.size).reshape(x.shape)
+    a, b, c, d = i[:-1, :-1].ravel(), i[1:, :-1].ravel(), i[1:, 1:].ravel(), i[:-1, 1:].ravel()
+    return np.stack([x, y, 0 * x + z], axis=2).reshape(-1, 3), np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)])
+
+
+@pytest.fixture(scope="module")
+def hull():
+    """Its top as it is printed, 90 x 40 mm at z = 0, and the model's triangles right under it."""
+    v, f = squares(-45, -20, 45, 20, 0.25)
+    under, faces = squares(-45, -20, 45, 20, 0.5, -0.18)
+    return v, f, under[faces]
+
+
+def made_of(tri, *bare, glass=()):
+    """What the model's triangles are made of: bare in these boxes (x0, y0, x1, y1), glass in
+    those, painted anywhere else."""
+    kind, mid = np.full(len(tri), panellines.PAINTED), tri.mean(axis=1)
+    for what, boxes in ((panellines.BARE, bare), (panellines.GLASS, glass)):
+        for x0, y0, x1, y1 in boxes:
+            kind[(mid[:, 0] > x0) & (mid[:, 0] < x1) & (mid[:, 1] > y0) & (mid[:, 1] < y1)] = what
+    return kind
+
+
+class Drawn:
+    """Decal sheets that leave these marks."""
+
+    def __init__(self, marks):
+        self._marks = marks
+
+    def __len__(self):
+        return 1
+
+    def marks(self, on, sigma):
+        return self._marks
+
+
+def cut(hull, kind, marks, at, lines=(0.16, 0.24)):
+    """How deep the surface is cut at these spots."""
+    v, f, tri = hull
+    d = relief.details(v, f, tri, Drawn(marks), 0.4, 0.24, 0.18, 0.68, flat=0.4, lines=lines, kind=kind)
+    x = np.array([[*p, 0] for p in at], float)
+    return -d.heights(x, np.broadcast_to([0, 0, 1.0], x.shape))
+
+
+def machinery(hull, kind, *lines, size=1.0):
+    """Which of the hull's vertices count as machinery, with these lines on it."""
+    v, f, tri = hull
+    marks = marks_of(*lines, wide=0.2)
+    marks.place, marks.size = marks.place * size, marks.size * size * size
+    return panellines.machinery(marks, relief.Surface(v * size, f, 0.18, 0.68 * max(size, 1), tri * size, kind=kind))
+
+
+def inside(hull, x0, y0, x1, y1):
+    x, y = hull[0][:, 0], hull[0][:, 1]
+    return (x > x0) & (x < x1) & (y > y0) & (y < y1)
+
+
+def test_an_engine_keeps_all_its_details_and_a_wing_only_the_main_lines(hull):
+    """The same dash and bolt that would look like damage on a smooth wing belong on an
+    engine, and so does a vent right beside it."""
+    vent, dash, line = ring(-14.4, 2, 0.55, 1.5), [[10, 6], [12, 6]], [[-45, 12], [40, 12]]
+    through = [[-40, 0.5], [40, 0.5]]
+    marks, kind = marks_of(*RIBS, vent, dash, line, through, wide=0.2), made_of(hull[2], ENGINE)
+    rib, near, far, on_wing = (-19.8, 2.2), (-14.4, 2.7), (-13.85, 2.7), (11, 6)
+    got = cut(hull, kind, marks, [rib, near, far, (-23, 0.5), on_wing, (10, 12), (10, 0.5)])
+    assert (got[:4] > 0.3).all(), "all there, the line that runs on through the engine too"
+    assert got[4] == 0 and np.allclose(got[5:], 0.24, atol=0.01), "main lines, and shallower"
+    # resin gets the lot
+    assert (cut(hull, kind, marks, [rib, near, far, on_wing, (10, 12)], lines=None) > 0.3).all()
+
+
+@pytest.mark.parametrize("size", (0.4, 1, 5))
+def test_an_engine_is_one_at_any_size(hull, size):
+    busy = machinery(hull, made_of(hull[2], ENGINE), *RIBS, [[10, 6], [12, 6]], [[-45, 12], [40, 12]], size=size)
+    assert busy[inside(hull, -30, -4, -16, 4)].all() and not busy[hull[0][:, 0] > -13.5].any()
+
+
+def test_painted_panels_are_no_engine_however_much_is_on_them(hull):
+    """Big ships have whole hulls full of small panels."""
+    elsewhere = (14.5, -5.5, 31.5, 5.5)
+    assert not machinery(hull, made_of(hull[2], elsewhere), *RIBS).any()
+
+
+def test_a_few_vents_on_bare_metal_are_no_engine(hull):
+    vents = [[[x, -2.5], [x, 2.5]] for x in np.arange(-26, -20.3, 0.8)]
+    assert not machinery(hull, made_of(hull[2], ENGINE), *vents).any()
+
+
+def test_trim_and_window_frames_are_no_engine(hull):
+    """Bare metal as well, and often full of details, but on a hull they look scratched."""
+    strips = [(x, -5.5, x + 0.8, 5.5) for x in np.arange(-31.5, -14.9, 3)]
+    assert not machinery(hull, made_of(hull[2], *strips), *RIBS).any()
+    window = (-26, -2.5, -20, 2.5)
+    assert not machinery(hull, made_of(hull[2], ENGINE, glass=[window]), *RIBS).any()
+    lamp = (-23.4, -0.4, -22.6, 0.4)
+    assert machinery(hull, made_of(hull[2], ENGINE, glass=[lamp]), *RIBS).any()
+
+
+def test_without_any_paint_there_is_no_engine_to_tell_apart(hull):
+    assert not machinery(hull, None, *RIBS).any()
+    assert not machinery(hull, np.full(len(hull[2]), panellines.BARE), *RIBS).any()
 
 
 def test_grooves_are_even_and_as_wide_as_the_nozzle(plate):

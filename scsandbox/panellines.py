@@ -3,9 +3,14 @@
 A panel line on a hull is a centimeter wide: under 0.1 mm on a 1:144 ship. A 0.4 mm nozzle
 draws it five times as wide, and with every vent, bolt and hatch drawn like that the hull
 looks scratched. So the lines are thinned out the way a map maker does it for a small map:
-long lines stay, evenly spaced and with their outlines closed. Small shapes, crowded areas
+long lines stay, evenly spaced and with their outlines closed. Small shapes, crowded spots
 and lines hard against an edge go. The rules count in line widths, so a larger print of the
 same model, or a finer nozzle, keeps more of them.
+
+An engine is the exception. It is nothing but pipes, ribs and bolts, too wide lines still
+look right on it, and without them it is a plain tube. The game tells such parts apart: hull
+panels take the ship's paint, while engines, guns, landing gear and open bays stay bare metal.
+machinery() finds the bare parts that are full of details, and those keep them all.
 """
 from __future__ import annotations
 
@@ -33,6 +38,23 @@ AROUND, SMOOTH = 3.0, 0.7
 # Lines keep this close to where the model has them. A groove is level up to FLOOR from its
 # middle and ends at EDGE.
 STRAY, FLOOR, EDGE = 0.2, 0.28, 0.58
+# What a part of the model is made of: painted in the model's own colors, bare, or a window.
+PAINTED, BARE, GLASS = 0, 1, 2
+# An engine is just as full on a large print, only its details lie farther apart there. So to
+# find machinery the model counts as this many line widths long, whatever its size.
+SPAN = 375.0
+# Machinery is bare. Marks cover CROWDED of what is bare WITHIN this distance, and LARGE of it in
+# one piece (line widths squared). The bare surface around that, up to NEAR, comes along.
+CROWDED, WITHIN, LARGE, NEAR = 0.4, 20.0, 55.0, 6.0
+# Bare trim on a painted hull is no machinery: its surroundings have to be MOSTLY bare. Neither
+# is the frame of a WINDOW at least that large (squared), up to FRAME away from it. Spots no
+# farther apart than TOUCH are one piece.
+MOSTLY, WINDOW, FRAME, TOUCH = 0.65, 150.0, 50.0, 3.5
+# On a model with less paint than this share, nothing tells the machinery from the rest.
+SOME_PAINT = 0.2
+# Shapes that lie MOSTLY this close to machinery go with it: the vents right beside an engine
+# belong to it, and half of one would look broken.
+BESIDE = 3.0
 
 
 def _pairs(a: np.ndarray, b: np.ndarray, weight: np.ndarray, count: int):
@@ -410,6 +432,117 @@ def _drawn(p: np.ndarray, width: float, ring: bool = False) -> np.ndarray:
     before, after = (p[-2:-1], p[1:2]) if ring else (2 * p[:1] - p[1:2], 2 * p[-1:] - p[-2:-1])
     p = np.concatenate([before, p, after])
     return (p[:-2] + 2 * p[1:-1] + p[2:]) / 4
+
+
+def _patches(place: np.ndarray, normal: np.ndarray, size: float):
+    """Spots gathered in small patches, those on the two sides of a thin part apart: which
+    one each belongs to, their middles and normals."""
+    axis = np.argmax(np.abs(normal), axis=1)
+    c = np.floor((place - place.min(axis=0)) / size).astype(np.int64)
+    side = axis * 2 + (normal[np.arange(len(normal)), axis] > 0)
+    _, to = np.unique((c[:, 0] << 42) | (c[:, 1] << 22) | (c[:, 2] << 3) | side, return_inverse=True)
+    to = to.ravel()
+    middle, facing = (np.stack([np.bincount(to, x[:, k]) for k in range(3)], axis=1) / np.bincount(to)[:, None]
+                      for x in (place, normal))
+    return to, middle, facing / np.maximum(np.linalg.norm(facing, axis=1, keepdims=True), 1e-12)
+
+
+def _neighbors(place: np.ndarray, normal: np.ndarray, within: float):
+    """Pairs of spots on the same side that lie that close."""
+    from scipy.spatial import cKDTree
+    a, b = cKDTree(place).query_pairs(within, output_type="ndarray").T
+    ok = _dot(normal[a], normal[b]) > 0.3
+    return a[ok], b[ok]
+
+
+def machinery(marks, surface) -> np.ndarray:
+    """Which vertices of the printed surface belong to machinery: engines, guns, landing gear,
+    open bays. All details can stay there: among pipes and ribs one more line looks right,
+    while on a smooth wing it looks like a scratch."""
+    from scipy.sparse.csgraph import connected_components, dijkstra
+    from scipy.spatial import cKDTree
+    v, none = surface.v, np.zeros(len(surface.v), bool)
+    look = np.ptp(surface.tri.reshape(-1, 3), axis=0).max() / SPAN
+    if surface.kind is None or not len(marks) or look <= 0:
+        return none
+    # the surface in small patches: how large they are, and what the model is made of there
+    to, place, normal = _patches(v, surface.n, 2 * look)
+    n, each = len(place), surface.area()
+    area, order = np.bincount(to, each), np.lexsort((((v - place[to]) ** 2).sum(axis=1), to))
+    kind = surface.shows(v[order[np.append(True, np.diff(to[order]) > 0)]])
+    if area[kind == PAINTED].sum() < SOME_PAINT * area.sum():
+        return none
+    a, b = _neighbors(place, normal, NEAR * look)
+    d = np.linalg.norm(place[a] - place[b], axis=1)
+    touch = d < TOUCH * look
+
+    def around(what):
+        """The sum of it over all patches nearby."""
+        return what + np.bincount(a, what[b], n) + np.bincount(b, what[a], n)
+
+    def large(which, size, least: float):
+        """Those that touch enough others to come to `least` together."""
+        ok = touch & which[a] & which[b]
+        count, group = connected_components(_pairs(a[ok], b[ok], np.ones(ok.sum()), n), directed=False)
+        return which & (np.bincount(group, size * which, count) > least * look * look)[group]
+
+    def reached(which, start, far: float):
+        """Those that aren't farther than that from a start, on the way over the others."""
+        start, ok = np.flatnonzero(which & start), touch & which[a] & which[b]
+        if not len(start):
+            return np.zeros(n, bool)
+        return np.isfinite(dijkstra(_pairs(a[ok], b[ok], d[ok], n), directed=False, indices=start,
+                                    limit=far * look, min_only=True))
+    # bare parts, without trim and window frames
+    bare, window = kind == BARE, large(kind == GLASS, area, WINDOW)
+    body = reached(bare, around(area * bare) > MOSTLY * around(area), NEAR)
+    window |= np.bincount(a, window[b] & touch, n) + np.bincount(b, window[a] & touch, n) > 0
+    body &= ~reached(body, window, FRAME)
+    if not body.any():
+        return none
+    # where the marks crowd together on them. That changes slowly: larger blocks will do to add up
+    marked = np.isfinite(cKDTree(marks.place).query(v, distance_upper_bound=0.6 * look, workers=-1)[0])
+    marked = np.bincount(to, each * marked)
+    block, middle, facing = _patches(place, normal, 5 * look)
+    pairs = cKDTree(place).sparse_distance_matrix(cKDTree(middle), WITHIN * look, output_type="ndarray")
+    i, j = pairs["i"], pairs["j"]
+    ok = body[i] & (_dot(normal[i], facing[j]) > 0.3)
+    some, whole = (np.bincount(i[ok], np.bincount(block, x * bare)[j[ok]], n) for x in (marked, area))
+    return reached(body, large(body & (some > CROWDED * whole), marked, LARGE), NEAR)[to]
+
+
+def beside(marks, within: np.ndarray, lines: list[np.ndarray], width: float) -> np.ndarray:
+    """Which marks go with machinery, when `within` are the ones in it: whole shapes right
+    beside it come along. The main lines go their own way."""
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    left = ~within
+    if lines:
+        d, _ = cKDTree(np.concatenate(lines)).query(marks.place, distance_upper_bound=0.75 * width, workers=-1)
+        left &= ~np.isfinite(d)
+    if not left.any() or not within.any():
+        return within
+    place, normal = marks.place[left], marks.normal[left]
+    d, i = cKDTree(marks.place[within]).query(place, distance_upper_bound=BESIDE * width, workers=-1)
+    near = np.isfinite(d)
+    near[near] = _dot(normal[near], marks.normal[within][i[near]]) > 0.3
+    to, middle, facing = _patches(place, normal, 0.5 * width)
+    a, b = _neighbors(middle, facing, 1.25 * width)
+    count, shape = connected_components(_pairs(a, b, np.ones(len(a)), len(middle)), directed=False)
+    shape = shape[to]
+    out = within.copy()
+    out[left] = (np.bincount(shape, near, count) > MOSTLY * np.bincount(shape, minlength=count))[shape]
+    return out
+
+
+def outside(lines: list[np.ndarray], busy: np.ndarray, surface) -> list[np.ndarray]:
+    """The lines without what runs through machinery, whose own details take over there."""
+    out = []
+    for line in lines:
+        free = ~busy[surface.tree.query(line, workers=-1)[1]]
+        edge = np.flatnonzero(np.diff(np.concatenate([[False], free, [False]]).astype(int)))
+        out += [line[max(a - 3, 0):b + 3] for a, b in zip(edge[::2], edge[1::2]) if b - a > 3]
+    return out
 
 
 def main_lines(marks, surface, width: float) -> list[np.ndarray]:

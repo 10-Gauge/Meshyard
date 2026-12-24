@@ -5,8 +5,9 @@ and leaves gaps of a few millimeters between modeled panels for others. A print 
 both: the sheets would only make slabs, so they are left out, and a 5 mm gap is 0.03 mm
 wide on a 1:144 ship. So they are cut into the finished surface the way model kits do it:
 lines wide and deep enough for the printer to show, bolt heads and plates raised. Resin
-gets them all. A filament nozzle would draw them far too wide, so there panellines picks
-the main lines, and only shapes that print at their own size come along.
+gets them all. A filament nozzle draws them far too wide, which suits an engine and spoils
+a wing: panellines finds the machinery that keeps them all, and picks the main lines for
+everything else, where only shapes that print at their own size come along.
 
 Every sheet and gap leaves marks on the printed surface: how much of a small spot is
 recessed or raised. Blurred to the width of a printed line, they give the shape, and the
@@ -143,12 +144,27 @@ class Surface:
     """The printed surface the details go on: it runs `skin` mm outside the model, more
     where gaps were sealed and thin parts thickened, never more than `far`."""
 
-    def __init__(self, v: np.ndarray, f: np.ndarray, skin: float, far: float, tri: np.ndarray, source=None):
+    def __init__(self, v: np.ndarray, f: np.ndarray, skin: float, far: float, tri: np.ndarray, source=None,
+                 kind: np.ndarray | None = None):
         from scipy.spatial import cKDTree
-        self.v, self.n = v, finemesh.vertex_normals(v, f, 1)
+        self.v, self.f, self.n = v, f, finemesh.vertex_normals(v, f, 1)
         self.skin, self.far, self.tri = skin, far, tri
         self.source = source    # a finemesh.SurfaceDistance to the model around all of it, if there is one
+        self.kind = kind        # what each triangle of the model is made of (panellines.PAINTED ...), if known
         self.tree = cKDTree(v, balanced_tree=False, compact_nodes=False)
+
+    def area(self) -> np.ndarray:
+        """The area around each vertex (mm2)."""
+        t = self.v[self.f]
+        area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) / 6
+        return np.bincount(self.f.ravel(), np.repeat(area, 3), len(self.v))
+
+    def shows(self, p: np.ndarray) -> np.ndarray:
+        """What the model is made of where these spots of the surface show it."""
+        reach = 1.5 * self.far
+        source = self.source or finemesh.SurfaceDistance.around(self.tri, p, reach, 0.6 * self.far)
+        face = np.full(len(p), -1) if source is None else source.query(p, reach)[1]
+        return np.where(face >= 0, self.kind[face], panellines.PAINTED)
 
     def close(self, p: np.ndarray, within: float) -> np.ndarray:
         """Which points lie within that distance of the surface."""
@@ -543,32 +559,47 @@ def _own_size(marks: Marks, width: float) -> np.ndarray:
 
 
 def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None, width: float, depth: float,
-            skin: float, far: float, source=None, flat: float = 0.0, main: bool = False):
-    """The panel details for a printed surface (v, f) of the source triangles tri: lines at
-    least `width` mm wide and `depth` mm deep, up to `flat` where the surface lies flat. With
-    main, only those lines a coarse nozzle can draw without crowding the model (panellines),
-    and the shapes that are large enough to print as they are. None if there is nothing."""
-    on = Surface(v, f, skin, far, tri, source)
+            skin: float, far: float, source=None, flat: float = 0.0, lines: tuple[float, float] | None = None,
+            kind: np.ndarray | None = None):
+    """The panel details for a printed surface (v, f) of the source triangles tri: at least
+    `width` mm wide and `depth` mm deep, up to `flat` where the surface lies flat. With lines,
+    that goes for machinery (kind: what each source triangle is made of). Everywhere else only
+    the main lines are left (panellines), as deep as `lines` says (on the sides, flat), and
+    shapes that are large enough to print as they are. None if there is nothing."""
+    on = Surface(v, f, skin, far, tri, source, kind)
     drawn = sheets.marks(on, SIGMA * width) if sheets is not None and len(sheets) else None
     gaps = seams(on, width)
     found = [m for m in (drawn, gaps) if m is not None]
     if not found:
         return None
-    if not main:
+    if lines is None:
         out = Details(Marks.join(found), width, depth, flat)
         return out if out.busy is not None else None
-    kinds = []
-    if drawn is not None:
-        own = _own_size(drawn, width)
-        if own.any():
-            kinds.append(Details(drawn.pick(own), width, depth, flat))
-            found[0] = drawn.pick(~own)
+    own = _own_size(drawn, width) if drawn is not None else np.zeros(0, bool)
+    large = drawn.pick(own) if own.any() else None
+    if large is not None:
+        found[0] = drawn.pick(~own)
     full = Details(Marks.join(found), width, 1.0)
-    shows = full.heights(full.marks.place, full.marks.normal) < -0.35
-    lines = panellines.main_lines(full.marks.pick(shows), on, width)
-    if lines:
-        kinds.append(panellines.Grooves(lines, on, width, depth, flat))
-    kinds = [k for k in kinds if not isinstance(k, Details) or k.busy is not None]
+    h = full.heights(full.marks.place, full.marks.normal)
+    cut, shows = full.marks.pick(h < -0.35), np.abs(h) > 0.35
+    busy = panellines.machinery(cut, on)
+    main = panellines.main_lines(cut, on, width)
+
+    def inside(marks: Marks) -> np.ndarray:
+        return busy[on.tree.query(marks.place, workers=-1)[1]]
+    within = inside(full.marks)
+    within[shows] = panellines.beside(full.marks.pick(shows), within[shows], main, width)
+    deep, shallow = [full.marks.pick(within)], []
+    if large is not None:
+        within = inside(large)
+        deep.append(large.pick(within))
+        shallow.append(large.pick(~within))
+    kinds = [Details(Marks.join(marks), width, *how) for marks, how in ((deep, (depth, flat)), (shallow, lines))
+             if any(len(m) for m in marks)]
+    kinds = [k for k in kinds if k.busy is not None]
+    main = panellines.outside(main, busy, on)
+    if main:
+        kinds.append(panellines.Grooves(main, on, width, *lines))
     return Together(*kinds) if kinds else None
 
 
