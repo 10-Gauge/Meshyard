@@ -396,3 +396,28 @@ def test_exported_metal_gets_its_color_once(tmp_path):
     assert "baseColorTexture" in painted["pbrMetallicRoughness"]     # the paint step's job
     before = glb.stat().st_mtime_ns
     assert models.fix_metal_color(glb, lambda *_: None) == 0 and glb.stat().st_mtime_ns == before
+
+
+def test_a_see_through_layer_stays_see_through():
+    """The C2's dirt streaks, a dark see-through decal, turned into solid white patches."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    px = np.zeros((32, 32, 4))
+    px[..., :3] = np.linspace(0, 60, 32)[None, :, None]
+    px[:16, :, 3] = 255
+    doc, bin_ = _png_doc(px)
+    mat = lambda sub, mode: {"name": f"Ship_mtl_{sub}", "alphaMode": mode, "extras": {"source_name": sub},  # noqa: E731
+                             "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}
+    doc["materials"] = [mat("dirt", "BLEND"), mat("grille", "MASK")]
+    pal = _pal([124, 134, 112], [70, 74, 64], [161, 135, 83])
+    base = {"dirt": _sub(None), "grille": _sub(None)}
+    bin_, _ = paints.repaint(doc, bin_, pal, pal, ("Ship", base, None))
+    dirt, grille = (m["pbrMetallicRoughness"]["baseColorTexture"]["index"] for m in doc["materials"])
+    assert dirt == 0                    # its own picture
+    assert grille != 0                  # lifted, with its holes kept
+    view = doc["bufferViews"][doc["images"][doc["textures"][grille]["source"]]["bufferView"]]
+    at = view.get("byteOffset", 0)
+    out = np.asarray(Image.open(io.BytesIO(bin_[at:at + view["byteLength"]])))
+    assert out.shape[2] == 4 and (out[:16, :, 3] == 255).all() and (out[16:, :, 3] == 0).all()
