@@ -548,7 +548,7 @@ def bare_metal_color(semantic: dict | None) -> list[float] | None:
         spec = [float(v) for v in snap["specular"][:3]]
     except (KeyError, TypeError, ValueError):
         return None
-    if len(diffuse) < 3 or len(spec) < 3 or max(diffuse) > 0.02 or max(spec) < 0.2:
+    if len(diffuse) < 3 or len(spec) < 3 or max(diffuse) > 0.05 or max(spec) < 0.2:
         return None
     return spec
 

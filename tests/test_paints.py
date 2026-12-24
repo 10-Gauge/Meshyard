@@ -338,14 +338,14 @@ def _png_doc(pixels):
     return doc, data
 
 
-def test_near_black_texture_with_few_shades_goes_plain_instead_of_blotchy():
+def test_a_dark_label_with_two_shades_keeps_its_picture():
     import numpy as np
     px = np.zeros((32, 32, 3))
-    px[8:16, 8:16] = 2           # grease spots one or two shades off black
+    px[::4] = 60                 # the stripes of the Alpha Wolf's "L-22" label
     doc, bin_ = _png_doc(px)
     pbr = {"baseColorTexture": {"index": 0}}
     paints._neutral_base_texture(doc, bin_, pbr, {})
-    assert "baseColorTexture" not in pbr
+    assert "baseColorTexture" in pbr
 
 
 def test_dark_texture_with_real_detail_is_lifted():
@@ -378,6 +378,7 @@ def test_bare_metal_shows_its_spec_not_its_dark_tint_or_grease_texture():
 
 def test_paint_with_a_white_spec_is_not_bare_metal():
     assert models.bare_metal_color(_metal()) == [0.25] * 3
+    assert models.bare_metal_color(_metal(diffuse=[0.032] * 3, specular=[1, 1, 1])) == [1, 1, 1]   # thruster petals
     assert models.bare_metal_color(_metal(diffuse=[1, 1, 1], specular=[1, 1, 1])) is None
     assert models.bare_metal_color(_metal(specular=[0.04] * 3)) is None
     assert models.bare_metal_color({}) is None and models.bare_metal_color(None) is None

@@ -704,8 +704,6 @@ def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: b
 
 # a base color texture darker than this (mean linear luminance) has a dark tint baked in
 DARK_TEXTURE = 0.2
-# fewer distinct shades than this in a dark texture and there's no detail left to lift
-MIN_TEXTURE_LEVELS = 16
 
 
 def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> bytes:
@@ -731,19 +729,13 @@ def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> byt
         lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
         lum = lin @ np.array([0.2126, 0.7152, 0.0722])
         mean = float(lum.mean())
-        if mean < DARK_TEXTURE and len(np.unique((a * 255).round())) < MIN_TEXTURE_LEVELS:
-            # so dark it kept only a few shades: lifted, they turn into hard blotches
-            # (the Alpha Wolf's greasy gunmetal), so the panel goes plain instead
-            cache[ti] = "plain"
-        elif mean < DARK_TEXTURE:
+        if mean < DARK_TEXTURE:
             g = np.clip(lum / max(mean, 1e-4) * 0.85, 0, 1)
             s = np.where(g <= 0.0031308, g * 12.92, 1.055 * np.power(g, 1 / 2.4) - 0.055)
             buf = io.BytesIO()
             Image.fromarray((s * 255).round().astype("uint8"), "L").convert("RGB").save(buf, "PNG")
             bin_, cache[ti] = _add_texture(doc, bin_, buf.getvalue())
-    if cache[ti] == "plain":
-        del pbr["baseColorTexture"]
-    elif cache[ti] is not None:
+    if cache[ti] is not None:
         pbr["baseColorTexture"] = {**t, "index": cache[ti]}
     return bin_
 
