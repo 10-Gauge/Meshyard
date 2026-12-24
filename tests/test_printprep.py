@@ -1151,12 +1151,17 @@ def test_filament_colors_do_not_hang_on_one_lucky_start():
     kept a filament, or not, depending on how the surface happened to be sampled."""
     import numpy as np
     from scsandbox import printprep
+    beige, dark, grey, light, red, glass = range(6)
     paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
-    paint.colors = np.array([[176, 158, 128], [38, 38, 38], [128, 130, 132], [205, 205, 200], [120, 26, 24]], float)
-    paint.glass = np.zeros(5, bool)
+    paint.colors = np.array([[106, 99, 86], [46, 46, 44], [142, 142, 142], [201, 201, 201], [134, 0, 0], [255, 255, 255]], float)
+    paint.glass = np.arange(6) == glass
     paint.pattern_colors = []
-    area = np.array([14000.0, 9000, 2300, 186, 600])
+    points = np.array([[0, 0, 0], [50, 0, 0], [100, 0, 0], [150, 0, 0], [200, 0, 0], [50, 1, 0]], float)   # glass in the dark
+    area = np.array([15300.0, 17800, 2300, 145, 307, 175])
     rng = np.random.default_rng(5)
     for _ in range(20):
-        paint.choose_filaments(np.arange(5), area * rng.uniform(0.95, 1.05, 5), 4)
-        assert len({paint.slot[i] for i in (0, 1, 2, 4)}) == 4, paint.hexes
+        about = area * rng.uniform(0.95, 1.05, 6)
+        paint.choose_filaments(np.arange(6), about, 4, points)     # one of the four goes to the glass
+        assert len({paint.slot[i] for i in (beige, dark, grey, glass)}) == 4, paint.hexes
+        paint.choose_filaments(np.arange(6), about, 5, points)
+        assert len({paint.slot[i] for i in (beige, dark, grey, red, glass)}) == 5, paint.hexes
