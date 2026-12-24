@@ -50,6 +50,7 @@ import numpy as np
 import trimesh
 
 from . import bambu, paints, patterns, split
+from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
 # The ship on its stand: nose to +x (the right, seen from the stand's front, the -y
@@ -168,7 +169,7 @@ class PrintOptions:
 # --- loading, per-part fixes, pose --------------------------------------------
 
 def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -> list[tuple[str, trimesh.Trimesh]]:
-    scene = trimesh.load(str(glb), force="scene")
+    scene = load_scene(glb)
     soft = [re.compile(p) for p in exclude if HELPER_PATTERN.search(p)]
     skip = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
                 and not GLOW.search(p)]

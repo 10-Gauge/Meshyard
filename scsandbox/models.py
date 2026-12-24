@@ -1286,7 +1286,10 @@ def tagged_geometry(record: object) -> tuple[str, set[str]] | None:
 
 
 def _read_glb(path: Path) -> tuple[dict, bytes, int]:
-    data = path.read_bytes()
+    return _split_glb(path.read_bytes())
+
+
+def _split_glb(data: bytes) -> tuple[dict, bytes, int]:
     magic, version, _ = struct.unpack_from("<4sII", data, 0)
     json_len, _ = struct.unpack_from("<II", data, 12)
     doc = json.loads(data[20:20 + json_len])
@@ -1298,17 +1301,20 @@ def _read_glb(path: Path) -> tuple[dict, bytes, int]:
     return doc, bin_, version
 
 
-def _write_glb(path: Path, doc: dict, bin_: bytes, version: int = 2) -> None:
+def _glb_pieces(doc: dict, bin_: bytes, version: int = 2) -> list[bytes]:
+    """The bytes of a GLB file, in order."""
     body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
     body += b" " * (-len(body) % 4)
     bin_ += b"\0" * (-len(bin_) % 4)
+    return [struct.pack("<4sII", b"glTF", version, 12 + 8 + len(body) + 8 + len(bin_)),
+            struct.pack("<II", len(body), 0x4E4F534A), body,
+            struct.pack("<II", len(bin_), 0x004E4942), bin_]
+
+
+def _write_glb(path: Path, doc: dict, bin_: bytes, version: int = 2) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "wb") as w:
-        w.write(struct.pack("<4sII", b"glTF", version, 12 + 8 + len(body) + 8 + len(bin_)))
-        w.write(struct.pack("<II", len(body), 0x4E4F534A))
-        w.write(body)
-        w.write(struct.pack("<II", len(bin_), 0x004E4942))
-        w.write(bin_)
+        w.writelines(_glb_pieces(doc, bin_, version))
     replace_file(tmp, path)
 
 

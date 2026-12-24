@@ -21,6 +21,7 @@ from pathlib import Path
 import trimesh
 
 from . import tools
+from .glbscene import load_scene
 
 TRIMESH_FORMATS = ("glb", "gltf", "obj", "dae", "ply", "stl", "3mf")
 BLENDER_FORMATS = ("fbx", "usdz", "blend")
@@ -70,7 +71,7 @@ def export_asset(glb: Path, out_dir: Path, name: str, fmt: str, settings: dict, 
     elif fmt in BLENDER_FORMATS:
         _blender_export(Path(glb), dst, fmt, settings, log)
     else:
-        scene = trimesh.load(str(glb), force="scene")
+        scene = load_scene(glb)
         if fmt in PRINT_STYLE:
             scene = scene.copy()
             scene.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0]))

@@ -9,7 +9,8 @@ description = "Meshyard: offline game asset browser, Blender sandbox and 3D-prin
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "numpy>=1.24",
+    # below 2.6: manifold3d asks for "1.26.0b1", which lets pip pick numpy's pre-releases
+    "numpy>=1.24,<2.6",
     "scipy>=1.10",
     "trimesh>=4.0",
     "scikit-image>=0.21",
