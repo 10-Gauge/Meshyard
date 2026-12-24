@@ -782,26 +782,25 @@ FLOAT_GAP_M = 0.5
 def _touching_groups(lo, hi, gap: float):
     """Label boxes that touch (within gap), directly or through others."""
     import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
     n = len(lo)
-    par = list(range(n))
-
-    def find(x):
-        while par[x] != x:
-            par[x] = par[par[x]]
-            x = par[x]
-        return x
-    a, b = lo - gap / 2, hi + gap / 2
-    active: list[int] = []
-    for i in np.argsort(a[:, 0]):
-        active = [j for j in active if b[j, 0] >= a[i, 0]]
-        if active:
-            act = np.array(active)
-            for j in act[np.all((a[act] <= b[i]) & (b[act] >= a[i]), axis=1)]:
-                ri, rj = find(int(i)), find(int(j))
-                if ri != rj:
-                    par[ri] = rj
-        active.append(int(i))
-    return np.array([find(i) for i in range(n)])
+    order = np.argsort(lo[:, 0])
+    a, b = lo[order] - gap / 2, hi[order] + gap / 2
+    # sorted by where they start, a box can only touch the ones that start before it ends
+    ends = np.searchsorted(a[:, 0], b[:, 0], side="right")
+    ay, az, by, bz = a[:, 1], a[:, 2], b[:, 1], b[:, 2]
+    rows, cols = [], []
+    for i in range(n):
+        s = slice(i + 1, ends[i])
+        hit = np.flatnonzero((ay[s] <= by[i]) & (by[s] >= ay[i]) & (az[s] <= bz[i]) & (bz[s] >= az[i]))
+        rows.append(np.full(len(hit), i, np.int32))
+        cols.append((hit + i + 1).astype(np.int32))
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    lab = connected_components(coo_matrix((np.ones(len(rows), bool), (rows, cols)), shape=(n, n)), directed=False)[1]
+    out = np.empty(n, int)
+    out[order] = lab
+    return out
 
 
 # a piece of a part has to be further off than a whole part before it counts as stray
