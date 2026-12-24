@@ -587,26 +587,34 @@ class SurfacePaint:
         """(filament colors, filament of each source color, how many) by k-means."""
         uniq = self.colors
         k = int(max(1, min(colors, int(np.count_nonzero(weight)))))
-        # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
+        pairs = self._pattern_pairs(weight)
         rng = np.random.default_rng(1)
-        centers = [uniq[np.argmax(weight)]]
-        for _ in range(1, k):
-            d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
-            centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
-        centers = np.array(centers, float)
-        for _ in range(50):
+        best, least = None, np.inf
+        # One start can settle on poor colors (the Asgard's grey engines went into its beige
+        # hull while a few light bits kept a filament), so take the closest of several.
+        for _ in range(COLOR_STARTS if k > 1 else 1):
+            # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
+            centers = [uniq[np.argmax(weight)]]
+            for _ in range(1, k):
+                d = np.min([np.sum((uniq - c) ** 2, axis=1) for c in centers], axis=0) * weight
+                centers.append(uniq[rng.choice(len(uniq), p=d / d.sum())] if d.sum() > 0 else uniq[0])
+            centers = np.array(centers, float)
+            for _ in range(50):
+                lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
+                new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j])
+                                if weight[lab == j].sum() > 0 else centers[j] for j in range(k)])
+                if np.allclose(new, centers):
+                    break
+                centers = new
             lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-            new = np.array([np.average(uniq[lab == j], axis=0, weights=weight[lab == j])
-                            if weight[lab == j].sum() > 0 else centers[j] for j in range(k)])
-            if np.allclose(new, centers):
-                break
-            centers = new
-        lab = np.argmin(((uniq[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
-        # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
-        # its dark secondary panels lie on top of each other, and as two filaments the wings
-        # came out blotched in both.
-        centers, lab, k = _merge_close_colors(centers, lab, weight, k, self._pattern_pairs(weight))
-        return centers, lab, k
+            # Colors nobody could tell apart share a filament: the Stingray's black matte metal and
+            # its dark secondary panels lie on top of each other, and as two filaments the wings
+            # came out blotched in both.
+            found = _merge_close_colors(centers, lab, weight, k, pairs)
+            off = float((((uniq - found[0][found[1]]) ** 2).sum(1) * weight).sum())
+            if off < least * (1 - 1e-9):
+                best, least = found, off
+        return best
 
     def _around_glass(self, seen, area, points) -> np.ndarray:
         """The printed area of each source color within GLASS_AROUND_MM of glass."""
@@ -733,6 +741,7 @@ GLASS_AROUND_MM = 2.0
 GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
 HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
+COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
 

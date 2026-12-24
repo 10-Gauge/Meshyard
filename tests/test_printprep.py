@@ -1144,3 +1144,19 @@ def test_freeing_a_filament_for_glass_spares_the_big_hull_colors():
         assert paint.slot[0] != paint.slot[1], colors                      # both greys stay
         assert paint.slot[4] != paint.slot[0], colors                      # and the glass shows
     assert len({paint.slot[i] for i in (0, 1, 2)}) == 3
+
+
+def test_filament_colors_do_not_hang_on_one_lucky_start():
+    """The Asgard: its grey engines printed in the hull's beige while a few light bits
+    kept a filament, or not, depending on how the surface happened to be sampled."""
+    import numpy as np
+    from scsandbox import printprep
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[176, 158, 128], [38, 38, 38], [128, 130, 132], [205, 205, 200], [120, 26, 24]], float)
+    paint.glass = np.zeros(5, bool)
+    paint.pattern_colors = []
+    area = np.array([14000.0, 9000, 2300, 186, 600])
+    rng = np.random.default_rng(5)
+    for _ in range(20):
+        paint.choose_filaments(np.arange(5), area * rng.uniform(0.95, 1.05, 5), 4)
+        assert len({paint.slot[i] for i in (0, 1, 2, 4)}) == 4, paint.hexes
