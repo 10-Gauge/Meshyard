@@ -1055,3 +1055,92 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     # the model itself has it on one side only, or there is nothing opposite
     one = np.where(left, fat, 0)
     assert (painted(np.where(left, wide, 0), one) == np.where(left, wide, 0)).all()
+
+
+def _windowed_hull(hull_rgb, glass_rgb, seal_rgb=None, stripe_rgb=None):
+    """A box hull with a 10 x 10 mm window on top (in a 3 mm seal), and a stripe far from it."""
+    from scsandbox import panellines, printprep
+
+    def slab(size, at, rgb, glass=False):
+        m = trimesh.creation.box(size)
+        m.apply_translation(at)
+        m.metadata.update(rgb=rgb, kind=panellines.GLASS if glass else panellines.PAINTED)
+        return m
+    parts = [("hull", slab((60, 30, 10), (0, 0, 0), hull_rgb)), ("window", slab((10, 10, 1), (0, 0, 4.7), glass_rgb, True))]
+    if seal_rgb:
+        parts.append(("seal", slab((16, 16, 1), (0, 0, 4.6), seal_rgb)))
+    if stripe_rgb:
+        parts.append(("stripe", slab((8, 30, 1), (25, 0, 4.7), stripe_rgb)))
+    body = trimesh.creation.box((60, 30, 10.4))
+    for _ in range(6):
+        body = body.subdivide()
+    return body, parts, printprep
+
+
+def _painted_window(colors, **kw):
+    import numpy as np
+    body, parts, printprep = _windowed_hull(**kw)
+    faces, hexes = printprep.paint_faces(body, parts, colors, log=lambda *_: None)
+    rgb = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], float)
+    c = body.triangles_center
+    top = c[:, 2] > 5.1
+    in_window = top & (np.abs(c[:, :2]).max(axis=1) < 4)
+    slot = np.bincount(faces[in_window]).argmax() - 1
+    away = top & (c[:, 0] < -15)
+    return rgb, slot, np.bincount(faces[away]).argmax() - 1, printprep
+
+
+def test_windows_never_print_in_the_color_around_them():
+    import numpy as np
+    black, white, grey = (34, 34, 38), (235, 235, 235), (138, 140, 142)
+    for colors in (2, 4):
+        for hull, glass in ((black, (22, 22, 22)), (white, white), (grey, grey), ((74, 104, 132), (22, 22, 22)), (white, (22, 22, 22))):
+            rgb, window, body, pp = _painted_window(colors, hull_rgb=hull, glass_rgb=glass)
+            lab = pp._lab(rgb)
+            assert np.linalg.norm(lab[window] - lab[body]) >= pp.GLASS_DE, (colors, hull, glass, rgb)
+    # a black seal around it counts as well as the hull
+    rgb, window, body, pp = _painted_window(4, hull_rgb=white, glass_rgb=(22, 22, 22), seal_rgb=black)
+    assert np.linalg.norm(pp._lab(rgb) - pp._lab(rgb[window]), axis=1).tolist().count(0) == 1
+    assert np.sort(np.linalg.norm(pp._lab(rgb) - pp._lab(rgb[window]), axis=1))[1] >= pp.GLASS_DE
+
+
+def test_windows_share_a_filament_used_elsewhere_and_cost_the_least_different_color():
+    black, white, red = (34, 34, 38), (235, 235, 235), (143, 30, 26)
+    # dark glass in a white hull with a black stripe elsewhere: two filaments do
+    rgb, window, body, _ = _painted_window(4, hull_rgb=white, glass_rgb=(22, 22, 22), stripe_rgb=black)
+    assert len(rgb) == 2 and rgb[window].max() < 60
+    # red stripe, black hull, no filament to spare but the glass still gets its own
+    rgb, window, body, _ = _painted_window(3, hull_rgb=black, glass_rgb=(22, 22, 22), stripe_rgb=red)
+    assert len(rgb) == 3 and any(abs(rgb - red).max(axis=1) < 3)
+
+
+def test_glass_is_told_by_its_material():
+    from scsandbox import printprep
+    for name in ("x_mtl_Glass_Ext_01", "x_mtl_glass", "x_mtl_Glass_DarkTint", "x_mtl_window_02", "x_mtl_windshield"):
+        assert printprep.is_glass(name), name
+    for name in ("x_mtl_trim_window_frits_040", "x_mtl_Cockpit_Glass_Trim", "x_mtl_nose_point_color_around_glass",
+                 "x_mtl_fiberglass", "x_mtl_hull_paint", ""):
+        assert not printprep.is_glass(name), name
+    assert printprep.is_glass("x_mtl_canopy_a", {"x_mtl_canopy_a"})
+    assert not printprep.is_glass("x_mtl_screen_glass", {"x_mtl_screen_glass"})   # a display
+
+
+def test_freeing_a_filament_for_glass_spares_the_big_hull_colors():
+    """The Railen: two greys, purple and a few thin cyan strips in four colors."""
+    import numpy as np
+    from scsandbox import printprep
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[150, 150, 150], [96, 96, 98], [90, 40, 110], [170, 215, 215], [255, 255, 255]], float)
+    paint.glass = np.array([False, False, False, False, True])
+    paint.pattern_colors = []
+    seen, area = np.arange(5), np.array([37520.0, 10729, 3224, 71, 209])
+    points = np.array([[0, 0, 0], [50, 0, 0], [100, 0, 0], [150, 0, 0], [0, 1, 0]], float)   # glass in the light grey
+    touching = np.array([[0, 0, 0], [0, 2, 0], [100, 0, 0], [150, 0, 0], [0, 1, 0]], float)   # in both greys
+    paint.choose_filaments(seen, area, 2, touching)
+    assert paint.slot[0] != paint.slot[1] and paint.slot[4] == paint.slot[1]
+    for colors in (2, 4):
+        paint.choose_filaments(seen, area, colors, points)
+        assert len(paint.hexes) <= colors
+        assert paint.slot[0] != paint.slot[1], colors                      # both greys stay
+        assert paint.slot[4] != paint.slot[0], colors                      # and the glass shows
+    assert len({paint.slot[i] for i in (0, 1, 2)}) == 3

@@ -137,6 +137,7 @@ export function createViewer(el, { onMessage } = {}) {
       // measured part by part, before the parts are merged, so stray bits can be left out
       const box = tightBox(current);
       if (box.isEmpty()) { message("The exported model has no visible geometry."); return; }
+      tintGlass(current);
       // A ship is thousands of separate parts (26,000 on a Carrack), one draw call each:
       // big ships crawled. Parts that share a material become one mesh.
       if (meshes > MERGE_MIN_MESHES) current = mergeByMaterial(current);
@@ -547,6 +548,97 @@ function tune(m) {
     m.metalness = 0.35;
   }
   m.needsUpdate = true;
+}
+
+// Windows that would look like the hull around them (the Alpha Wolf's are black on black,
+// other ships have white on white) get the first of these tints that stands out there, the
+// same ones the painted prints use (GLASS_COLORS in printprep.py).
+const GLASS_TINTS = [0x1c2026, 0x4a6884, 0x96bed7, 0xc88c32];   // smoke, steel blue, pale blue, amber
+const GLASS_DE = 25;          // how far apart two colors should be (CIE76)
+const GLASS_DE_MIN = 15;      // near enough to that to pass over amber, which looks least like glass
+const GLASS_AROUND = 0.3;     // meters around the glass that count
+const GLASS_SHARE = 0.1;      // share of that surface a color needs to count
+const GLASS_NAME = /glass|windshield|windscreen|(^|[_ ])windows?([_ ]|$)/i;   // as in printprep.py
+const NOT_GLASS = /frit|frame|trim|seal|rubber|decal|glassfib|fib(er|re)glass|around|paint/i;
+// what can't be seen from outside says nothing about the hull (HIDDEN_SURFACE in printprep.py)
+const INSIDE = /internal|interior|(^|[_\s])dmg|damage|_int_|\/int_|cockpit_int/i;
+const NOT_WINDOW = /mirror|(^|[^d])screen|holo|(^|_)hud(_|$)|monitor|rtt_/i;
+function isGlass(m) {
+  const family = (m.userData.semantic && m.userData.semantic.shader_family) || "";
+  return m.isMeshStandardMaterial && !NOT_WINDOW.test(m.name)
+    && (m.transmission > 0 || /glass/i.test(family) || (GLASS_NAME.test(m.name) && !NOT_GLASS.test(m.name)));
+}
+
+function lab(c) {   // from a linear color
+  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const x = f((0.4124 * c.r + 0.3576 * c.g + 0.1805 * c.b) / 0.95047), y = f(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b),
+    z = f((0.0193 * c.r + 0.1192 * c.g + 0.9505 * c.b) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+
+function tintGlass(root) {
+  const panes = [], rest = [], glass = new Set();
+  root.traverse((o) => {
+    if (!o.isMesh || !o.visible || Array.isArray(o.material) || !o.geometry.attributes.position) return;
+    if (isGlass(o.material)) { panes.push(o); glass.add(o.material); }
+    else if (!o.material.transparent && !INSIDE.test(`${o.name} ${o.material.name}`)) rest.push(o);
+  });
+  if (!panes.length) return;
+  const cell = (v) => `${Math.floor(v.x / GLASS_AROUND)},${Math.floor(v.y / GLASS_AROUND)},${Math.floor(v.z / GLASS_AROUND)}`;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), mid = new THREE.Vector3();
+  // every so many triangles of a mesh is plenty: visit(corner a, middle, area)
+  const triangles = (o, most, visit) => {
+    const g = o.geometry, p = g.attributes.position, ix = g.index, n = Math.floor((ix ? ix.count : p.count) / 3);
+    const step = Math.max(1, Math.floor(n / most));
+    for (let t = 0; t < n; t += step) {
+      const at = (k) => (ix ? ix.getX(3 * t + k) : 3 * t + k);
+      a.fromBufferAttribute(p, at(0)).applyMatrix4(o.matrixWorld);
+      b.fromBufferAttribute(p, at(1)).applyMatrix4(o.matrixWorld);
+      c.fromBufferAttribute(p, at(2)).applyMatrix4(o.matrixWorld);
+      mid.copy(a).add(b).add(c).divideScalar(3);
+      visit(a, mid, b.sub(a).cross(c.sub(a)).length() * step);
+    }
+  };
+  const cells = new Set(), box = new THREE.Box3();
+  for (const o of panes) triangles(o, 4000, (p, m) => { for (const q of [p, m]) { cells.add(cell(q)); box.expandByPoint(q); } });
+  box.expandByScalar(GLASS_AROUND);
+  const near = new Map();   // material -> its area next to glass
+  let total = 0;
+  for (const o of rest) {
+    const t = o.isSkinnedMesh ? null : tightGeometryBounds(o.geometry);
+    if (t && !box.intersectsBox(t.clone().applyMatrix4(o.matrixWorld))) continue;
+    triangles(o, 1000, (p, m, area) => {
+      if (!cells.has(cell(m)) && !cells.has(cell(p))) return;
+      near.set(o.material, (near.get(o.material) || 0) + area);
+      total += area;
+    });
+  }
+  // materials of one color count together
+  const colors = new Map();
+  for (const [m, area] of near) {
+    const k = m.color.getHex();
+    colors.set(k, { color: m.color, area: ((colors.get(k) || {}).area || 0) + area });
+  }
+  const around = [...colors.values()].filter((x) => x.area >= GLASS_SHARE * total).map((x) => lab(x.color));
+  const apart = (color) => { const l = lab(color); return Math.min(...around.map((q) => Math.hypot(l[0] - q[0], l[1] - q[1], l[2] - q[2]))); };
+  const tints = GLASS_TINTS.map((h) => new THREE.Color(h));
+  const most = (list) => list.reduce((p, q) => (apart(q) > apart(p) ? q : p));
+  let best = tints.find((t) => apart(t) >= GLASS_DE && t !== tints[3]) || most(tints.slice(0, 3));
+  if (apart(best) < GLASS_DE_MIN) best = most(tints);
+  for (const m of glass) {
+    const clear = Math.min(m.color.r, m.color.g, m.color.b) > 0.9;
+    if (!clear && apart(m.color) >= GLASS_DE) continue;
+    m.color.copy(best);
+    if (m.transmission > 0) {
+      // a bright version of the tint over a clear pane: a little of it shows on the pane
+      // itself, so it stands out over a dark cockpit, and the cockpit stays visible
+      m.color.multiplyScalar(1 / Math.max(best.r, best.g, best.b, 0.25));
+      m.transmission = Math.min(m.transmission, 0.85);
+      if (m.attenuationColor) m.attenuationColor.setRGB(1, 1, 1);   // near black in the files
+      m.roughness = Math.min(m.roughness, 0.15);
+    }
+    m.needsUpdate = true;
+  }
 }
 
 // A photo studio for reflections: a dim room with a big soft light overhead and two
