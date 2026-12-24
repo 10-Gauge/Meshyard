@@ -34,7 +34,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 21
+POSE_VERSION = 22
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -48,6 +48,8 @@ SCRIPT = Path(__file__).parent / "blender" / "gear_pose.py"
 # the root node of a landing gear item mounted on the ship ("AEGS_Gladius_LandingGear_Front.cdf",
 # "..._LandingGear_BackLeft_Anim"), not the ship's own gear doors or mount points
 GEAR_ITEM = re.compile(r"(?i)landing_?gear.*(\.cdf|\.cga|\.chr|_anim)$")
+# any part of a landing gear, by its own name or one it hangs from
+GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
 GEAR_MOUNT = re.compile(r"(?i)^(hardpoint|helper)_|anchor|door")
 # covers, doors and hatches a bomb's or missile's deploy clip also opens (the Colossus
 # slides its side doors back as the fins swing out): they stay shut with the stabilizers
@@ -291,6 +293,7 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 todo += [(c, follows) for c in nodes[k].get("children", [])]
             return total > 0 and moved >= 0.98 * total
 
+        boned, hidden_parts = [], set()
         hidden = ({gear_item(k) for k in target} - {None}) if hide_gear else set()
         hidden = {h for h in hidden if not posable(h)}
         if hide_gear and not hidden and target and not any(gear_item(k) for k in target):
@@ -303,7 +306,35 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             for k in by_key.get(_key(twin), []) if twin else []:
                 if gear_item(k) == k:
                     hidden.add(k)
-        drop = set()
+        # Parts hanging on bones (the Asgard's rear left leg): the clip moves the bones and
+        # the parts apart, which stretched them into spikes under the ship. A part that
+        # follows the clip itself goes where its own move puts it, like every other part
+        # (and like the print, which has no bones). With the gear up, one that only its
+        # bones move is a leg's main mesh, which can't be posed: it's hidden.
+        def follows(k):
+            while k is not None:
+                if k in target:
+                    return True
+                k = parent.get(k)
+            return False
+
+        def gear_part(k):
+            names = []
+            while k is not None:
+                names.append(nodes[k].get("name", ""))
+                k = parent.get(k)
+            return "door" not in names[0].lower() and any(GEAR_PART.search(n) for n in names)
+
+        skins = doc.get("skins", [])
+        for k in order:
+            sk = nodes[k].get("skin")
+            if nodes[k].get("mesh") is None or sk is None or sk >= len(skins):
+                continue
+            if follows(k):
+                boned.append(k)
+            elif hide_gear and gear_part(k) and any(follows(j) for j in skins[sk].get("joints", [])):
+                hidden_parts.add(k)
+        drop = set(hidden_parts)
         for h in hidden:
             todo = [h]
             while todo:
@@ -316,6 +347,14 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             if nodes[k].pop("mesh", None) is not None:
                 count += 1
             target.pop(k, None)
+        for k in boned + list(hidden_parts):
+            nodes[k].pop("skin", None)
+        # a mesh with bone weights needs a part that has bones
+        still = {nd["mesh"] for nd in nodes if nd.get("mesh") is not None and "skin" in nd}
+        for m in {nodes[k]["mesh"] for k in boned if nodes[k].get("mesh") is not None} - still:
+            for p in doc["meshes"][m].get("primitives", []):
+                for a in [a for a in p.get("attributes", {}) if a.startswith(("JOINTS_", "WEIGHTS_"))]:
+                    del p["attributes"][a]
         new_world = {}
         for k in order:
             p = parent.get(k)
