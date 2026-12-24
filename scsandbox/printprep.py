@@ -520,10 +520,15 @@ class SurfacePaint:
             centers, lab, k = self._reduce(hull, colors)
             tone, slot = self._glass_filament(centers, lab, weight, around)
             if slot is None and k == colors:
-                # no room: the hull's two most alike colors share one (picking its colors
-                # anew mixed the Alpha Wolf's red into its black and kept two greys)
-                centers, lab, k = _merge_close_colors(centers, lab, hull, k, self._pattern_pairs(hull), most=k - 1)
-                tone, slot = self._glass_filament(centers, lab, weight, around)
+                # no room: free the hull color that is missed least (picking its colors anew
+                # mixed the Alpha Wolf's red into its black and kept two greys). Where that
+                # would cost the hull its looks, any of its colors not near the glass will do
+                i, j, differ, lost = _least_missed(centers, lab, hull, self._pattern_pairs(hull))
+                if colors <= 3 or (differ >= GLASS_DE and lost >= HULL_SHARE * hull.sum()):
+                    slot = self._glass_filament(centers, lab, weight, around, any_color=True)[1]
+                if slot is None:
+                    centers, lab, k = _join(centers, lab, hull, i, j)
+                    tone, slot = self._glass_filament(centers, lab, weight, around)
             if slot is None:
                 centers, slot, k = np.vstack([centers, tone]), k, k + 1
             lab = np.where(self.glass, slot, lab)
@@ -567,10 +572,11 @@ class SurfacePaint:
         near = np.isfinite(dist)
         return np.bincount(seen[~pane][near], weights=area[~pane][near], minlength=len(self.colors))
 
-    def _glass_filament(self, centers, lab, weight, around):
+    def _glass_filament(self, centers, lab, weight, around, any_color: bool = False):
         """(color for the glass, the hull filament that already serves or None). The ship's
         own glass color when it stands out from what surrounds it, else the first of
-        GLASS_COLORS that does."""
+        GLASS_COLORS that does. any_color: take the hull filament nearest to it that
+        stands out, whatever its color."""
         share = np.bincount(lab, weights=around, minlength=len(centers))
         hull = _lab(centers)
         beside = share >= GLASS_AROUND_SHARE * max(share.sum(), 1e-9)
@@ -589,7 +595,7 @@ class SurfacePaint:
         apart = np.linalg.norm(hull[:, None] - hull[None, beside], axis=2).min(axis=1)
         alike[apart < GLASS_DE] = np.inf
         best = int(np.argmin(alike))
-        return tone, best if alike[best] < GLASS_ALIKE_DE else None
+        return tone, best if alike[best] < (np.inf if any_color else GLASS_ALIKE_DE) else None
 
     def _pattern_pairs(self, weight) -> list[tuple[int, int]]:
         """Pairs of colors that lie side by side in a pattern and can be told apart: a
@@ -671,6 +677,7 @@ GLASS_DE_MIN = 15.0      # near enough to that to pass over amber, which looks l
 GLASS_AROUND_MM = 2.0
 GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
+HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
 GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
 
@@ -684,11 +691,10 @@ def _lab(rgb: np.ndarray) -> np.ndarray:
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=(), most: int = 0):
+def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=()):
     """Merge the two nearest filament colors while they're within SAME_COLOR_DE; the
     merged color is their area-weighted mix. apart: pairs of source colors that keep
-    filaments of their own when they have them. most: merge down to this many however
-    different they are. Returns (centers, labels, k)."""
+    filaments of their own when they have them. Returns (centers, labels, k)."""
     centers = np.array(centers, float)
     lab = lab.copy()
     while k > 1:
@@ -696,19 +702,39 @@ def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray
         d = np.sqrt(((L[:, None] - L[None]) ** 2).sum(-1))
         np.fill_diagonal(d, np.inf)
         for a, b in apart:
-            if lab[a] != lab[b]:
-                d[lab[a], lab[b]] = d[lab[b], lab[a]] = d[lab[a], lab[b]] + 1000   # last to go
+            d[lab[a], lab[b]] = d[lab[b], lab[a]] = np.inf
         i, j = np.unravel_index(np.argmin(d), d.shape)
-        if d[i, j] >= SAME_COLOR_DE and not 0 < most < k:
+        if d[i, j] >= SAME_COLOR_DE:
             break
-        i, j = min(i, j), max(i, j)
-        wi, wj = weight[lab == i].sum(), weight[lab == j].sum()
-        centers[i] = (centers[i] * wi + centers[j] * wj) / max(wi + wj, 1e-9)
-        lab[lab == j] = i
-        lab[lab > j] -= 1
-        centers = np.delete(centers, j, axis=0)
-        k -= 1
+        centers, lab, k = _join(centers, lab, weight, i, j)
     return centers, lab, k
+
+
+def _join(centers, lab, weight, i: int, j: int):
+    """Filaments i and j as one, in their area-weighted mix: (centers, labels, k)."""
+    i, j = min(i, j), max(i, j)
+    centers, lab = centers.copy(), lab.copy()
+    wi, wj = weight[lab == i].sum(), weight[lab == j].sum()
+    centers[i] = (centers[i] * wi + centers[j] * wj) / max(wi + wj, 1e-9)
+    lab[lab == j] = i
+    lab[lab > j] -= 1
+    return np.delete(centers, j, axis=0), lab, len(centers) - 1
+
+
+def _least_missed(centers, lab, weight, apart=()):
+    """The two filaments that change the model least as one: alike, or one of them hardly
+    used. (By likeness alone the Railen lost its dark grey panels while a few thin cyan
+    strips kept a filament.) Returns (i, j, how different they are, the area of the smaller)."""
+    L = _lab(centers)
+    d = np.sqrt(((L[:, None] - L[None]) ** 2).sum(-1))
+    w = np.bincount(lab, weights=weight, minlength=len(centers))
+    cost = d ** 2 * (w[:, None] * w[None]) / np.maximum(w[:, None] + w[None], 1e-9)
+    for a, b in apart:
+        if lab[a] != lab[b]:
+            cost[lab[a], lab[b]] = cost[lab[b], lab[a]] = cost[lab[a], lab[b]] + 1e12   # last to go
+    np.fill_diagonal(cost, np.inf)
+    i, j = np.unravel_index(np.argmin(cost), cost.shape)
+    return int(i), int(j), float(d[i, j]), float(min(w[i], w[j]))
 
 
 def _smooth_labels(mesh: trimesh.Trimesh, labels: np.ndarray, k: int, passes: int = 5) -> np.ndarray:

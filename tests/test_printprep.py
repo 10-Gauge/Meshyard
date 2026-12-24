@@ -941,3 +941,21 @@ def test_glass_is_told_by_its_material():
         assert not printprep.is_glass(name), name
     assert printprep.is_glass("x_mtl_canopy_a", {"x_mtl_canopy_a"})
     assert not printprep.is_glass("x_mtl_screen_glass", {"x_mtl_screen_glass"})   # a display
+
+
+def test_freeing_a_filament_for_glass_spares_the_big_hull_colors():
+    """The Railen: two greys, purple and a few thin cyan strips in four colors."""
+    import numpy as np
+    from scsandbox import printprep
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[150, 150, 150], [96, 96, 98], [90, 40, 110], [170, 215, 215], [255, 255, 255]], float)
+    paint.glass = np.array([False, False, False, False, True])
+    paint.pattern_colors = []
+    seen, area = np.arange(5), np.array([37520.0, 10729, 3224, 71, 209])
+    points = np.array([[0, 0, 0], [50, 0, 0], [100, 0, 0], [150, 0, 0], [0, 1, 0]], float)   # glass in the light grey
+    for colors in (2, 4):
+        paint.choose_filaments(seen, area, colors, points)
+        assert len(paint.hexes) <= colors
+        assert paint.slot[0] != paint.slot[1], colors                      # both greys stay
+        assert paint.slot[4] != paint.slot[0], colors                      # and the glass shows
+    assert len({paint.slot[i] for i in (0, 1, 2)}) == 3
