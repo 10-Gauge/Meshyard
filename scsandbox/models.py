@@ -24,6 +24,8 @@ VARIANTS = {
     "preview": ("export_entity_preview", "1"),
     "full": ("export_entity", "0"),
     "print": ("export_entity_print", "0"),
+    # the print model with its panel details: decal sheets that carry height maps
+    "details": ("export_entity_details", "0"),
 }
 # Cache file tag per variant; bump when a variant's export settings change.
 # The -e tags: models cached before the part repairs matched by item could keep a part
@@ -35,7 +37,8 @@ VARIANTS = {
 # preview-h: big ships were shown with their distance mesh, whose torn hull broke up the paint.
 FILE_TAG = {"print": "print-g",     # exported with material names
             "full": "full-g",
-            "preview": "preview-h"}  # LOD 1, eighth-size textures, no lights
+            "preview": "preview-h",  # LOD 1, eighth-size textures, no lights
+            "details": "details-a"}
 OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e", "full-f"),
             "preview": ("preview-d", "preview-e", "preview-f", "preview-g")}
 # Past this the viewer model is exported again without its interior, which is over half of
@@ -46,6 +49,9 @@ HELPER_GEOMETRY = re.compile(r"(?i)no_?coll?ide|collision|local_?grid|_proxy")
 # How long a model made from raw geometry stands in before its export is tried again.
 RETRY_AFTER_S = 300
 _failed: dict[str, float] = {}      # model file -> when its export last failed
+# Print models past this (capital ships) take their panel details from the viewer model: a
+# textured export at full detail would run to gigabytes, for lines far too fine to print.
+DETAILS_MAX_BYTES = 400 * 2**20
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -90,6 +96,8 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
         raise ValueError(f"variant must be one of {list(VARIANTS)}")
     from . import loadout
     out = models_dir(install) / f"{_safe(asset['record'])}.{FILE_TAG.get(variant, variant)}.glb"
+    if variant == "details":
+        return _with_details(install, settings, asset, out, log)
     with _lock(str(out)):
         if out.exists() and out.stat().st_size > 0 and not (asset["kind"] == "entity" and _export_again(out)):
             if asset["kind"] == "entity":
@@ -173,6 +181,46 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
             except tools.ToolError as e:
                 errors.append(str(e))
         raise tools.ToolError(f"Could not build a model for {asset['record']}:\n" + "\n---\n".join(errors[-3:]))
+
+
+def _with_details(install: Install, settings: dict, asset: dict, out: Path, log=print) -> Path:
+    """The print model with the decal sheets its panel details come from (see relief.py).
+    Those are only in a textured export, which is thrown away once they are copied."""
+    from . import relief
+    plain = glb_for(install, settings, asset, "print", log)
+    if asset["kind"] != "entity":
+        return plain
+    with _lock(str(out)):
+        if out.exists() and out.stat().st_size > 0 and out.stat().st_mtime >= plain.stat().st_mtime:
+            return out
+        log("exporting the decal layer for the panel details")
+        textured = out.with_name(out.name + ".tmp.glb")
+        part = out.with_name(out.name + ".part")
+        try:
+            source = None
+            if plain.stat().st_size <= DETAILS_MAX_BYTES:
+                record = _record(install, asset)
+                try:
+                    export_entity(settings, VARIANTS["details"][0], install, asset, textured, "0",
+                                  item_geometry_tag(record), log)
+                    source = textured if textured.exists() else None
+                except tools.ToolError as e:
+                    log(f"no textured export at full detail ({str(e).strip().splitlines()[-1][:200]}), using the viewer model's")
+            source = source or glb_for(install, settings, asset, "preview", log)
+            shutil.copyfile(plain, part)
+            n = relief.add_sheets(part, source, log)
+            log(f"{n} decal sheet(s) with panel details" if n else "this model has no decals with height maps")
+            replace_file(part, out)
+            return out
+        except (tools.ToolError, OSError, ValueError, KeyError) as e:
+            log(f"panel details from decals skipped: {e}")
+            return plain
+        finally:
+            for f in (textured, part):
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def package_for(install: Install, settings: dict, asset: dict, lod: str = "1", log=print) -> Path:

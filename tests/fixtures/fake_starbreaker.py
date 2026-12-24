@@ -4,6 +4,13 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+
+
+def np_eye():
+    import numpy as np
+    return np.eye(4)
+
+
 p4k = os.environ.get("SC_DATA_P4K", "")
 assert p4k.endswith("Data.p4k"), "SC_DATA_P4K not set"
 channel = Path(p4k).parent.name
@@ -56,6 +63,28 @@ elif args[:2] == ["entity", "export"]:
     scene.add_geometry(trimesh.creation.capsule(height=16, radius=2), node_name="hull")
     w = trimesh.creation.box([10, 0.2, 4]); scene.add_geometry(w, node_name="wings")
     scene.add_geometry(trimesh.creation.box([40, 40, 40]), node_name="hull_collision")
+    if "--materials" in args and opt("--materials") == "textures":
+        if os.environ.get("FAKE_NO_TEXTURES"):
+            print("out of memory", file=sys.stderr); sys.exit(4)
+        # textured exports have the decals too: here a sheet with one groove on a wing
+        import numpy as np
+        from PIL import Image
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from scsandbox import models
+        up = np.full((32, 32, 3), 64, np.uint8)      # the height map, stored upside down
+        up[14:18] = 255
+        plate = trimesh.Trimesh([[2, 0.102, -1], [4, 0.102, -1], [4, 0.102, 1], [2, 0.102, 1]], [[0, 2, 1], [0, 3, 2]], process=False)
+        plate.visual = trimesh.visual.TextureVisuals(uv=[[0, 0], [1, 0], [1, 1], [0, 1]], material=trimesh.visual.material.PBRMaterial(
+            name="panel_pom", occlusionTexture=Image.fromarray(up)))
+        scene.add_geometry(plate, node_name="wing_panel", geom_name="wing_panel", parent_node_name="wings")
+        scene.export(out)
+        doc, data, version = models._read_glb(Path(out))
+        doc["materials"][0]["extras"] = {"semantic": {"is_decal": True, "bundled_fallbacks": ["occlusion_from_height"],
+                                                      "public_params": {"PomDisplacement": 0.01, "PomHeightBias": 0.75}}}
+        models._write_glb(Path(out), doc, data, version)
+        sys.exit()
+    # the plain export keeps the decal's part, without a mesh
+    scene.graph.update(frame_to="wing_panel", frame_from="wings", matrix=np_eye())
     scene.export(out)
 else:
     print("unknown args", args, file=sys.stderr); sys.exit(1)

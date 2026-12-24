@@ -52,6 +52,7 @@ def self_test() -> int:
                                                             stand=stand, stand_shape="rect", stand_text="Test")
                 rep = printprep.prepare(glb, Path(d) / f"{mode}-{stand}", opts, log=lambda *_: None)
                 assert rep["files"] and rep.get("thickened"), rep
+                assert mode != "solid" or rep["triangles"] < 60_000, rep    # flat faces reduced
             for fmt in ("obj", "dae", "gltf", "stl"):
                 exporters.export_asset(glb, Path(d) / "models", "box", fmt, {}, log=lambda *_: None)
         lines.append("SELF-TEST OK")

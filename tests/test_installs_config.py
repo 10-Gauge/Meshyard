@@ -13,6 +13,16 @@ def test_save_writes_only_changes(tmp_path, monkeypatch):
     assert config.load()["commands"] == config.DEFAULTS["commands"]
 
 
+def test_an_old_default_makes_way_for_the_new_one(tmp_path, monkeypatch):
+    """Old versions saved every print setting along with the one that was changed. A least
+    thickness of three nozzle widths among them was nobody's choice."""
+    monkeypatch.setenv("MESHYARD_HOME", str(tmp_path))
+    everything = {**config.DEFAULTS["print"], "size_mm": 200, "min_feature_nozzles": 3}
+    for saved, used in ((everything, 4), ({"min_feature_nozzles": 3}, 3)):
+        config.settings_path().write_text(json.dumps({"print": saved}))
+        assert config.load()["print"]["min_feature_nozzles"] == used
+
+
 def test_root_can_be_the_channel_folder(tmp_path):
     live = tmp_path / "SomeGame" / "LIVE"
     live.mkdir(parents=True)

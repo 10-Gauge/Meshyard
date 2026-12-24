@@ -16,7 +16,7 @@ dependencies = [
     "scikit-image>=0.21",
     "lxml>=4.9",
     "networkx>=3.0",
-    "fast-simplification>=0.1.7",
+    "fast-simplification>=0.2.0",
     "manifold3d>=4.0",
     "pycollada>=0.8",
 ]
