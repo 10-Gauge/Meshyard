@@ -953,6 +953,9 @@ def test_freeing_a_filament_for_glass_spares_the_big_hull_colors():
     paint.pattern_colors = []
     seen, area = np.arange(5), np.array([37520.0, 10729, 3224, 71, 209])
     points = np.array([[0, 0, 0], [50, 0, 0], [100, 0, 0], [150, 0, 0], [0, 1, 0]], float)   # glass in the light grey
+    touching = np.array([[0, 0, 0], [0, 2, 0], [100, 0, 0], [150, 0, 0], [0, 1, 0]], float)   # in both greys
+    paint.choose_filaments(seen, area, 2, touching)
+    assert paint.slot[0] != paint.slot[1] and paint.slot[4] == paint.slot[1]
     for colors in (2, 4):
         paint.choose_filaments(seen, area, colors, points)
         assert len(paint.hexes) <= colors

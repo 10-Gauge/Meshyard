@@ -593,6 +593,10 @@ class SurfacePaint:
         # a filament the hull uses elsewhere will do if it is about that color
         alike = np.linalg.norm(hull - _lab(tone), axis=1)
         apart = np.linalg.norm(hull[:, None] - hull[None, beside], axis=2).min(axis=1)
+        if any_color and not (apart >= GLASS_DE).any() and share.sum() > 0:
+            # all of them touch the glass: at least not the one there is most of
+            apart = np.linalg.norm(hull - hull[np.argmax(share)], axis=1)
+            apart[apart >= GLASS_DE_MIN] += GLASS_DE
         alike[apart < GLASS_DE] = np.inf
         best = int(np.argmin(alike))
         return tone, best if alike[best] < (np.inf if any_color else GLASS_ALIKE_DE) else None
