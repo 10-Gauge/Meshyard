@@ -254,6 +254,21 @@ def _solid(place, way, thin, width: float) -> bool:
     return bool(far[-1] - 3 * gaps >= LONG * width)
 
 
+def _closed(line: np.ndarray, rest: list[np.ndarray], place, width: float) -> np.ndarray:
+    """The line and the pieces, each too short to be a line, that lead from its one end around
+    to the other. Only the line where none do."""
+    ends = place[np.array([(x[0], x[-1]) for x in rest], int).reshape(-1, 2)]
+    free, out = np.ones(len(rest), bool), line
+    while np.linalg.norm(place[out[-1]] - place[line[0]]) > BRIDGE * width:
+        d = np.where(free[:, None], np.linalg.norm(ends - place[out[-1]], axis=2), np.inf)
+        if not free.any() or d.min() > BRIDGE * width:
+            return line
+        k, e = np.unravel_index(np.argmin(d), d.shape)
+        free[k] = False
+        out = np.concatenate([out, rest[k][::-1 if e else 1]])
+    return out
+
+
 def _doubles(line: np.ndarray, place, along, width: float) -> bool:
     """Whether a line mostly runs back beside itself: the outline of a slot."""
     from scipy.spatial import cKDTree
@@ -719,12 +734,12 @@ def main_lines(marks, surface, width: float) -> list[np.ndarray]:
     if not ok.any():
         return []
     bridges = _bridges(place, normal, a[ok], b[ok], width)
-    lines, thin = _strands(place, np.append(a[ok], bridges[0]), np.append(b[ok], bridges[1]), SHORT * width), np.zeros(len(place), bool)
-    if not lines:
-        return []
-    for line in lines:
-        thin[line] = _on_a_wing(place[line], normal[line], surface)
-    lines = [x for x in lines if _solid(place, x, thin, width)]
+    strands, thin = _strands(place, np.append(a[ok], bridges[0]), np.append(b[ok], bridges[1]), REST * width), np.zeros(len(place), bool)
+    for line in strands:
+        if _length(place, line)[-1] >= SHORT * width:
+            thin[line] = _on_a_wing(place[line], normal[line], surface)
+    solid = [_solid(place, x, thin, width) for x in strands]
+    lines, rest = ([x for x, long in zip(strands, solid) if long == which] for which in (True, False))
     if not lines:
         return []
     lines, place, normal, along, gaps = _filled(lines, bridges, place, normal, along, width)
@@ -734,7 +749,7 @@ def main_lines(marks, surface, width: float) -> list[np.ndarray]:
     some = np.concatenate(lines)
     smooth = np.ones(len(place))
     smooth[some] = _smooth_around(place[some], normal[some], surface, width)
-    lines = [x for x in lines if smooth[x].mean() > SMOOTH and not _doubles(x, place, along, width)]
+    lines = [x for x in lines if smooth[x].mean() > SMOOTH and not _doubles(_closed(x, rest, place, width), place, along, width)]
     if not lines:
         return []
     lines.sort(key=lambda x: -_length(place, x)[-1])

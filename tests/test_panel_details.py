@@ -262,6 +262,13 @@ def test_an_outline_stays_whole_around_its_corners(plate):
     assert np.linalg.norm(lines[0][0] - lines[0][-1]) < 0.15, "closed"
 
 
+def test_a_narrow_hatch_goes_even_if_a_handle_breaks_its_outline(plate):
+    """One piece of it is long enough for a line, the other one isn't."""
+    long, short = [[1.7, 2.5], [2.2, 3], [5, 3], [5, 4.1], [-5, 4.1], [-5.6, 3.8]], [[-5, 3], [0.6, 3]]
+    assert len(main_lines(plate, long)) == 1
+    assert not main_lines(plate, long, short)
+
+
 def test_short_ends_past_a_crossing_go(plate):
     frame, line = [[-15, 0], [15, 0]], [[0, -10], [0, 4]]
     lines = main_lines(plate, frame, line)
