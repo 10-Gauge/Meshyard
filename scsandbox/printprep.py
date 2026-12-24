@@ -564,14 +564,19 @@ class SurfacePaint:
             centers, lab, k = self._reduce(hull, colors)
             tone, slot = self._glass_filament(centers, lab, weight, around)
             if slot is None and k == colors:
-                # no room: free the hull color that is missed least (picking its colors anew
-                # mixed the Alpha Wolf's red into its black and kept two greys). Where that
-                # would cost the hull its looks, any of its colors not near the glass will do
-                i, j, differ, lost = _least_missed(centers, lab, hull, self._pattern_pairs(hull))
+                # no room: the hull makes do with one color less. Where that would cost it its
+                # looks, any of its colors not near the glass will do for the glass
+                pairs = self._pattern_pairs(hull)
+                i, j, differ, lost = _least_missed(centers, lab, hull, pairs)
                 if colors <= 3 or (differ >= GLASS_DE and lost >= HULL_SHARE * hull.sum()):
                     slot = self._glass_filament(centers, lab, weight, around, any_color=True)[1]
                 if slot is None:
-                    centers, lab, k = _join(centers, lab, hull, i, j)
+                    # colors picked anew fit better than two of them mixed (the Asgard's grey
+                    # engines went into its beige hull), unless a pattern would lose one
+                    fewer = self._reduce(hull, colors - 1)
+                    if any(lab[a] != lab[b] and fewer[1][a] == fewer[1][b] for a, b in pairs):
+                        fewer = _join(centers, lab, hull, i, j)
+                    centers, lab, k = fewer
                     tone, slot = self._glass_filament(centers, lab, weight, around)
             if slot is None:
                 centers, slot, k = np.vstack([centers, tone]), k, k + 1
