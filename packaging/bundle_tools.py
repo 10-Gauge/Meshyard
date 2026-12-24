@@ -4,6 +4,7 @@
 
 Contents (each top-level folder is unpacked to %LOCALAPPDATA%\\Meshyard\\tools\\<name>):
     starbreaker/        StarBreaker CLI (latest release; MIT)
+    starbreaker_older/  StarBreaker 0.3.2, for the few ships whose animations 0.4.0 can't export
     starbreaker_addon/  StarBreaker's Blender add-on from the same release
     cgf_converter/      cgf-converter (latest release; GPL-2.0)
     blender/            only with --with-blender: portable Blender (GPL-3.0) with both
@@ -33,6 +34,7 @@ CACHE = ROOT / "build" / "cache"
 SOURCES = {
     "starbreaker": ("StarBreaker", "https://github.com/diogotr7/StarBreaker", "diogotr7/StarBreaker"),
     "starbreaker_addon": ("StarBreaker Blender add-on", "https://github.com/diogotr7/StarBreaker", "diogotr7/StarBreaker"),
+    "starbreaker_older": ("StarBreaker", "https://github.com/diogotr7/StarBreaker", "diogotr7/StarBreaker"),
     "cgf_converter": ("cgf-converter (Cryengine Converter)", "https://github.com/Markemp/Cryengine-Converter",
                       "Markemp/Cryengine-Converter"),
 }
@@ -109,6 +111,7 @@ def main() -> int:
         print(" ", tools.update_tool("starbreaker", force=True))
         print(" ", tools.update_starbreaker_addon(force=True))
         print(" ", tools.update_tool("cgf_converter", force=True))
+        print(" ", tools.older_starbreaker().parent.name, tools.OLDER_VERSION)
         versions = {t: (tdir / t / "VERSION").read_text().strip() for t in SOURCES}
         for t, (name, url, repo) in SOURCES.items():
             spdx, text = _license(repo)

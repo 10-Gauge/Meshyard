@@ -13,6 +13,7 @@ import shutil
 import struct
 import re
 import threading
+import time
 from pathlib import Path
 
 from . import catalog, tools
@@ -40,6 +41,11 @@ OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e
 # Past this the viewer model is exported again without its interior, which is over half of
 # a big ship's file (the Polaris: 475 MB with it, 181 MB without).
 PREVIEW_MAX_BYTES = 250 * 2**20
+# Raw geometry files that hold a ship's collision shape or grid, not the ship.
+HELPER_GEOMETRY = re.compile(r"(?i)no_?coll?ide|collision|local_?grid|_proxy")
+# How long a model made from raw geometry stands in before its export is tried again.
+RETRY_AFTER_S = 300
+_failed: dict[str, float] = {}      # model file -> when its export last failed
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -59,13 +65,33 @@ def models_dir(install: Install) -> Path:
     return d
 
 
+def _is_stand_in(glb: Path) -> bool:
+    """True for a model converted from raw geometry because its export failed."""
+    try:
+        with open(glb, "rb") as f:
+            magic, _, _, json_len, _ = struct.unpack("<4sIIII", f.read(20))
+            if magic != b"glTF":
+                return False
+            made_by = (json.loads(f.read(json_len)).get("asset") or {}).get("generator") or ""
+    except (OSError, ValueError, struct.error):
+        return False
+    return "cryengine converter" in made_by.lower()
+
+
+def _export_again(glb: Path) -> bool:
+    """A stand-in must not stay: an export can fail once (a PC short of memory) and work
+    the next time. Tried again on a later load, but not on every one."""
+    failed = _failed.get(str(glb))
+    return (failed is None or time.monotonic() - failed > RETRY_AFTER_S) and _is_stand_in(glb)
+
+
 def glb_for(install: Install, settings: dict, asset: dict, variant: str = "preview", log=print) -> Path:
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {list(VARIANTS)}")
     from . import loadout
     out = models_dir(install) / f"{_safe(asset['record'])}.{FILE_TAG.get(variant, variant)}.glb"
     with _lock(str(out)):
-        if out.exists() and out.stat().st_size > 0:
+        if out.exists() and out.stat().st_size > 0 and not (asset["kind"] == "entity" and _export_again(out)):
             if asset["kind"] == "entity":
                 if "fps_weapons" in (asset.get("subcategory") or ""):
                     complete_weapon(out, install, settings, asset, log)
@@ -120,11 +146,17 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                         wearpaint.paint_worn(out, install, settings, log)
                     clean_wear(out, log)
                     fix_metal_color(out, log)
+                    _failed.pop(str(out), None)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
             except tools.ToolError as e:
                 errors.append(str(e))
-                log(f"entity export failed for {asset['record']}, trying raw geometry")
+                log(f"entity export failed for {asset['record']}, trying raw geometry: {str(e)[-500:]}")
+            _failed[str(out)] = time.monotonic()
+            try:
+                out.unlink(missing_ok=True)     # half a file would be taken for the model
+            except OSError:
+                pass  # open in the viewer; the raw geometry replaces it
         geometry = json.loads(asset.get("geometry") or "[]")
         # A .cdf only wraps a mesh (some guns: an empty attachment list that StarBreaker
         # rejects); try the meshes it would load, which share its name.
@@ -133,6 +165,8 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
             if g.lower().endswith(".cdf"):
                 meshes += [g[:-4] + ext for ext in (".cga", ".cgf", ".skin", ".chr")]
         geometry = meshes or geometry
+        if asset["kind"] == "entity":
+            geometry = [g for g in geometry if not HELPER_GEOMETRY.search(g.replace("\\", "/").rsplit("/", 1)[-1])]
         for geo in geometry[:6]:
             try:
                 return _convert_raw(install, settings, geo, out)

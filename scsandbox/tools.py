@@ -13,12 +13,14 @@ works against LIVE and PTU side by side.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 import zipfile
@@ -75,6 +77,44 @@ def release_bundle_dll_path() -> None:
         ctypes.windll.kernel32.SetDllDirectoryW(None)
 
 
+# StarBreaker 0.4.0 gives up on a ship's animations and liveries when its engine glow uses a
+# setting it doesn't know (the A2, C2 and M2: "unsupported Glow modifier"). The release
+# before it doesn't read the glow, so those exports go through a copy of that one.
+OLDER = "starbreaker_older"
+OLDER_VERSION = "v0.3.2"
+OLDER_URL = ("https://github.com/diogotr7/StarBreaker/releases/download/v0.3.2/"
+             "starbreaker-cli-v0.3.2-windows-x86_64.zip")
+OLDER_SHA256 = "fafd65ca002b9c3bb88ce32199b2345affcdb358655c68c41d0e93574a5d8a3d"
+OLDER_HELPS = "unsupported Glow modifier"
+_older_lock = threading.Lock()
+
+
+def older_starbreaker() -> Path:
+    """The older StarBreaker, from the app's bundle or downloaded the first time it's needed."""
+    with _older_lock:
+        dest = tools_dir() / OLDER
+        exe = dest / "starbreaker.exe"
+        if exe.exists():
+            return exe
+        req = urllib.request.Request(OLDER_URL, headers={"User-Agent": "meshyard"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                data = r.read()
+        except OSError as e:
+            raise ToolError(f"StarBreaker {OLDER_VERSION} couldn't be downloaded: {e}") from e
+        if hashlib.sha256(data).hexdigest() != OLDER_SHA256:
+            raise ToolError(f"StarBreaker {OLDER_VERSION}: the download is damaged")
+        staging = tools_dir() / f".{OLDER}.new"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            (staging / exe.name).write_bytes(z.read(exe.name))
+        (staging / "VERSION").write_text(OLDER_VERSION)
+        shutil.rmtree(dest, ignore_errors=True)
+        staging.rename(dest)
+        return exe
+
+
 def tools_dir() -> Path:
     d = config.home() / "tools"
     d.mkdir(exist_ok=True)
@@ -115,6 +155,20 @@ def render(template: list[str], **values) -> list[str]:
 def run(settings: dict, command: str, install=None, tool: str = "starbreaker",
         cwd: Path | None = None, timeout: int = 3600, extra: list[str] | None = None, **values) -> str:
     exe = find(tool, settings)
+    try:
+        return _run(exe, settings, command, install, cwd, timeout, extra, **values)
+    except ToolError as e:
+        if tool != "starbreaker" or OLDER_HELPS not in str(e):
+            raise
+        try:
+            older = older_starbreaker()
+        except ToolError as why:
+            raise ToolError(f"{e}\n{why}") from e
+        return _run(older, settings, command, install, cwd, timeout, extra, **values)
+
+
+def _run(exe: Path, settings: dict, command: str, install, cwd: Path | None, timeout: int,
+         extra: list[str] | None, **values) -> str:
     argv = render(settings["commands"][command], exe=str(exe),
                   p4k=str(install.p4k) if install else "", **values) + list(extra or [])
     env = child_env()
