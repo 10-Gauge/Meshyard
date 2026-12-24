@@ -629,8 +629,14 @@ function tintGlass(root) {
     const clear = Math.min(m.color.r, m.color.g, m.color.b) > 0.9;
     if (!clear && apart(m.color) >= GLASS_DE) continue;
     m.color.copy(best);
-    // still see-through, but with enough body that the tint shows over a dark cockpit
-    if (m.transmission > 0) m.transmission = Math.min(m.transmission, 0.6);
+    if (m.transmission > 0) {
+      // a bright version of the tint over a clear pane: a little of it shows on the pane
+      // itself, so it stands out over a dark cockpit, and the cockpit stays visible
+      m.color.multiplyScalar(1 / Math.max(best.r, best.g, best.b, 0.25));
+      m.transmission = Math.min(m.transmission, 0.85);
+      if (m.attenuationColor) m.attenuationColor.setRGB(1, 1, 1);   // near black in the files
+      m.roughness = Math.min(m.roughness, 0.15);
+    }
     m.needsUpdate = true;
   }
 }
