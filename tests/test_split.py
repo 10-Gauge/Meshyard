@@ -100,7 +100,7 @@ def _cut(plan, g, parts):
     meshes = []
     for shape in todo:
         split.go_past_the_cut(shape)
-        meshes.append(shape.grid.to_mesh(True, parts, QUIET, shape.takes, keep_field=shape.joint is not None))
+        meshes.append(shape.grid.to_mesh(True, parts, QUIET, shape))
     return split.cut_pieces(plan, todo, meshes)
 
 
@@ -249,7 +249,7 @@ def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(on_necks):
 def test_the_hull_keeps_its_own_paint_under_a_turret(on_necks):
     parts, g, plan, _ = on_necks
     todo = split.shapes(plan, g)
-    meshes = [s.grid.to_mesh(True, parts, QUIET, s.takes, keep_field=s.joint is not None) for s in todo]
+    meshes = [s.grid.to_mesh(True, parts, QUIET, s) for s in todo]
     meshes, paints, colors = printprep.paint_meshes([(m, s.takes) for m, s in zip(meshes, todo)], parts, 4, QUIET)
     greens = [n for n, c in enumerate(colors, start=1) if int(c[3:5], 16) > int(c[1:3], 16) + 50]
     hull, turret = meshes[0], meshes[1 + next(i for i, j in enumerate(plan.joints) if j.turns)]

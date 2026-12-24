@@ -149,6 +149,30 @@ def test_a_cable_beside_a_pole_stays_apart_from_it():
     assert not solid((100, 37, 28))                              # but not reaching the pole
 
 
+def test_a_bent_hose_grows_but_a_small_plate_is_no_rod():
+    """A thin hose in a bow off the hull gets thicker all along. A plate as small as a winglet
+    has a center line too, but growing it around that is a lump on both of its faces."""
+    def thickened(shape):
+        g = printprep.Grid(np.zeros(3), np.array([24.0, 16.0, 12.0]), 0.2, 1)
+        g.v[:, 10:60, 5:20] = True                  # the hull
+        g.v[tuple(np.asarray(shape).T)] = True
+        before = g.v.copy()
+        r = printprep.thicken_thin_features(g, 1.6, log=lambda *_: None)
+        assert g.v[before].all()
+        return r["thickened"], len(g.add_local), g.v & ~before, g.v
+    at = np.linspace(0, np.pi, 300)
+    bow = np.c_[40 + 25 * np.cos(at), np.full(300, 40), 20 + 14 * np.sin(at)].round().astype(int)
+    many, _, _, v = thickened(bow)
+    assert many == 1
+    assert v[40, 37:44, 34].all() and v[40, 40, 31:38].all()        # the top of the bow: 1.4 mm or more
+    for wide, tall, thick, slope in ((20, 30, 2, 0), (18, 40, 1, 0.8), (20, 30, 3, 0.5)):
+        plate = [(75 + x, 40 + y, z) for x in range(wide) for y in range(thick) for z in range(20, 20 + tall - int(slope * x))]
+        many, rods, new, _ = thickened(plate)
+        assert many == 0 and rods == 0 and not new.any()
+    lip = [(x, int(round(40 + 8 * np.sin(np.pi * k / 40))) + y, 20 + k) for x in range(60, 80) for y in range(2) for k in range(40)]
+    assert thickened(lip)[0] == 0                   # bent like the lip of an intake
+
+
 def test_peg_stand_and_socket(tmp_path):
     glb = make_gunship_glb(tmp_path / "gun.glb")
     opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.3, stand="peg", stand_height_mm=25, format="3mf")
@@ -241,8 +265,12 @@ def test_sloped_surfaces_are_flat_not_stair_stepped(tmp_path):
     rep = printprep.prepare(tmp_path / "w.glb", tmp_path / "w", printprep.PrintOptions(size_mm=60, voxel_mm=0.3, format="stl",
                             thicken=False), log=lambda *_: None)
     m = trimesh.load(rep["files"][0])
-    # neighboring faces on a flat slab should be almost coplanar; voxel steps give ~20-45 degrees
-    assert np.degrees(np.percentile(m.face_adjacency_angles, 90)) < 3
+    # the slab's top is one flat sheet; voxel steps would turn it 20-45 degrees every so often
+    top = m.face_normals[:, 2] > 0.7
+    n, area = m.face_normals[top], m.area_faces[top]
+    mean = (n * area[:, None]).sum(axis=0) / area.sum()
+    off = np.degrees(np.arccos(np.clip(n @ (mean / np.linalg.norm(mean)), -1, 1)))
+    assert area[off < 0.5].sum() > 0.93 * area.sum(), "all but its rounded rim"
     assert m.is_watertight
 
 
@@ -548,6 +576,26 @@ def test_thin_ribs_are_painted_whole_or_not_at_all():
     kept = _rib_widths(0.3)
     assert kept.min() > 0.55 and kept.max() < 1.1
     assert _rib_widths(0.05).max() == 0
+
+
+def test_the_grid_lies_alike_on_both_sides_of_a_ship():
+    """However far a mast sticks out on one side only: otherwise paint lines and thin parts
+    came out differently on the left and on the right."""
+    from scipy.spatial import cKDTree
+    hull, mast = trimesh.creation.box([30, 11.3, 6]), trimesh.creation.box([2, 5.07, 2])
+    mast.apply_translation([12, -8, 0])
+    parts = [("hull", hull), ("mast", mast)]
+    for y in (-5.9, 5.9):
+        pod = trimesh.creation.icosphere(subdivisions=3, radius=2.2)
+        pod.apply_translation([-6, y, 1.4])
+        parts.append(("pod", pod))
+
+    def lopsided(middle):
+        g = printprep.voxelize(parts, printprep.PrintOptions(voxel_mm=0.2), 0.0, lambda *_: None, middle)
+        at = g.origin + (np.argwhere(g.v) + 0.5) * g.pitch
+        at = at[at[:, 0] < 8]
+        return np.mean(cKDTree(at).query(at * [1, -1, 1])[0] > 0.01 * g.pitch)
+    assert lopsided(None) > 0.5 and lopsided((np.zeros(3), np.array([0, 1.0, 0]))) < 1e-3
 
 
 def test_painted_3mf_export_cuts_the_paint_lines(tmp_path):

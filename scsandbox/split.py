@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import trimesh
 
+from . import finemesh
+
 MODES = ("one", "turrets", "guns", "kit")
 # item kinds each mode takes off by itself
 MODE_KINDS = {"one": (), "turrets": ("turret",), "guns": ("turret", "gun"),
@@ -1521,6 +1523,22 @@ class Shape:
             out |= points @ self.joint.axis < self.joint.offset
         return out
 
+    def triangles(self, part, size: float) -> np.ndarray:
+        """A part's triangles as far as they belong to it, small ones (size, mm) along a cut."""
+        tri = np.asarray(part.triangles, float)
+        low, high = tri.min(axis=1), tri.max(axis=1)
+
+        def reaches(g):
+            return ((low <= g.origin + np.array(g.shape) * g.pitch) & (high >= g.origin)).all(axis=1)
+        if self.joint is not None:
+            ask, rest = reaches(self.grid), tri[:0]
+        else:       # most of the hull is nowhere near what comes off
+            ask = np.zeros(len(tri), bool)
+            for item in self.off:
+                ask |= reaches(item.grid) | (id(part) in item.joint.own)
+            rest = tri[~ask]
+        return np.concatenate([rest, finemesh.cut_out(tri[ask], lambda points: self.takes(part, points), size)])
+
     @property
     def corner(self) -> np.ndarray:
         """The first corner of the joint's box."""
@@ -1554,7 +1572,7 @@ def shapes(plan: Plan, g) -> list[Shape]:
     out = [Shape(hull)]
     over = []
     rods, posts = list(g.add_local), []
-    pad = PAST + 2
+    pad = max(PAST, math.ceil(plan.opts.min_feature_mm / 2 / g.pitch)) + 2      # flat parts grow by up to that much
     for j in joints:
         first = np.array([s.start for s in j.box])
         part = copy.copy(g)
@@ -1623,6 +1641,41 @@ def go_past_the_cut(shape: Shape) -> None:
     if shape.past is not None and len(shape.past):
         c = shape.past
         shape.grid.v[c[:, 0], c[:, 1], c[:, 2]] = True
+        shape.grid.spare = c
+
+
+def _filled(mesh: trimesh.Trimesh, corner: np.ndarray, shape, p: float) -> np.ndarray:
+    """Which cells of a grid have their middle inside a closed mesh, counting the walls on the
+    way up to each."""
+    out, todo = np.zeros(shape, bool), np.ones(shape[:2], bool)
+    tri = np.asarray(mesh.triangles, float)
+    # a little off the middles, where the corners of the mesh are. If a way up slips through
+    # between two triangles, the walls don't add up: it goes a little beside that then
+    for aside in ((1.7e-3, 2.9e-3), (-4.1e-3, 1.3e-3), (2.3e-3, -5.3e-3), (-3.1e-3, -3.7e-3)):
+        t = (tri - corner) / p - 0.5 - [*aside, 0]
+        lo = np.maximum(np.ceil(t[:, :, :2].min(axis=1)), 0).astype(np.int64)
+        many = np.minimum(np.floor(t[:, :, :2].max(axis=1)), np.array(shape[:2]) - 1).astype(np.int64) - lo + 1
+        t, lo, many = (x[(many > 0).all(axis=1)] for x in (t, lo, many))
+        walls = np.zeros((*shape[:2], shape[2] + 1), np.int32)
+        for some in np.array_split(np.arange(len(t)), many.prod(axis=1).sum() // 1_000_000 + 1):
+            count = many[some].prod(axis=1)
+            of = np.repeat(some, count)
+            k = np.arange(len(of)) - np.repeat(np.cumsum(count) - count, count)
+            at = lo[of] + np.stack([k // many[of, 1], k % many[of, 1]], axis=1)
+            u, w, q = (x[:, :2] for x in (t[of, 1] - t[of, 0], t[of, 2] - t[of, 0], at - t[of, 0, :2]))
+            turn = u[:, 0] * w[:, 1] - u[:, 1] * w[:, 0]
+            safe = np.where(turn == 0, 1, turn)
+            r, s = (q[:, 0] * w[:, 1] - q[:, 1] * w[:, 0]) / safe, (u[:, 0] * q[:, 1] - u[:, 1] * q[:, 0]) / safe
+            hit = (turn != 0) & (r >= 0) & (s >= 0) & (r + s <= 1)
+            of, at, r, s = of[hit], at[hit], r[hit], s[hit]
+            z = t[of, 0, 2] + r * (t[of, 1, 2] - t[of, 0, 2]) + s * (t[of, 2, 2] - t[of, 0, 2])
+            np.add.at(walls, (at[:, 0], at[:, 1], np.clip(np.ceil(z), 0, shape[2]).astype(np.int64)), np.where(turn[hit] < 0, 1, -1))
+        good = todo & (walls.sum(axis=2) == 0)
+        out[good] = np.cumsum(walls[good], axis=1)[:, :-1] > 0
+        todo &= ~good
+        if not todo.any():
+            break
+    return out
 
 
 def _distance(inside: np.ndarray, corner: np.ndarray, p: float, points: np.ndarray, reach: float) -> np.ndarray:
@@ -1651,13 +1704,13 @@ def _inside_of(f: np.ndarray, corner: np.ndarray, p: float):
     return _solid(v.astype(float) * p + corner + p / 2, faces)
 
 
-def _kept_clear(shape: Shape, hull: Shape, mesh: trimesh.Trimesh) -> np.ndarray:
+def _kept_clear(shape: Shape, hull: trimesh.Trimesh) -> np.ndarray:
     """Distances to what an item has to stay clear of around its foot, on its grid: the
     hull's surface with the play between them, where the item sits and on its way out."""
     from scipy import ndimage
     j, g = shape.joint, shape.grid
     p = g.pitch
-    inside = _crop(hull.grid.v, np.round((g.origin - hull.grid.origin) / p).astype(int), g.shape)
+    inside = _filled(hull, g.origin, g.shape, p)
     # over its foot the hull is cut flat
     at = np.argwhere(shape.cells)
     at = at[(g.origin + (at + 0.5) * p) @ j.axis - j.offset < 1.2 * p]
@@ -1665,7 +1718,7 @@ def _kept_clear(shape: Shape, hull: Shape, mesh: trimesh.Trimesh) -> np.ndarray:
     foot[tuple(at.T)] = True
     foot = _passes(foot, -j.axis, PAST) | _passes(foot, j.axis, float(np.linalg.norm(g.shape)))
     foot = ndimage.distance_transform_edt(~foot) * p
-    points = points_on([("", mesh)], g.origin, g.origin + np.array(g.shape) * p, min(p, JOINT_GAP) * 0.5)
+    points = points_on([("", hull)], g.origin, g.origin + np.array(g.shape) * p, min(p, JOINT_GAP) * 0.5)
     points = points[~_in_cells(foot < 1.5 * p, g.origin, p, points)]
     f = _distance(inside & (foot >= 1.5 * p), g.origin, p, points, 3 * p + JOINT_GAP)
     f = _swept(f, -j.axis, travel(j.pin) / p) - (JOINT_GAP + 0.1)
@@ -1699,7 +1752,7 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
     away = [p.hole() for p in plan.pins]
     for shape, mesh, labels in list(zip(shapes_, meshes, paints))[1:]:
         j, g = shape.joint, shape.grid
-        clear = _kept_clear(shape, shapes_[0], meshes[0])
+        clear = _kept_clear(shape, meshes[0])
         model, mid = model_solid(mesh)
         part = model.trim_by_plane(j.axis.tolist(), float(j.offset)) - _inside_of(clear.copy(), g.origin, g.pitch)
         parts = sorted(part.decompose(), key=lambda s: -s.volume())
@@ -1707,8 +1760,8 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
         if not parts:
             continue
         body = Manifold.batch_boolean(parts, OpType.Add) if len(parts) > 1 else parts[0]
-        inside = ndimage.binary_fill_holes(g.field <= 0) & (np.pad(clear, 2, mode="edge") > 0)
-        away.append(_place(j, inside, g.origin - 2 * g.pitch, g.pitch, _back(body, -1, None)[0]))
+        inside = ndimage.binary_fill_holes(_filled(mesh, g.origin, g.shape, g.pitch)) & (clear > 0)
+        away.append(_place(j, inside, g.origin, g.pitch, _back(body, -1, None)[0]))
         if any(j is d for d in plan.dropped):
             continue
         m, paint = _back(body - j.pin.hole(), mid, labels)

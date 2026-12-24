@@ -58,6 +58,9 @@ DEFAULTS: dict = {
         "export_entity_paints": ["{exe}", "entity", "export", "{name}", "{out}", "--kind", "decomposed", "--lod", "1", "--materials", "textures", "--no-interior", "--no-lights", "--mip", "3"],
         "export_entity_rig": ["{exe}", "entity", "export", "{name}", "{out}", "--kind", "decomposed", "--lod", "1", "--materials", "none", "--no-interior", "--no-lights", "--mip", "4"],
         "export_entity_print": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "0", "--materials", "colors", "--no-interior"],
+        # only for its decal sheets with height maps, the panel details of a print; quarter-
+        # size textures are far finer than any printer
+        "export_entity_details": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "0", "--mip", "2", "--materials", "textures", "--no-interior", "--no-lights"],
         # one armor or clothing item with its materials and colors; run with
         # --geometry-tag Male or Female, else it is the item's loot crate
         "export_worn": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "0", "--mip", "3", "--no-lights", "--no-interior"],
@@ -85,15 +88,19 @@ DEFAULTS: dict = {
     "keep_builds": 2,
     "server": {"host": "127.0.0.1", "port": 8765},
     "print": {
+        "material": "filament",    # filament | resin
         "size_mm": 150.0,          # longest dimension of the printed model
         "mode": "solid",           # solid | parts
-        "voxel_mm": 0.2,           # remesh resolution for solid mode
+        "voxel_mm": 0.2,           # finest detail of the surface in solid mode
         "max_voxels": 250_000_000, # safety cap; pitch grows to stay under it
         "max_faces": 4_000_000,    # decimate above this (lower loses panel edges and ridges)
         "format": "3mf",           # 3mf | stl | obj | ply
         "nozzle_mm": 0.4,          # printer nozzle width
-        "min_feature_nozzles": 3,  # thicken features thinner than this many nozzle widths
+        "min_feature_nozzles": 4,  # thicken features thinner than this many nozzle widths
         "thicken": True,
+        "panel_details": True,     # cut panel lines, bolts and vents into the surface
+        # what a resin printer uses instead: its finest line takes the nozzle's place
+        "resin": {"voxel_mm": 0.05, "nozzle_mm": 0.13, "min_feature_nozzles": 3},
         "hollow_mm": 0,            # wall thickness when hollowing (resin); 0 = solid
         "tilt_deg": 0,             # display angle
         "stand": "none",           # none | peg | attached
@@ -201,6 +208,8 @@ def _drop_stale(saved: dict) -> dict:
         for key, old in _STALE_PRINT.items():
             if pr.get(key) in old:
                 del pr[key]
+        if "max_voxels" in pr and pr.get("min_feature_nozzles") == 3:   # saved with everything else, not picked
+            del pr["min_feature_nozzles"]
     cmds = saved.get("commands")
     if isinstance(cmds, dict):
         for key, old in _STALE_COMMANDS.items():

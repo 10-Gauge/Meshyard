@@ -67,16 +67,19 @@ First pick a size. You can give it either a **Scale** like 1:500 or a **Longest 
 
 Click **Export printable file** and you get a single watertight 3MF or STL that drops straight into your slicer. Behind the scenes it does the cleanup you'd otherwise spend an evening on in Blender:
 
-- Removes collision meshes, low-detail copies, shields and decals.
+- Removes collision meshes, low-detail copies and shields.
+- Cuts the panel details into the hull. Most panel lines, bolts, vents and hatches in the game are drawn on thin decals with a height map, and the gaps around doors are only a few millimeters wide on the real ship, so in a scale model they'd all disappear. The app works out where they show and cuts them in. A resin print gets all of them, hair-thin. A 0.4 mm nozzle would draw the same lines about five times too wide. On engines, guns and landing gear that looks right, so bare metal parts that are full of details keep every pipe, rib and bolt. Painted panels would look scratched, so wings and hull only get the main lines: long panel lines and hatch outlines, evenly spaced, one nozzle wide and shallow. Small shapes there come in once the print is large enough to show them at their real size. Turn off **Panel details** if you want a smooth hull.
 - Seals the gaps between hull panels and fills the inside so you get one solid body, no matter how messy the game mesh is.
-- Thickens anything too thin to print, like antennas, gun barrels and fins. The default minimum is three nozzle widths. Cables and struts become smooth round rods, and where one runs close beside another part it thins out instead of filling the gap, so the two stay apart as far as they do on the real ship. **Find thin parts…** lists them at your chosen size, in case you'd rather make one thicker or leave it off and use brass rod instead.
+- Thickens anything too thin to print, like antennas, gun barrels, wings and fins. The default minimum is four nozzle widths, so 1.6 mm for a 0.4 mm nozzle, whichever way up you print it. Wings and fins grow evenly on both sides, and a thin skin over a hollow grows on the inside where it doesn't show. Cables and struts become smooth round rods, and where one runs close beside another part it thins out instead of filling the gap, so the two stay apart as far as they do on the real ship. **Find thin parts…** lists them at your chosen size, in case you'd rather make one thicker or leave it off and use brass rod instead.
 - Places it on the bed, Z up.
 
 ![A ship exported at 300 mm with a separate peg stand and name plate, opened in 3D Builder](docs/images/print-export.png)
 
 *A ship exported at 300 mm, with the peg stand and a name plate showing its maker's logo.*
 
-**Detail** is the mesh resolution: 0.2 mm is a good default, 0.1 mm suits resin, and 0.3 to 0.4 mm is fine for a quick FDM print. Very large models keep up to 4 million triangles so panel lines and edges stay sharp.
+**Material** is *Filament (FDM)* or *Resin*. A resin printer shows much finer detail, so for resin the surface follows the game model to within about 0.05 mm: edges stay sharp, small gaps between parts stay open, every panel line comes out hair-thin, and only parts under 0.4 mm get thickened. Picking one fills in the detail and strength settings to match, and the app remembers what you change for each.
+
+**Detail** is the finest detail of the surface: 0.2 mm is a good default for FDM, 0.3 to 0.4 mm is fine for a quick print, and 0.05 mm suits resin. Flat panels get a few large triangles and the small ones go where there's something to show, which keeps files small enough for your slicer. Very large models get up to 4 million triangles.
 
 **Paint colors** (3MF only) paints the print for a multi-color printer. Pick how many filaments you have, from 2 to 16, and the export colors every surface from the model: hull, trim, canopy and markings, reduced to that many colors. In Bambu Studio, import it into a project (File > Import, or Ctrl+I) and Bambu offers to match its colors to your filaments. Opening it as a project instead brings it in without the colors. The app lists the colors and names the closest Bambu PLA Basic color for each, so you know which spools to load. Pick a **Paint** first and the print comes out in that livery, camo and stripes included. A camo needs a filament for each of its colors, so pick 6 or more for those. On very small prints, a pattern too fine for the nozzle comes out as its average color.
 
@@ -209,6 +212,7 @@ meshyard search fighter [-c PTU]           search the index
 meshyard model <entity> --out model.glb    export a model as GLB
 meshyard print <name> --size 200           printable 3MF, 200 mm long
 meshyard print <name> --scale 100          printable 3MF at 1:100
+meshyard print <name> --material resin     finer detail, for a resin printer
 meshyard print <name> --mode parts --format stl    one STL per part
 meshyard print <name> --stand peg --list-thin      list parts too thin to print at that size
 meshyard print <name> --pieces turrets --stand peg    turrets on their own plate, pinned back on
