@@ -257,3 +257,49 @@ def test_stabilizers_out_keeps_covers_and_doors_shut():
     kept = gear.shut_covers(objects)
     assert set(objects) - set(kept) == {"Body_mesh_2_right_door", "left_door_mesh", "nose_cover", "Hatch.001", "part_7"}
     assert {"grid_top_mesh", "bigwing_01_mesh", "rear_fin_06_mesh", "Body_mesh_1_back_body"} <= set(kept)
+
+
+def test_gear_parts_on_bones_dont_stretch_when_the_gear_goes_up(tmp_path):
+    """The Asgard's rear left leg hangs on bones. The clip moves its bones and most of its
+    parts: those parts go where their own move puts them, and the one only its bones move
+    is hidden. A part on bones the clip doesn't touch keeps them."""
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    spots = {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6]}
+    for name, p in spots.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=trimesh.transformations.translation_matrix(p))
+    sc.graph.update(frame_to="Bone_Leg", frame_from="Body", matrix=trimesh.transformations.translation_matrix([0, -1, 3]))
+    sc.graph.update(frame_to="Bone_Flap", frame_from="Body", matrix=trimesh.transformations.translation_matrix([0, 1, 3]))
+    for name in ("Ship_LandingGear_Rear_Left", "LG_Piston", "Flap"):
+        sc.add_geometry(box.copy(), node_name=name, geom_name=name.lower(), parent_node_name="Body",
+                        transform=trimesh.transformations.translation_matrix([0, -1, 3]))
+    glb = tmp_path / "ship.glb"
+    sc.export(glb)
+
+    def add_bones(doc):
+        at = {nd.get("name"): i for i, nd in enumerate(doc["nodes"])}
+        doc["skins"] = [{"joints": [at["Bone_Leg"]]}, {"joints": [at["Bone_Flap"]]}]
+        for name, skin in (("Ship_LandingGear_Rear_Left", 0), ("LG_Piston", 0), ("Flap", 1)):
+            nd = doc["nodes"][at[name]]
+            nd["skin"] = skin
+            for p in doc["meshes"][nd["mesh"]]["primitives"]:
+                p["attributes"].update(JOINTS_0=0, WEIGHTS_0=0)
+        return True
+    from scsandbox import models
+    models._edit_glb_json(glb, add_bones)
+
+    up = trimesh.transformations.translation_matrix([0, 1, 0])
+    moved = {n: {"bind": sc.graph.get(n)[0].tolist(), "posed": (up @ sc.graph.get(n)[0]).tolist(), "source": ""}
+             for n in ("Bone_Leg", "LG_Piston")}
+    pose = {"blender": {"anchors": {n: sc.graph.get(n)[0][:3, 3].tolist() for n in [*spots, "Bone_Flap"]}, "objects": moved}}
+    out = tmp_path / "up.glb"
+    assert gear.apply_pose(glb, out, pose, log=lambda *_: None) > 0
+    doc = models._read_glb(out)[0]
+    nd = {n.get("name"): n for n in doc["nodes"]}
+    assert "mesh" not in nd["Ship_LandingGear_Rear_Left"] and "skin" not in nd["Ship_LandingGear_Rear_Left"]
+    assert "skin" not in nd["LG_Piston"]
+    assert "JOINTS_0" not in doc["meshes"][nd["LG_Piston"]["mesh"]]["primitives"][0]["attributes"]
+    assert abs(np.array(nd["LG_Piston"]["matrix"]).reshape(4, 4).T[1, 3]) < 1e-6   # folded up 1 m
+    assert nd["Flap"]["skin"] == 1
+    assert "JOINTS_0" in doc["meshes"][nd["Flap"]["mesh"]]["primitives"][0]["attributes"]

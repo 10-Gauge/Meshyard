@@ -133,6 +133,7 @@ export function createViewer(el, { onMessage } = {}) {
       });
       for (const l of lights) l.removeFromParent();
       current.updateMatrixWorld(true);
+      bakeSkins(current);
       // measured part by part, before the parts are merged, so stray bits can be left out
       const box = tightBox(current);
       if (box.isEmpty()) { message("The exported model has no visible geometry."); return; }
@@ -363,16 +364,67 @@ function gpuName(renderer) {
   } catch { return ""; }
 }
 
+// Some parts hang on bones (the Prowler's wing feet, one of the Asgard's landing gear legs).
+// three.js draws those where their bones are, whatever else the model does, so when the
+// ship was centered on the grid they stayed behind and floated beside it. The viewer never
+// moves a bone, so draw them as plain parts, fixed where the bones hold them.
+function bakeSkins(root) {
+  const skinned = [];
+  root.traverse((o) => { if (o.isSkinnedMesh) skinned.push(o); });
+  const v = new THREE.Vector3(), t = new THREE.Vector3();
+  for (const o of skinned) {
+    const g = o.geometry, pos = g.attributes.position;
+    if (!pos) continue;
+    // only the vertices its triangles use: the parts share huge vertex buffers
+    const n = g.index ? g.index.count : pos.count;
+    const at = new Map(), used = [], index = new Uint32Array(n);
+    for (let i = 0; i < n; i++) {
+      const k = g.index ? g.index.getX(i) : i;
+      if (!at.has(k)) { at.set(k, used.length); used.push(k); }
+      index[i] = at.get(k);
+    }
+    const geo = new THREE.BufferGeometry();
+    for (const [name, a] of Object.entries(g.attributes)) {
+      if (name === "skinIndex" || name === "skinWeight") continue;
+      const s = a.itemSize, dst = new Float32Array(used.length * s);
+      for (let j = 0; j < used.length; j++) {
+        const k = used[j];
+        for (let c = 0; c < s; c++) dst[j * s + c] = a.getComponent(k, c);
+        if (name !== "position" && name !== "normal" && name !== "tangent") continue;
+        v.fromBufferAttribute(pos, k);
+        o.applyBoneTransform(k, v);
+        if (name !== "position") {  // a direction: where its tip lands, less where its foot does
+          t.fromBufferAttribute(pos, k);
+          t.x += dst[j * s]; t.y += dst[j * s + 1]; t.z += dst[j * s + 2];
+          o.applyBoneTransform(k, t);
+          v.subVectors(t, v).normalize();
+        }
+        dst[j * s] = v.x; dst[j * s + 1] = v.y; dst[j * s + 2] = v.z;
+      }
+      geo.setAttribute(name, new THREE.BufferAttribute(dst, s));
+    }
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    const mesh = new THREE.Mesh(geo, o.material);
+    mesh.name = o.name; mesh.visible = o.visible; mesh.userData = o.userData;
+    mesh.position.copy(o.position); mesh.quaternion.copy(o.quaternion); mesh.scale.copy(o.scale);
+    for (const c of [...o.children]) mesh.add(c);
+    const up = o.parent;
+    o.removeFromParent();
+    up.add(mesh);
+    mesh.updateMatrixWorld(true);
+  }
+}
+
 // One mesh per material, in world space. The game's parts share huge vertex buffers
 // (see tightGeometryBounds), so copy only the vertices each part's triangles use.
-// Skinned and instanced meshes are kept as they are.
+// Instanced meshes are kept as they are.
 function mergeByMaterial(root) {
   const out = new THREE.Group();
   const groups = new Map();
   const keep = [];
   root.traverse((o) => {
     if (!o.isMesh || !o.visible) return;
-    if (o.isSkinnedMesh || o.isInstancedMesh || Array.isArray(o.material) || !o.geometry.attributes.position) { keep.push(o); return; }
+    if (o.isInstancedMesh || Array.isArray(o.material) || !o.geometry.attributes.position) { keep.push(o); return; }
     if (!groups.has(o.material)) groups.set(o.material, []);
     groups.get(o.material).push(o);
   });
@@ -554,7 +606,7 @@ function tightBox(root) {
   const boxes = [];
   root.traverse((o) => {
     if (!o.isMesh || !o.geometry || !o.visible) return;
-    const t = o.isSkinnedMesh ? null : tightGeometryBounds(o.geometry);
+    const t = tightGeometryBounds(o.geometry);
     boxes.push(t ? t.clone().applyMatrix4(o.matrixWorld) : new THREE.Box3().setFromObject(o));
   });
   const box = new THREE.Box3();
