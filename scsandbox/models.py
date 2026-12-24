@@ -31,12 +31,14 @@ VARIANTS = {
 # were exported with their base model's paint, and some guns' parts out of place.
 # The -g tags: the repeated item repair mixed up a ship's nameless interior parts, and the
 # meshes they had can't be told from the file afterwards.
+# preview-h: big ships were shown with their distance mesh, whose torn hull broke up the paint.
 FILE_TAG = {"print": "print-g",     # exported with material names
             "full": "full-g",
-            "preview": "preview-g"}  # LOD 1, eighth-size textures, no lights
+            "preview": "preview-h"}  # LOD 1, eighth-size textures, no lights
 OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e", "full-f"),
-            "preview": ("preview-d", "preview-e", "preview-f")}
-# Past this the viewer model is exported again lighter (LOD 2, sixteenth-size textures).
+            "preview": ("preview-d", "preview-e", "preview-f", "preview-g")}
+# Past this the viewer model is exported again without its interior, which is over half of
+# a big ship's file (the Polaris: 475 MB with it, 181 MB without).
 PREVIEW_MAX_BYTES = 250 * 2**20
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
@@ -96,10 +98,10 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
             try:
                 export_entity(settings, command, install, asset, out, lod, tag, log)
                 if variant == "preview" and out.exists() and out.stat().st_size > PREVIEW_MAX_BYTES:
-                    # capital ships (Idris, Javelin) at this detail are too heavy for the
-                    # viewer: use the distance mesh and smaller textures ("Full detail" has all)
-                    log("large ship: using a lighter viewer model")
-                    export_entity(settings, "export_entity_preview_light", install, asset, out, "2", tag, log)
+                    # The hull keeps its detail: the distance mesh (LOD 2) is torn into jagged
+                    # triangles that break up the paint. "Full detail" has the interior.
+                    log("large ship: leaving the interior out of the viewer model (Full detail has it)")
+                    export_entity(settings, "export_entity_preview_light", install, asset, out, "1", tag, log)
                 if out.exists() and "fps_weapons" in (asset.get("subcategory") or ""):
                     complete_weapon(out, install, settings, asset, log)
                 if out.exists():

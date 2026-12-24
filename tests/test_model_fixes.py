@@ -202,3 +202,25 @@ def test_skinned_part_never_gets_a_mesh_without_weights(tmp_path):
     nodes[8]["skin"] = 0
     fixed, out = _fix_items(_item_doc(kids, nodes, [10, 99], weighted={1}), tmp_path)
     assert fixed == 0 and out[9]["mesh"] == 1
+
+
+def test_a_big_ship_keeps_its_hull_detail_and_leaves_out_the_interior(tmp_path, monkeypatch):
+    """The distance mesh of the Polaris is torn into jagged triangles that broke up its paint."""
+    import trimesh
+    from scsandbox import config, installs, loadout
+    monkeypatch.setenv("MESHYARD_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(models, "PREVIEW_MAX_BYTES", 1500)
+    monkeypatch.setattr(models, "_record", lambda *a: None)
+    monkeypatch.setattr(loadout, "fix_missing_parts", lambda *a: 0)
+    runs = []
+
+    def run(settings, command, install, name, out, lod, **kw):
+        runs.append((command, lod))
+        trimesh.creation.icosphere(subdivisions=3 if command == "export_entity_preview" else 0).export(out)
+
+    monkeypatch.setattr(models.tools, "run", run)
+    inst = installs.Install(channel="LIVE", path=tmp_path / "game", version="1.0", change="1")
+    asset = {"record": "BIG_Ship", "kind": "entity", "subcategory": "", "id": 1}
+    models.glb_for(inst, {}, asset, "preview", lambda *_: None)
+    assert runs == [("export_entity_preview", "1"), ("export_entity_preview_light", "1")]
+    assert "--no-interior" in config.DEFAULTS["commands"]["export_entity_preview_light"]

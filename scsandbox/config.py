@@ -48,8 +48,8 @@ DEFAULTS: dict = {
         # viewer model: eighth-size textures and no light fixtures (the viewer drops
         # lights anyway); "Full detail" has everything
         "export_entity_preview": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "{lod}", "--mip", "3", "--no-lights"],
-        # the same for capital ships, whose model at that detail is too heavy for the viewer
-        "export_entity_preview_light": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "{lod}", "--mip", "4", "--no-lights"],
+        # the same for big ships, whose interior makes the model too heavy for the viewer
+        "export_entity_preview_light": ["{exe}", "entity", "export", "{name}", "{out}", "--lod", "{lod}", "--mip", "3", "--no-lights", "--no-interior"],
         # Decomposed package (scene.json + assets) with animations, for the
         # StarBreaker Blender add-on: landing gear, doors, ramps, canopies.
         "export_entity_animated": ["{exe}", "entity", "export", "{name}", "{out}", "--kind", "decomposed", "--lod", "{lod}"],
