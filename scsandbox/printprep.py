@@ -50,7 +50,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import bambu, finemesh, paints, panellines, patterns, relief, split, thicken
+from . import bambu, finemesh, hoses, paintcut, paints, panellines, patterns, relief, split, thicken
 from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
@@ -396,11 +396,14 @@ class SurfacePaint:
             return np.zeros(0, int)
         if exact:
             return self._in_steps(self._pick_exact, points, normals)
+        return self.color_of[self.nearest_sample(points, normals)]
+
+    def nearest_sample(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         k = min(8, len(self.ids))
         dist, idx = self.tree.query(points, k=k, workers=-1)
         dist, idx = dist.reshape(-1, k), self.ids[idx.reshape(-1, k)]
         near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
-        return self.color_of[idx[np.arange(len(idx)), near]]
+        return idx[np.arange(len(idx)), near]
 
     def _pick_exact(self, points, normals, k: int = 16):
         faces, hit, sample = self._surface_under(points, normals, k)
@@ -458,10 +461,11 @@ class SurfacePaint:
 
     def region(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Like filament, but one number past the last filament on every patterned panel."""
-        def look(p, n):
-            faces, _, sample = self._surface_under(p, n)
-            return np.where(self.worn[faces] >= 0, len(self.hexes), self.slot[self.color_of[sample]])
-        return self._in_steps(look, points, normals)
+        return self._in_steps(lambda p, n: self.look(self._surface_under(p, n)[2]), points, normals)
+
+    def look(self, sample: np.ndarray) -> np.ndarray:
+        """Filament of each sample, or one number past the last on a patterned panel."""
+        return np.where(self.worn[self.face_of[sample]] >= 0, len(self.hexes), self.slot[self.color_of[sample]])
 
     def pattern_filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Filament index of the pattern at each point, from the patterned panels alone."""
@@ -562,26 +566,33 @@ def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[n
     return faces.astype(np.int32), sp.hexes
 
 
-def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: float = 0.0):
+def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: float = 0.0, nozzle_mm: float = 0.4):
     """Paint the printed surface with crisp color lines: the triangles along each paint
     line are refined and then cut exactly where the color changes, so the line runs
     through the triangles instead of zigzagging along their edges. Returns (cut mesh,
     filament number 1..colors per face, filament colors as #RRGGBB, most used first).
     detail_mm: color patches narrower than about this, or smaller than its square, take
     the color around them (0 keeps everything a nozzle can print)."""
-    meshes, labels, hexes = paint_meshes([(mesh, None)], parts, colors, log, detail_mm)
+    meshes, labels, hexes = paint_meshes([(mesh, None)], parts, colors, log, detail_mm, nozzle_mm)
     return meshes[0], labels[0], hexes
 
 
-def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: float = 0.0):
+def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: float = 0.0, nozzle_mm: float = 0.4,
+                 middle=None):
     """paint_mesh for the shapes of a model in pieces, in the same filaments: [(mesh, takes)],
     where takes(part, points) says which points on the model's surface a shape shows (None:
-    all of them). Returns (cut meshes, filament numbers per face of each, filament colors)."""
+    all of them). middle: see voxelize. Returns (cut meshes, filament numbers per face of
+    each, filament colors)."""
     from .paintcut import cut_paint_lines, cut_pattern
     paint = SurfacePaint(parts)
     looks = [paint.only(takes) if takes is not None else paint for _, takes in meshes]
-    seen = [sp.nearest(m.triangles_center, m.face_normals) for sp, (m, _) in zip(looks, meshes)]
-    paint.choose_filaments(np.concatenate(seen), np.concatenate([np.asarray(m.area_faces) for m, _ in meshes]), colors)
+    area = np.concatenate([np.asarray(m.area_faces) for m, _ in meshes])
+    seen = [sp.nearest_sample(m.triangles_center, m.face_normals) for sp, (m, _) in zip(looks, meshes)]
+    paint.choose_filaments(paint.color_of[np.concatenate(seen)], area, colors)
+    seen, thin = hoses.paint_over(paint, looks, [m for m, _ in meshes], seen, nozzle_mm)
+    if thin:
+        paint.choose_filaments(paint.color_of[np.concatenate(seen)], area, colors)
+        log(f"  {thin} hose(s) too thin for a color of their own take the one they lie on")
     k = len(paint.hexes)
     out, labels = [], []
     for sp, (mesh, _) in zip(looks, meshes):
@@ -589,10 +600,10 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
         if (sp.worn[sp.face_of[sp.ids]] >= 0).any():
             # the panels in a camo count as one color first, so that their outlines come out
             # as smooth as any other paint line; then the camo is cut inside them
-            m, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log)
+            m, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log, nozzle_mm=nozzle_mm, middle=middle)
             m, faces = cut_pattern(m, faces, k, sp.pattern_filament, k, detail_mm=detail_mm, log=log)
         else:
-            m, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log)
+            m, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log, nozzle_mm=nozzle_mm, middle=middle)
         out.append(m)
         labels.append((faces + 1).astype(np.int32))
     log(f"  painted in {k} color(s): {', '.join(paint.hexes)}")
@@ -2537,6 +2548,8 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
         log(f"  {before:,} -> {len(f):,} triangles, fewest on flat panels")
     except Exception as e:  # noqa: BLE001  the print is the same without it, the file larger
         log(f"  couldn't take out spare triangles ({e})")
+    if labels is not None and not resin:
+        v, f, labels = paintcut.ridge_lines(v, f, labels)
     out = trimesh.Trimesh(v, f, process=False)
     out.metadata.update(mesh.metadata)
     return out, labels
@@ -2683,7 +2696,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         # before laying the bodies out: the model still sits where the original parts are
         if opts.paint_colors > 0 and fmt == "3mf":
             meshes, labels, hexes = paint_meshes([(m, None if len(shapes) == 1 else shape.takes) for m, shape in zip(meshes, shapes)],
-                                                 parts, opts.paint_colors, log, opts.paint_detail_mm)
+                                                 parts, opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle)
         meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log)
         mesh = meshes[0]
         bodies[0] = ("model", mesh)

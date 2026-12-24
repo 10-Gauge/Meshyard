@@ -1,8 +1,9 @@
+import functools
 import math
 import numpy as np
 import trimesh
 import pytest
-from scsandbox import printprep
+from scsandbox import hoses, paintcut, printprep
 
 
 def make_ship_glb(path):
@@ -545,37 +546,147 @@ def test_paint_lines_are_cut_smooth_through_the_triangles():
     assert np.ptp(after) < 0.3 and abs(np.median(after) - 15) < 0.3
 
 
-def _rib_widths(width):
-    """Paint a dark 30 x 12 mm plate with a light rib `width` mm wide down its middle, and
-    measure the rib as printed at steps along it."""
+LIGHT, RED, TURNED = (220, 220, 220), (160, 40, 30), 0.3
+
+
+def _painted_plate(*flat, nozzle=0.4):
+    """Paint a dark 30 x 12 mm plate with flat shapes on it: (outline, color), turned a little
+    against the triangles. Returns how wide a color is, on average over each step along them
+    (from -10 to 10)."""
     plate = trimesh.creation.box(extents=[30, 12, 3])
     plate.metadata["rgb"] = (60, 60, 60)
-    rib = trimesh.creation.box(extents=[30, width, 0.02])
-    rib.apply_transform(trimesh.transformations.rotation_matrix(0.3, [0, 0, 1]))
-    rib.apply_translation([0, 0, 1.51])
-    rib.metadata["rgb"] = (220, 220, 220)
+    parts = [("plate", plate)]
+    turn = trimesh.transformations.rotation_matrix(TURNED, [0, 0, 1])
+    for i, (outline, rgb) in enumerate(flat):
+        m = trimesh.creation.extrude_triangulation(np.array(outline, float), [[0, j, j + 1] for j in range(1, len(outline) - 1)], 0.02)
+        m.apply_translation([0, 0, 1.5])
+        m.apply_transform(turn)
+        m.metadata["rgb"] = rgb
+        parts.append((f"shape{i}", m))
     hull = trimesh.creation.box(extents=[30.3, 12.3, 3.3])      # the print sits a skin outside the source
     for _ in range(6):
         hull = hull.subdivide()
-    cut, faces, colors = printprep.paint_mesh(hull, [("plate", plate), ("rib", rib)], 2,
-                                              log=lambda *_: None, detail_mm=1.0)
+    cut, faces, colors = printprep.paint_mesh(hull, parts, 1 + len({rgb for _, rgb in flat}), log=lambda *_: None,
+                                              detail_mm=1.0, nozzle_mm=nozzle)
     assert cut.is_watertight
-    light = cut.submesh([np.nonzero(faces == colors.index("#DCDCDC") + 1)[0]], append=True, repair=False) \
-        if "#DCDCDC" in colors and (faces == colors.index("#DCDCDC") + 1).any() else None
-    if light is None:
-        return np.zeros(1)
-    # area of the rib in each 2 mm step along it
-    c, s = np.cos(0.3), np.sin(0.3)
-    along = light.triangles_center @ [c, s, 0]
-    steps = np.arange(-10, 11, 2.0)
-    return np.histogram(along, steps, weights=light.area_faces)[0] / 2.0
+    along = cut.triangles_center @ [np.cos(TURNED), np.sin(TURNED), 0]
+    top = cut.face_normals[:, 2] > 0.5
+
+    def widths(rgb, step=1.0):
+        name = "#%02X%02X%02X" % rgb
+        mine = top & (faces == colors.index(name) + 1) if name in colors else np.zeros(len(faces), bool)
+        return np.histogram(along[mine], np.arange(-10, 10 + step, step), weights=cut.area_faces[mine])[0] / step
+    return widths
+
+
+def _rib(width, y=0.0, x0=-15, x1=15):
+    return [[x0, y - width / 2], [x1, y - width / 2], [x1, y + width / 2], [x0, y + width / 2]]
 
 
 def test_thin_ribs_are_painted_whole_or_not_at_all():
-    # 0.3 mm (a Colossus fin rib at 1:100) used to survive in some spots and not in others
-    kept = _rib_widths(0.3)
-    assert kept.min() > 0.55 and kept.max() < 1.1
-    assert _rib_widths(0.05).max() == 0
+    # 0.3 mm (a Colossus fin rib at 1:100) used to survive in some spots and not in others.
+    # It is printed two and a half nozzle widths wide
+    for nozzle in (0.4, 0.3):
+        kept = _painted_plate((_rib(0.3), LIGHT), nozzle=nozzle)(LIGHT)
+        assert kept.min() > 2.1 * nozzle and kept.max() < 2.9 * nozzle
+    assert _painted_plate((_rib(0.05), LIGHT))(LIGHT).max() == 0
+
+
+def test_of_two_ribs_without_room_for_both_the_larger_stays():
+    widths = _painted_plate((_rib(0.35, 0.3), LIGHT), (_rib(0.25, -0.25), RED))
+    assert widths(LIGHT).min() > 0.8 and widths(RED).max() == 0
+    # with room for both, both stay whole
+    widths = _painted_plate((_rib(0.35, 0.8), LIGHT), (_rib(0.25, -0.8), RED))
+    assert widths(LIGHT).min() > 0.8 and widths(RED).min() > 0.8
+
+
+def test_hoses_too_thin_to_print_take_the_color_they_lie_on(monkeypatch):
+    """Widened like the ribs, thin black hoses covered a good part of a silver engine."""
+    monkeypatch.setattr(printprep, "SurfacePaint", functools.partial(printprep.SurfacePaint, budget=300_000))
+    bare, dark = printprep.panellines.BARE, (30, 30, 30)
+
+    def block(size, at, rgb):
+        m = trimesh.creation.box(extents=size)
+        m.apply_translation(at)
+        m.metadata.update(rgb=rgb, kind=bare)
+        return m
+
+    def hose(radius, top=1.6, kind=bare, rgb=dark):
+        m = trimesh.creation.cylinder(radius=radius, segment=[[-6, 0, top - radius], [6, 0, top - radius]], sections=10)
+        m.metadata.update(rgb=rgb, kind=kind)
+        return m
+
+    def colors_on_top(*parts):
+        hull = trimesh.creation.box(extents=[16.2, 6.2, 3.2]).subdivide_to_size(0.4)
+        hull.merge_vertices()
+        m, faces, colors = printprep.paint_mesh(hull, [(str(i), p) for i, p in enumerate(parts)], 3,
+                                                log=lambda *_: None, detail_mm=1.0)
+        top = (m.face_normals[:, 2] > 0.5) & (np.abs(m.triangles_center[:, 0]) < 5)
+        return {colors[i - 1] for i in np.unique(faces[top])}
+    light, black = "#DCDCDC", "#1E1E1E"
+    engine = block([16, 6, 3], [0, 0, 0], LIGHT)
+    assert colors_on_top(engine, hose(0.12)) == {light}
+    assert colors_on_top(engine, hose(0.3)) == {light, black}, "thick enough to print"
+    assert colors_on_top(engine, hose(0.12, kind=printprep.panellines.PAINTED)) == {light, black}, "part of the paint job"
+    # a seal beside a frame of its own color stays: under it is only the edge of the glass
+    frame = (90, 90, 95)
+    window = [block([16, 2.8, 3], [0, -1.6, 0], frame), block([16, 2.8, 3], [0, 1.6, 0], LIGHT), block([16, 0.4, 3], [0, 0, 0], RED)]
+    assert "#A0281E" in colors_on_top(*window)
+    assert colors_on_top(*window, hose(0.18, rgb=frame)) == {light, "#5A5A5F"}
+    # nothing to take the color of for one that is strung through the air
+    for top, some in ((1.6, True), (3, False)):
+        paint = printprep.SurfacePaint([("engine", engine), ("hose", hose(0.12, top))])
+        assert (hoses._lying(paint, 0.4) >= 0).any() == some
+
+
+def test_what_counts_as_a_thin_hose():
+    def found(m, most=0.4):
+        return (hoses.thin(np.asarray(m.triangles), np.zeros(len(m.faces), int), most) >= 0).mean()
+    ring = trimesh.creation.torus(major_radius=4, minor_radius=0.1, major_sections=60, minor_sections=8)
+    assert found(ring) == 1 and found(ring, most=0.15) == 0
+    assert found(trimesh.creation.cylinder(radius=0.1, height=10)) == 1
+    assert found(trimesh.creation.cylinder(radius=0.1, height=1)) == 0, "a stub"
+    assert found(trimesh.creation.box(extents=[10, 0.3, 0.02])) == 0, "a flat strip"
+    assert found(trimesh.creation.box(extents=[10, 4, 0.2])) == 0, "a plate"
+    two = trimesh.util.concatenate([ring, trimesh.creation.box(extents=[3, 3, 3])])
+    assert np.isclose(found(two), len(ring.faces) / len(two.faces))
+
+
+def test_points_and_slivers_of_paint_end_where_they_get_too_thin():
+    # a wedge 3 mm wide at one end and pointed at the other: its point is cut off, not frayed
+    kept = _painted_plate(([[-5, -1.5], [0, 0], [-5, 1.5]], LIGHT))(LIGHT, 0.5)
+    assert kept.max() > 1.8 and kept[20:].max() == 0
+    assert ((kept > 0.05) & (kept < 0.7)).sum() <= 1, "only where it ends"
+    # a neck between two patches goes, the patches stay
+    patch = [[-9, -1.5], [-2, -1.5], [-2, 1.5], [-9, 1.5]]
+    kept = _painted_plate((patch, LIGHT), (_rib(0.12, 0, -2, 2), LIGHT), (np.negative(patch).tolist(), LIGHT))(LIGHT)
+    assert kept[2:7].min() > 2.8 and kept[13:18].min() > 2.8 and kept[9:11].max() == 0
+    # and so does a thin gap between two patches, or it gets wide enough to print
+    dark = 4.4 - _painted_plate((_rib(2, 1.2), LIGHT), (_rib(2, -1.2), LIGHT))(LIGHT)
+    assert dark.max() < 0.1 or dark.min() > 0.8
+
+
+def test_a_ridge_marks_where_the_color_changes():
+    hull = trimesh.creation.box(extents=[20, 10, 4]).subdivide_to_size(1.0)
+    hull.merge_vertices()
+    labels = np.where(hull.triangles_center[:, 0] > 0, 2, 1)
+    v, f, out = paintcut.ridge_lines(np.asarray(hull.vertices), np.asarray(hull.faces), labels)
+    m = trimesh.Trimesh(v, f, process=False)
+    assert m.is_watertight and m.is_winding_consistent and set(out) == {1, 2}
+    assert abs(m.volume - hull.volume) < 0.001 * hull.volume
+    # each layer of a print, whichever way up, has a corner right on the line
+    for origin, normal in (([0, 0, 0.13], [0, 0, 1]), ([0, 0.13, 0], [0, 1, 0])):
+        cut, tri = trimesh.intersections.mesh_plane(m, normal, origin, return_faces=True)
+        side = cut[np.abs(cut[..., 0]).max(axis=1) < 3]
+        way = side[:, 1] - side[:, 0]
+        steep = np.degrees(np.arctan2(np.abs(way @ np.cross(normal, [1, 0, 0])), np.abs(way[:, 0])))
+        near = np.abs(side[..., 0]).max(axis=1) < 0.05
+        assert near.any() and steep[near].min() > 20 and steep[~near].max() < 1e-3
+        high = side.reshape(-1, 3)[np.abs(side.reshape(-1, 3)[:, 0]) < 1e-6]
+        assert len(high)
+    # nothing to do on one color
+    same = paintcut.ridge_lines(np.asarray(hull.vertices), np.asarray(hull.faces), np.ones(len(hull.faces), int))
+    assert len(same[1]) == len(hull.faces)
 
 
 def test_the_grid_lies_alike_on_both_sides_of_a_ship():
@@ -921,3 +1032,26 @@ def test_soft_edges_in_a_pattern_go_to_the_nearest_patch():
     assert sorted(colors[:, 0]) == [0, 100, 200]
     grey = int(np.argmin(np.abs(colors[:, 0] - 100)))
     assert not (labels[10:] == grey).any() and (labels[1:4] == grey).all()
+
+
+def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
+    x, y = np.meshgrid(np.arange(-3, 3.01, 0.2), np.arange(-4, 4.01, 0.2), indexing="ij")
+    v = np.c_[x.ravel(), y.ravel(), np.zeros(x.size)]
+    n = np.tile([0, 0, 1.0], (len(v), 1))
+    at = np.arange(x.size).reshape(x.shape)
+    edges = np.vstack([np.c_[at[:-1].ravel(), at[1:].ravel()], np.c_[at[:, :-1].ravel(), at[:, 1:].ravel()]])
+    middle = np.array([0.1, 0, 0]), np.array([0, -1.0, 0])
+    out = np.abs(v[:, 1])
+    thin, wide = (np.abs(out - 2) < 0.15).astype(int), (np.abs(out - 2) < 0.5).astype(int)
+    left = v[:, 1] > 0
+
+    def painted(lab, model):
+        return lab[paintcut._alike_both_sides(v, n, edges, lab, model, middle)]
+    # a stripe that was widened on the left and dropped on the right: the side closer to the model counts
+    assert (painted(np.where(left, wide, 0), thin) == 0).all()
+    assert (painted(np.where(left, 0, wide), thin) == 0).all()
+    fat = (np.abs(out - 2) < 0.3).astype(int)
+    assert (painted(np.where(left, wide, 0), fat) == wide).all()
+    # the model itself has it on one side only, or there is nothing opposite
+    one = np.where(left, fat, 0)
+    assert (painted(np.where(left, wide, 0), one) == np.where(left, wide, 0)).all()
