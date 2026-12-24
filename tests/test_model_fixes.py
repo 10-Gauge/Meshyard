@@ -224,3 +224,27 @@ def test_a_big_ship_keeps_its_hull_detail_and_leaves_out_the_interior(tmp_path, 
     models.glb_for(inst, {}, asset, "preview", lambda *_: None)
     assert runs == [("export_entity_preview", "1"), ("export_entity_preview_light", "1")]
     assert "--no-interior" in config.DEFAULTS["commands"]["export_entity_preview_light"]
+
+
+def test_a_far_off_piece_of_a_part_goes_and_the_part_stays(tmp_path):
+    """The Prowler's right component housing: one piece of it lies 60 m to the side."""
+    import struct
+    doc, bin_ = _cube_doc([(k, 0, 0) for k in range(30)])
+    far = [(x - 60, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    near = [(x, y + 1.5, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]   # a bit off: stays
+    for pts in (far, near):
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": 96})
+        doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126, "count": 8, "type": "VEC3"})
+        bin_ += struct.pack("<24f", *[c for p in pts for c in p])
+    prim = doc["meshes"][0]["primitives"][0]
+    doc["meshes"].append({"name": "housing", "primitives": [
+        prim, {"attributes": {"POSITION": 2}, "indices": 1}, {"attributes": {"POSITION": 3}, "indices": 1}]})
+    doc["nodes"][5]["mesh"] = 1
+    assert models.detached_parts(doc, bin_) == []          # its box reaches the ship
+    assert models.detached_pieces(doc, bin_) == {1: [1]}
+    doc.update(asset={"version": "2.0"}, buffers=[{"byteLength": len(bin_)}])
+    glb = tmp_path / "ship.glb"
+    models._write_glb(glb, doc, bin_)
+    assert models.fix_floating_parts(glb, log=lambda *_: None) == 1
+    assert [p["attributes"]["POSITION"] for p in models._read_glb(glb)[0]["meshes"][1]["primitives"]] == [0, 3]
+    assert models.fix_floating_parts(glb, log=lambda *_: None) == 0

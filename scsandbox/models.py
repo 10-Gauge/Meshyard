@@ -765,9 +765,10 @@ def _accessor(doc: dict, bin_: bytes, ai: int):
     return np.frombuffer(bin_, comp, count=a["count"] * nc, offset=start).reshape(a["count"], nc)
 
 
-def part_boxes(doc: dict, bin_: bytes) -> list[tuple[int, object, object]]:
+def part_boxes(doc: dict, bin_: bytes, pieces: bool = False) -> list[tuple]:
     """(node, world min, world max) of every mesh node, measured on the vertices its
-    triangles use (parts share big vertex buffers)."""
+    triangles use (parts share big vertex buffers). With pieces, one box for each piece
+    (primitive) of a part instead, as ((node, piece), min, max)."""
     import numpy as np
     nodes, meshes = doc.get("nodes", []), doc.get("meshes", [])
     parent = {}
@@ -789,24 +790,24 @@ def part_boxes(doc: dict, bin_: bytes) -> list[tuple[int, object, object]]:
         if m is None or m >= len(meshes):
             continue
         if m not in local:
-            pts = []
-            for p in meshes[m].get("primitives", []):
+            pts = {}
+            for n, p in enumerate(meshes[m].get("primitives", [])):
                 if "POSITION" not in p.get("attributes", {}):
                     continue
                 pos = _accessor(doc, bin_, p["attributes"]["POSITION"])
                 if "indices" in p:
                     pos = pos[np.unique(_accessor(doc, bin_, p["indices"]).ravel())]
-                pts.append(pos)
-            local[m] = np.concatenate(pts).astype(float) if pts else None
-        pts = local[m]
-        if pts is None or not len(pts):
-            continue
-        # a box's 8 corners are enough to place it
-        lo, hi = pts.min(0), pts.max(0)
-        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+                if len(pos):
+                    pts[n] = (pos.min(0).astype(float), pos.max(0).astype(float))
+            if pts and not pieces:
+                pts = {None: (np.min([b[0] for b in pts.values()], 0), np.max([b[1] for b in pts.values()], 0))}
+            local[m] = pts
         w = world(i)
-        wc = corners @ w[:3, :3].T + w[:3, 3]
-        out.append((i, wc.min(0), wc.max(0)))
+        for n, (lo, hi) in local[m].items():
+            # a box's 8 corners are enough to place it
+            corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            wc = corners @ w[:3, :3].T + w[:3, 3]
+            out.append(((i, n) if pieces else i, wc.min(0), wc.max(0)))
     return out
 
 
@@ -817,26 +818,60 @@ FLOAT_GAP_M = 0.5
 def _touching_groups(lo, hi, gap: float):
     """Label boxes that touch (within gap), directly or through others."""
     import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
     n = len(lo)
-    par = list(range(n))
+    order = np.argsort(lo[:, 0])
+    a, b = lo[order] - gap / 2, hi[order] + gap / 2
+    # sorted by where they start, a box can only touch the ones that start before it ends
+    ends = np.searchsorted(a[:, 0], b[:, 0], side="right")
+    ay, az, by, bz = a[:, 1], a[:, 2], b[:, 1], b[:, 2]
+    rows, cols = [], []
+    for i in range(n):
+        s = slice(i + 1, ends[i])
+        hit = np.flatnonzero((ay[s] <= by[i]) & (by[s] >= ay[i]) & (az[s] <= bz[i]) & (bz[s] >= az[i]))
+        rows.append(np.full(len(hit), i, np.int32))
+        cols.append((hit + i + 1).astype(np.int32))
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    lab = connected_components(coo_matrix((np.ones(len(rows), bool), (rows, cols)), shape=(n, n)), directed=False)[1]
+    out = np.empty(n, int)
+    out[order] = lab
+    return out
 
-    def find(x):
-        while par[x] != x:
-            par[x] = par[par[x]]
-            x = par[x]
-        return x
-    a, b = lo - gap / 2, hi + gap / 2
-    active: list[int] = []
-    for i in np.argsort(a[:, 0]):
-        active = [j for j in active if b[j, 0] >= a[i, 0]]
-        if active:
-            act = np.array(active)
-            for j in act[np.all((a[act] <= b[i]) & (b[act] >= a[i]), axis=1)]:
-                ri, rj = find(int(i)), find(int(j))
-                if ri != rj:
-                    par[ri] = rj
-        active.append(int(i))
-    return np.array([find(i) for i in range(n)])
+
+# a piece of a part has to be further off than a whole part before it counts as stray
+PIECE_GAP_M = 2.0
+
+
+def detached_pieces(doc: dict, bin_: bytes) -> dict[int, list[int]]:
+    """Pieces of a part far off the ship while the rest of the part sits in it: the
+    Prowler's right component housing has one 60 m to the side. Only pieces that are
+    astray wherever their mesh is used. Returns {mesh: [piece, ...]}."""
+    import numpy as np
+    boxes = part_boxes(doc, bin_, pieces=True)
+    if len(boxes) < 20:
+        return {}
+    lo = np.array([b[1] for b in boxes])
+    hi = np.array([b[2] for b in boxes])
+    size = float(np.linalg.norm(hi.max(0) - lo.min(0)))
+    lab = _touching_groups(lo, hi, max(PIECE_GAP_M, 0.03 * size))
+    ids, counts = np.unique(lab, return_counts=True)
+    main = ids[np.argmax(counts)]
+    mm = lab == main
+    main_size = float(np.linalg.norm(hi[mm].max(0) - lo[mm].min(0)))
+    astray, home = set(), set()
+    for g, c in zip(ids, counts):
+        mem = np.where(lab == g)[0]
+        extent = float(np.linalg.norm(hi[mem].max(0) - lo[mem].min(0)))
+        off = g != main and c < max(5, 0.05 * len(boxes)) and extent < 0.2 * main_size
+        for k in mem:
+            node, piece = boxes[k][0]
+            (astray if off else home).add((doc["nodes"][node]["mesh"], piece))
+    out: dict[int, list[int]] = {}
+    for m, piece in sorted(astray - home):
+        out.setdefault(m, []).append(piece)
+    # a part that's astray as a whole is detached_parts' business
+    return {m: ps for m, ps in out.items() if any(h[0] == m for h in home)}
 
 
 def detached_parts(doc: dict, bin_: bytes) -> list[int]:
@@ -1045,7 +1080,7 @@ def fix_floating_parts(glb: Path, log=print) -> int:
     """Drop parts floating free of the ship, once per model file (it reads the whole model)."""
     mark = glb.with_name(glb.name + ".floating")
     try:
-        if mark.exists() and mark.read_text().strip() == f"3:{glb.stat().st_mtime_ns}":
+        if mark.exists() and mark.read_text().strip() == f"4:{glb.stat().st_mtime_ns}":
             return 0
     except OSError:
         pass
@@ -1054,26 +1089,32 @@ def fix_floating_parts(glb: Path, log=print) -> int:
         drop = set(detached_parts(doc, bin_))
         strays = set(stray_decals(doc, bin_)) - drop
         drop |= strays
+        pieces = detached_pieces(doc, bin_)
     except (OSError, ValueError, KeyError, IndexError) as e:
         log(f"couldn't check {glb.name} for floating parts: {e}")
         return 0
-    if drop:
+    if drop or pieces:
         def edit(d) -> bool:
             for i in drop:
                 d["nodes"][i].pop("mesh", None)
+            for m, gone in pieces.items():
+                d["meshes"][m]["primitives"] = [p for n, p in enumerate(d["meshes"][m]["primitives"]) if n not in gone]
             return True
         try:
             _edit_glb_json(glb, edit)
         except OSError:
             glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
             return 0
-        log(f"removed {len(drop)} part(s) floating free of the ship"
-            + (f" ({len(strays)} decal(s) lying on nothing)" if strays else ""))
+        if drop:
+            log(f"removed {len(drop)} part(s) floating free of the ship"
+                + (f" ({len(strays)} decal(s) lying on nothing)" if strays else ""))
+        if pieces:
+            log(f"removed {sum(map(len, pieces.values()))} stray piece(s) of parts, far off the ship")
     try:
-        mark.write_text(f"3:{glb.stat().st_mtime_ns}")
+        mark.write_text(f"4:{glb.stat().st_mtime_ns}")
     except OSError:
         pass
-    return len(drop)
+    return len(drop) + sum(map(len, pieces.values()))
 
 
 def fix_interior_hulls(glb: Path, log=print) -> int:
