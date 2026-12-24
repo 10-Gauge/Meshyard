@@ -173,6 +173,7 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
     skip = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if not HELPER_PATTERN.search(p)
                 and not GLOW.search(p)]
     glow_nodes = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if GLOW.search(p)]
+    see_through = _see_through_materials(Path(glb))
     parts = []
     for node in scene.graph.nodes_geometry:
         try:
@@ -199,6 +200,7 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
         m.apply_transform(transform)
         m.metadata["rgb"] = _part_color(geom, mat)  # for painted 3MF exports
         m.metadata["material"] = mat
+        m.metadata["glass"] = is_glass(mat, see_through)
         pattern = patterns.of_part(geom)
         uv = m.vertex_attributes.pop(paints.PATTERN_UV, None)
         if pattern is not None:
@@ -212,9 +214,42 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
     return parts + _fill_glassless_canopies(scene, dict(parts))
 
 
+# Windows by name, for materials that don't say they are see-through; not what goes around
+# or on them (the painted border of a window is its "frits")
+GLASS_NAME = re.compile(r"(?i)(?<!fiber)(?<!fibre)glass|windshield|windscreen|(^|[_ ])windows?([_ ]|$)")
+NOT_GLASS = re.compile(r"(?i)frit|frame|trim|seal|rubber|decal|glassfib|around|paint")
+# drawn as glass, but a mirror or a display
+NOT_WINDOW = re.compile(r"(?i)mirror|(?<!wind)screen|holo|(^|_)hud(_|$)|monitor|rtt_")
+
+
+def _see_through_materials(glb: Path) -> set[str]:
+    """Names of the materials the game draws with its glass shader."""
+    try:
+        with open(glb, "rb") as f:
+            f.seek(12)
+            doc = json.loads(f.read(int.from_bytes(f.read(8)[:4], "little")))
+    except (OSError, ValueError):
+        return set()
+    out = set()
+    for m in doc.get("materials") or []:
+        shader = str(((m.get("extras") or {}).get("semantic") or {}).get("shader_family") or "")
+        if "glass" in shader.lower() or "KHR_materials_transmission" in (m.get("extensions") or {}):
+            out.add(m.get("name") or "")
+    return out
+
+
+def is_glass(mat_name: str, see_through=()) -> bool:
+    """A window, canopy or lamp cover, by its material."""
+    if NOT_WINDOW.search(mat_name):
+        return False
+    return mat_name in see_through or bool(GLASS_NAME.search(mat_name) and not NOT_GLASS.search(mat_name))
+
+
 NEUTRAL_RGB = (138, 140, 142)   # textured parts whose color lives in the texture
 # surfaces nobody sees on an intact ship: the hull's inside, damage and interior layers
 HIDDEN_SURFACE = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damage|_int_|/int_|cockpit_int")
+# ...except that an outside window can be made of a "glass_int" material
+HIDDEN_GLASS = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damage")
 
 
 def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
@@ -272,7 +307,8 @@ class SurfacePaint:
         pts, nrm, cols, fids, tris = [], [], [], [], []
         uvs, worn, used = [], [], []          # per triangle: uvs, pattern number; the patterns
         # the hull's inside faces and damage layers sit right behind the skin: leave them out
-        seen = [(n, m) for n, m in parts if not HIDDEN_SURFACE.search(f"{n} {m.metadata.get('material', '')}")] or parts
+        seen = [(n, m) for n, m in parts if not (HIDDEN_GLASS if m.metadata.get("glass") else HIDDEN_SURFACE)
+                .search(f"{n} {m.metadata.get('material', '')}")] or parts
         # Sample every surface evenly by area, not at its triangles' centers: a big panel made
         # of a few large triangles had almost no samples, so the dense small parts beside and
         # behind it won (the Stingray's red wings came out in ragged red and grey blotches).
@@ -303,11 +339,14 @@ class SurfacePaint:
             u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
             pts.append(tri[:, 0] + u[:, None] * (tri[:, 1] - tri[:, 0]) + v[:, None] * (tri[:, 2] - tri[:, 0]))
             nrm.append(np.asarray(m.face_normals)[fi])
+            glass = bool(m.metadata.get("glass"))
             if pattern is not None:
                 w = np.stack([1 - u - v, u, v], axis=1)
-                cols.append(pattern.colors[pattern.at(np.einsum("ij,ijk->ik", w, uv[fi]))])
+                col = pattern.colors[pattern.at(np.einsum("ij,ijk->ik", w, uv[fi]))]
             else:
-                cols.append(np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1)))
+                col = np.tile(np.array(m.metadata.get("rgb", NEUTRAL_RGB), float), (k, 1))
+            # glass is a color of its own even where the hull has the very same one
+            cols.append(np.column_stack([col, np.full(k, float(glass))]))
             fids.append(fi + first)
             first += len(area)
             self.of_part.append((m, k))
@@ -315,8 +354,9 @@ class SurfacePaint:
         self.face_of = np.concatenate(fids)       # source triangle of each sample
         self.tris = np.vstack(tris)
         self.uvs, self.worn, self.patterns = np.vstack(uvs), np.concatenate(worn), used
-        cols = np.vstack([*cols, *(p.colors for p in used)])
-        self.colors, color_of = np.unique(cols, axis=0, return_inverse=True)
+        cols = np.vstack([*cols, *(np.column_stack([p.colors, np.zeros(len(p.colors))]) for p in used)])
+        cols, color_of = np.unique(cols, axis=0, return_inverse=True)
+        self.colors, self.glass = cols[:, :3], cols[:, 3] > 0
         color_of = color_of.ravel()
         self.color_of = color_of[:len(self.pts)]
         # each pattern's own color numbers -> ours
@@ -465,10 +505,37 @@ class SurfacePaint:
         outward = np.einsum("ikj,ij->ik", cand_pts - points[:, None, :], normals)
         return np.argmax(np.where(close, outward, -np.inf), axis=1)
 
-    def choose_filaments(self, seen: np.ndarray, area: np.ndarray, colors: int) -> None:
+    def choose_filaments(self, seen: np.ndarray, area: np.ndarray, colors: int, points: np.ndarray | None = None) -> None:
         """Reduce the source colors to `colors` filaments (k-means over the colors,
-        weighted by the printed area they cover), most used first."""
+        weighted by the printed area they cover), most used first. Glass gets a filament
+        that differs from everything around it, so that windows show on any hull; points
+        are where the seen colors are, to tell what lies around the glass."""
         weight = np.bincount(seen, weights=area, minlength=len(self.colors))
+        hull = np.where(self.glass, 0.0, weight)
+        glass = colors > 1 and hull.sum() > 0 and weight[self.glass].sum() >= GLASS_MIN_MM2
+        if not glass:
+            centers, lab, k = self._reduce(weight, colors)
+        else:
+            around = self._around_glass(seen, area, points) if points is not None else hull
+            centers, lab, k = self._reduce(hull, colors)
+            tone, slot = self._glass_filament(centers, lab, weight, around)
+            if slot is None and k == colors:
+                # no room: the hull's two most alike colors share one (picking its colors
+                # anew mixed the Alpha Wolf's red into its black and kept two greys)
+                centers, lab, k = _merge_close_colors(centers, lab, hull, k, self._pattern_pairs(hull), most=k - 1)
+                tone, slot = self._glass_filament(centers, lab, weight, around)
+            if slot is None:
+                centers, slot, k = np.vstack([centers, tone]), k, k + 1
+            lab = np.where(self.glass, slot, lab)
+        order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
+        rank = np.empty(k, int)
+        rank[order] = np.arange(k)
+        self.slot = rank[lab]
+        self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
+        self.glass_filament = int(rank[slot]) if glass else None
+
+    def _reduce(self, weight: np.ndarray, colors: int):
+        """(filament colors, filament of each source color, how many) by k-means."""
         uniq = self.colors
         k = int(max(1, min(colors, int(np.count_nonzero(weight)))))
         # k-means++ seeding then Lloyd, on the few distinct colors (area-weighted)
@@ -490,11 +557,38 @@ class SurfacePaint:
         # its dark secondary panels lie on top of each other, and as two filaments the wings
         # came out blotched in both.
         centers, lab, k = _merge_close_colors(centers, lab, weight, k, self._pattern_pairs(weight))
-        order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
-        rank = np.empty(k, int)
-        rank[order] = np.arange(k)
-        self.slot = rank[lab]
-        self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
+        return centers, lab, k
+
+    def _around_glass(self, seen, area, points) -> np.ndarray:
+        """The printed area of each source color within GLASS_AROUND_MM of glass."""
+        from scipy.spatial import cKDTree
+        pane = self.glass[seen]
+        dist, _ = cKDTree(points[pane]).query(points[~pane], distance_upper_bound=GLASS_AROUND_MM, workers=-1)
+        near = np.isfinite(dist)
+        return np.bincount(seen[~pane][near], weights=area[~pane][near], minlength=len(self.colors))
+
+    def _glass_filament(self, centers, lab, weight, around):
+        """(color for the glass, the hull filament that already serves or None). The ship's
+        own glass color when it stands out from what surrounds it, else the first of
+        GLASS_COLORS that does."""
+        share = np.bincount(lab, weights=around, minlength=len(centers))
+        hull = _lab(centers)
+        beside = share >= GLASS_AROUND_SHARE * max(share.sum(), 1e-9)
+        if share.sum() <= 0:
+            beside[:] = True
+        # (clear glass is plain white in the files and says nothing)
+        own = self.glass & (np.abs(self.colors - NEUTRAL_RGB).max(axis=1) > 1) & (weight > 0)
+        own = [np.average(self.colors[own], axis=0, weights=weight[own])] if own.any() else []
+        tones = np.array([*own, *GLASS_COLORS], float)
+        apart = np.linalg.norm(_lab(tones)[:, None] - hull[None, beside], axis=2).min(axis=1)
+        clear = np.nonzero(apart >= GLASS_DE)[0]
+        tone = tones[clear[0] if len(clear) else int(np.argmax(apart))]
+        # a filament the hull uses elsewhere will do if it is about that color
+        alike = np.linalg.norm(hull - _lab(tone), axis=1)
+        apart = np.linalg.norm(hull[:, None] - hull[None, beside], axis=2).min(axis=1)
+        alike[apart < GLASS_DE] = np.inf
+        best = int(np.argmin(alike))
+        return tone, best if alike[best] < GLASS_ALIKE_DE else None
 
     def _pattern_pairs(self, weight) -> list[tuple[int, int]]:
         """Pairs of colors that lie side by side in a pattern and can be told apart: a
@@ -515,7 +609,7 @@ def paint_faces(mesh: trimesh.Trimesh, parts, colors: int, log=print) -> tuple[n
     most used first). paint_mesh cuts the triangles along the paint lines instead."""
     sp = SurfacePaint(parts)
     seen = sp.nearest(mesh.triangles_center, mesh.face_normals)
-    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors)
+    sp.choose_filaments(seen, np.asarray(mesh.area_faces), colors, mesh.triangles_center)
     faces = _smooth_labels(mesh, sp.slot[seen] + 1, len(sp.hexes))
     log(f"  painted in {len(sp.hexes)} color(s): {', '.join(sp.hexes)}")
     return faces.astype(np.int32), sp.hexes
@@ -540,7 +634,8 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
     paint = SurfacePaint(parts)
     looks = [paint.only(takes) if takes is not None else paint for _, takes in meshes]
     seen = [sp.nearest(m.triangles_center, m.face_normals) for sp, (m, _) in zip(looks, meshes)]
-    paint.choose_filaments(np.concatenate(seen), np.concatenate([np.asarray(m.area_faces) for m, _ in meshes]), colors)
+    paint.choose_filaments(np.concatenate(seen), np.concatenate([np.asarray(m.area_faces) for m, _ in meshes]), colors,
+                           np.vstack([m.triangles_center for m, _ in meshes]))
     k = len(paint.hexes)
     out, labels = [], []
     for sp, (mesh, _) in zip(looks, meshes):
@@ -555,6 +650,8 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
         out.append(m)
         labels.append((faces + 1).astype(np.int32))
     log(f"  painted in {k} color(s): {', '.join(paint.hexes)}")
+    if paint.glass_filament is not None:
+        log(f"  windows and other glass in {paint.hexes[paint.glass_filament]}")
     return out, labels, paint.hexes
 
 
@@ -562,6 +659,17 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
 SAME_COLOR_DE = 12.0
 # ...except a pattern's own colors, down to this
 PATTERN_COLOR_DE = 4.0
+
+
+# Glass on a print is opaque, and most of it is near black in the game files, like many
+# hulls. It gets the first of these colors (after its own) that is at least GLASS_DE away
+# from every filament covering GLASS_AROUND_SHARE of the surface within GLASS_AROUND_MM.
+GLASS_COLORS = [(28, 32, 38), (74, 104, 132), (150, 190, 215), (200, 140, 50)]   # smoke, steel blue, pale blue, amber
+GLASS_DE = 25.0
+GLASS_AROUND_MM = 2.0
+GLASS_AROUND_SHARE = 0.1
+GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
+GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
 
 def _lab(rgb: np.ndarray) -> np.ndarray:
@@ -574,10 +682,11 @@ def _lab(rgb: np.ndarray) -> np.ndarray:
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=()):
+def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=(), most: int = 0):
     """Merge the two nearest filament colors while they're within SAME_COLOR_DE; the
     merged color is their area-weighted mix. apart: pairs of source colors that keep
-    filaments of their own when they have them. Returns (centers, labels, k)."""
+    filaments of their own when they have them. most: merge down to this many however
+    different they are. Returns (centers, labels, k)."""
     centers = np.array(centers, float)
     lab = lab.copy()
     while k > 1:
@@ -585,9 +694,10 @@ def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray
         d = np.sqrt(((L[:, None] - L[None]) ** 2).sum(-1))
         np.fill_diagonal(d, np.inf)
         for a, b in apart:
-            d[lab[a], lab[b]] = d[lab[b], lab[a]] = np.inf
+            if lab[a] != lab[b]:
+                d[lab[a], lab[b]] = d[lab[b], lab[a]] = d[lab[a], lab[b]] + 1000   # last to go
         i, j = np.unravel_index(np.argmin(d), d.shape)
-        if d[i, j] >= SAME_COLOR_DE:
+        if d[i, j] >= SAME_COLOR_DE and not 0 < most < k:
             break
         i, j = min(i, j), max(i, j)
         wi, wj = weight[lab == i].sum(), weight[lab == j].sum()
@@ -705,6 +815,10 @@ def write_bambu_3mf(out: Path, bodies: list[tuple[str, trimesh.Trimesh]], faces:
     return out
 
 
+CANOPY_SINK_M = 0.02
+CANOPY_MIN_M = 0.6      # smaller "canopies" are fittings on one (the Alpha Wolf's air intake), not windows
+
+
 def _fill_glassless_canopies(scene, by_node: dict) -> list[tuple[str, trimesh.Trimesh]]:
     """Some exports leave a canopy's glass out (F7C-M Mk II pilot canopy), which prints
     as an open frame showing the cockpit. Glass prints opaque anyway, so close each
@@ -743,6 +857,12 @@ def _fill_glassless_canopies(scene, by_node: dict) -> list[tuple[str, trimesh.Tr
             hull = trimesh.convex.convex_hull(pts)
         except Exception:
             continue
+        # a touch smaller, so that the frame's own paint stays on top where the two meet
+        size = float(np.max(hull.extents))
+        middle = hull.bounds.mean(axis=0)
+        hull.vertices = middle + (hull.vertices - middle) * (1 - 2 * CANOPY_SINK_M / max(size, 4 * CANOPY_SINK_M))
+        hull.metadata["glass"] = size >= CANOPY_MIN_M
+        hull.metadata["rgb"] = frame[0].metadata.get("rgb", NEUTRAL_RGB)
         out.append((f"{node}_glass", hull))
     return out
 

@@ -873,3 +873,71 @@ def test_soft_edges_in_a_pattern_go_to_the_nearest_patch():
     assert sorted(colors[:, 0]) == [0, 100, 200]
     grey = int(np.argmin(np.abs(colors[:, 0] - 100)))
     assert not (labels[10:] == grey).any() and (labels[1:4] == grey).all()
+
+
+def _windowed_hull(hull_rgb, glass_rgb, seal_rgb=None, stripe_rgb=None):
+    """A box hull with a 10 x 10 mm window on top (in a 3 mm seal), and a stripe far from it."""
+    from scsandbox import printprep
+
+    def slab(size, at, rgb, glass=False):
+        m = trimesh.creation.box(size)
+        m.apply_translation(at)
+        m.metadata.update(rgb=rgb, glass=glass)
+        return m
+    parts = [("hull", slab((60, 30, 10), (0, 0, 0), hull_rgb)), ("window", slab((10, 10, 1), (0, 0, 4.7), glass_rgb, True))]
+    if seal_rgb:
+        parts.append(("seal", slab((16, 16, 1), (0, 0, 4.6), seal_rgb)))
+    if stripe_rgb:
+        parts.append(("stripe", slab((8, 30, 1), (25, 0, 4.7), stripe_rgb)))
+    body = trimesh.creation.box((60, 30, 10.4))
+    for _ in range(6):
+        body = body.subdivide()
+    return body, parts, printprep
+
+
+def _painted_window(colors, **kw):
+    import numpy as np
+    body, parts, printprep = _windowed_hull(**kw)
+    faces, hexes = printprep.paint_faces(body, parts, colors, log=lambda *_: None)
+    rgb = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], float)
+    c = body.triangles_center
+    top = c[:, 2] > 5.1
+    in_window = top & (np.abs(c[:, :2]).max(axis=1) < 4)
+    slot = np.bincount(faces[in_window]).argmax() - 1
+    away = top & (c[:, 0] < -15)
+    return rgb, slot, np.bincount(faces[away]).argmax() - 1, printprep
+
+
+def test_windows_never_print_in_the_color_around_them():
+    import numpy as np
+    black, white, grey = (34, 34, 38), (235, 235, 235), (138, 140, 142)
+    for colors in (2, 4):
+        for hull, glass in ((black, (22, 22, 22)), (white, white), (grey, grey), ((74, 104, 132), (22, 22, 22)), (white, (22, 22, 22))):
+            rgb, window, body, pp = _painted_window(colors, hull_rgb=hull, glass_rgb=glass)
+            lab = pp._lab(rgb)
+            assert np.linalg.norm(lab[window] - lab[body]) >= pp.GLASS_DE, (colors, hull, glass, rgb)
+    # a black seal around it counts as well as the hull
+    rgb, window, body, pp = _painted_window(4, hull_rgb=white, glass_rgb=(22, 22, 22), seal_rgb=black)
+    assert np.linalg.norm(pp._lab(rgb) - pp._lab(rgb[window]), axis=1).tolist().count(0) == 1
+    assert np.sort(np.linalg.norm(pp._lab(rgb) - pp._lab(rgb[window]), axis=1))[1] >= pp.GLASS_DE
+
+
+def test_windows_share_a_filament_used_elsewhere_and_cost_the_least_different_color():
+    black, white, red = (34, 34, 38), (235, 235, 235), (143, 30, 26)
+    # dark glass in a white hull with a black stripe elsewhere: two filaments do
+    rgb, window, body, _ = _painted_window(4, hull_rgb=white, glass_rgb=(22, 22, 22), stripe_rgb=black)
+    assert len(rgb) == 2 and rgb[window].max() < 60
+    # red stripe, black hull, no filament to spare but the glass still gets its own
+    rgb, window, body, _ = _painted_window(3, hull_rgb=black, glass_rgb=(22, 22, 22), stripe_rgb=red)
+    assert len(rgb) == 3 and any(abs(rgb - red).max(axis=1) < 3)
+
+
+def test_glass_is_told_by_its_material():
+    from scsandbox import printprep
+    for name in ("x_mtl_Glass_Ext_01", "x_mtl_glass", "x_mtl_Glass_DarkTint", "x_mtl_window_02", "x_mtl_windshield"):
+        assert printprep.is_glass(name), name
+    for name in ("x_mtl_trim_window_frits_040", "x_mtl_Cockpit_Glass_Trim", "x_mtl_nose_point_color_around_glass",
+                 "x_mtl_fiberglass", "x_mtl_hull_paint", ""):
+        assert not printprep.is_glass(name), name
+    assert printprep.is_glass("x_mtl_canopy_a", {"x_mtl_canopy_a"})
+    assert not printprep.is_glass("x_mtl_screen_glass", {"x_mtl_screen_glass"})   # a display
