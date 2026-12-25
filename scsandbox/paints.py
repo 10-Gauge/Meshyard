@@ -30,6 +30,8 @@ CHANNELS = ("primary", "secondary", "tertiary")
 METAL_SPEC = 0.2
 # a tint this bright (linear) hides its shine; the darker it is, the more the two add up
 SHINE_TINT = 0.35
+# a sheen whose gradient image has less color than this (mean, 0-1) is hardly one
+SHEEN_COLOR = 0.07
 # the spec color plain paint has anyway: a colored one is a finish of its own above the
 # first value (the Wolf Wikelo War, 0.08 over black, is black with a hint of bronze), a
 # gray one only gloss up to the second (paints named black go up to 0.13)
@@ -770,6 +772,19 @@ def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: b
 DARK_TEXTURE = 0.2
 
 
+def _dull_sheen(png: Path) -> bool:
+    """Whether a sheen's gradient image is close to gray. The viewer draws any sheen as a
+    full rainbow, right for the Railen's red and teal, but the Wikelo War's gradient only
+    turns its cream a shade cooler."""
+    import numpy as np
+    from PIL import Image
+    try:
+        a = np.asarray(Image.open(png).convert("RGB"), float) / 255.0
+    except (OSError, ValueError):
+        return False
+    return float((a.max(axis=2) - a.min(axis=2)).mean()) < SHEEN_COLOR
+
+
 def _dark_by_itself(sm: dict | None, root: Path | None, cache: dict) -> bool:
     """Whether a submaterial's own color map is dark before any tint: engine pipes, trims
     and the structure behind the panels. The export multiplies the tint into the map, so a
@@ -960,7 +975,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         # the iridescent sheen (the Gatac Railen's panels; most of its liveries turn it off)
         # it needs its thickness map: many plain paints (the Aurora's, the Wikelo War's camo)
         # carry the strength alone and show no sheen in the game
-        irid = _param(sm, "IridescenceStrength", 0.0) if _texture(sm, "iridescence", "TexSlot10") else 0.0
+        gradient = _texture(sm, "iridescence", "TexSlot10")
+        irid = _param(sm, "IridescenceStrength", 0.0) if gradient else 0.0
+        if irid > 0 and root is not None and _dull_sheen(root / gradient):
+            irid = 0.0
         exts = m.setdefault("extensions", {})
         if irid > 0:
             exts["KHR_materials_iridescence"] = {"iridescenceFactor": min(1.0, irid), "iridescenceIor": 1.3,

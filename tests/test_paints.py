@@ -526,3 +526,21 @@ def test_a_dark_paint_shows_the_color_of_its_shine():
         assert look(tint, spec) == lin(tint)
     assert look("FFFFFF", "9F7D5B") == lin("9F7D5B")         # bronze over white: the bronze
     assert max(look("5C5C5C", "FFFFFF")) == 1.0              # never brighter than white
+
+
+def test_only_a_colorful_gradient_makes_a_sheen(tmp_path):
+    """The Sabre Firebird and Guardian Wikelo War came out green, pink and purple."""
+    from PIL import Image
+    for name, colors in (("dull", [(33, 16, 33), (82, 81, 82), (90, 97, 115)]), ("bright", [(8, 69, 58), (132, 53, 49), (140, 89, 90)])):
+        img = Image.new("RGB", (3, 1))
+        img.putdata(colors)
+        img.save(tmp_path / f"{name}.png")
+    pal = _pal([124, 134, 112], [70, 74, 64], [161, 135, 83])
+
+    def sheen(name):
+        sm = _sub("primary", IridescenceStrength=1.3)
+        sm["texture_slots"].append({"role": "iridescence", "slot": "TexSlot10", "export_path": f"{name}.png"})
+        doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {}}]}
+        paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": sm}, None), tmp_path)
+        return "KHR_materials_iridescence" in doc["materials"][0].get("extensions", {})
+    assert sheen("bright") and not sheen("dull")
