@@ -39,7 +39,7 @@ PLAIN_SPEC = (0.065, 0.14)
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 33   # bump to repaint cached painted models
+LIVERY_VERSION = 34   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -415,6 +415,13 @@ def _metal_paint(color: list[float], spec: list[float]) -> bool:
     colored = hi - min(spec) > 0.25 * hi
     lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]  # noqa: E731
     return colored or lum(spec) > 2.0 * lum(color)
+
+
+def _dark_chrome(color: list[float], spec: list[float]) -> bool:
+    """A paint for a metal layer that is all shine: pure black under a gray brighter than
+    gloss (the Idris Ironcore's hull, dark steel in the game)."""
+    hi = max(spec)
+    return max(color) < 0.001 and hi > PLAIN_SPEC[1] and hi - min(spec) < 0.25 * hi
 
 
 def _finish_color(color: list[float], spec: list[float]) -> list[float]:
@@ -914,9 +921,13 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             # the panel's own tint scales its palette color: the Sharktooth's "Mid" panels
             # are its beige at 0.58, darker than its "Light" ones
             k = _palette_layer_tint(sm)
-            bare = _bare_metal(sm) and not _filler_metal(sm)
-            _set_paint(pbr, [c * t for c, t in zip(new[ch], k)], new["spec"][ch], bare)
-            if not bare and not _metal_paint(pbr["baseColorFactor"], new["spec"][ch]) \
+            tint = [c * t for c, t in zip(new[ch], k)]
+            blank = _filler_metal(sm)
+            bare = _bare_metal(sm) and (not blank or _dark_chrome(tint, new["spec"][ch]))
+            _set_paint(pbr, tint, new["spec"][ch], bare)
+            # (on a metal layer a chrome paint, the Ironclad Dauntless's, stays metal)
+            shown = tint if blank else pbr["baseColorFactor"]
+            if not bare and not _metal_paint(shown, new["spec"][ch]) \
                     and "metallicRoughnessTexture" not in pbr:
                 pbr["metallicFactor"] = 0.0   # StarBreaker 0.4 marks plain paint as metal
             touched = True

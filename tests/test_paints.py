@@ -124,11 +124,26 @@ def test_a_blank_metal_layer_takes_the_paint_not_its_plain_shine():
     assert pbr["baseColorFactor"][:3] == pal["tertiary"] and pbr["metallicFactor"] == 0.0
 
 
+def test_a_chrome_paint_on_a_blank_metal_layer_is_metal():
+    """The Idris Ironcore's hull came out black, the Ironclad Dauntless's chrome as white paint."""
+    panel = _sub("primary")
+    panel["layer_manifest"] = [{"layer_snapshot": {"metallic": 1.0, "diffuse": [1, 1, 1], "specular": [1, 1, 1]}}]
+    for shine in ([0.144] * 3, [1.0, 0.947, 0.814]):
+        pal = dict(_pal([0, 0, 0], [0, 0, 0], [0, 0, 0]), spec={c: shine for c in paints.CHANNELS})
+        doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {}}]}
+        paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": panel}, None))
+        pbr = doc["materials"][0]["pbrMetallicRoughness"]
+        assert pbr["baseColorFactor"][:3] == shine and pbr["metallicFactor"] == 1.0
+
+
 def test_metal_paint_needs_a_colored_or_much_brighter_spec():
     assert paints._metal_paint([0.02] * 3, [0.39, 0.003, 0.01])      # red metal
     assert paints._metal_paint([0.01] * 3, [0.6, 0.6, 0.6])           # chrome over black
     assert not paints._metal_paint([1.0] * 3, [1.0, 1.0, 1.0])        # pearl white paint
     assert not paints._metal_paint([0.2] * 3, [0.05] * 3)             # ordinary paint
+    assert paints._dark_chrome([0.0] * 3, [0.144] * 3)                # Idris Ironcore
+    assert not paints._dark_chrome([0.0] * 3, [0.136] * 3)            # glossy black (Railen)
+    assert not paints._dark_chrome([0.02] * 3, [0.156] * 3)           # black paint under a gloss (MPUV)
 
 
 def test_a_livery_recolors_panels_through_their_own_layer_tint():
