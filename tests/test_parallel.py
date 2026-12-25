@@ -44,6 +44,12 @@ def test_only_a_few_jobs_are_worked_on_ahead():
     some.close()
 
 
+def test_work_inside_of_work_does_not_get_stuck():
+    def inner(x):
+        return sum(parallel.in_order(lambda y: x * y, range(30)))
+    assert list(parallel.in_order(inner, range(60))) == [435 * x for x in range(60)]
+
+
 def test_every_row_is_worked_on_once(cores):
     count = np.zeros(1234, int)
 

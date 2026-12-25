@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,6 +18,8 @@ MOST = 12
 STEP = 100_000
 # Starting threads takes longer than looking up fewer points than this.
 FEW = 4000
+# What this module's own threads are called.
+NAME = "export"
 
 _pool: ThreadPoolExecutor | None = None
 
@@ -28,7 +31,7 @@ def cores() -> int:
 def _threads() -> ThreadPoolExecutor:
     global _pool
     if _pool is None:
-        _pool = ThreadPoolExecutor(cores(), thread_name_prefix="export")
+        _pool = ThreadPoolExecutor(cores(), thread_name_prefix=NAME)
     return _pool
 
 
@@ -38,15 +41,16 @@ def workers(points) -> int:
 
 
 def in_order(work, jobs, ahead: int | None = None):
-    """Yield work(job) for each job, in their order, with a few always worked on ahead.
-    work must not call this module's functions itself: it could wait for its own thread."""
+    """Yield work(job) for each job, in their order, with a few always worked on ahead."""
     jobs = iter(jobs)
     waiting = deque()
     first = next(jobs, None)
     if first is None:
         return
     second = next(jobs, None)
-    if second is None or cores() == 1:      # nothing to share out
+    # nothing to share out, or work that is shared out already: waiting for more threads
+    # from inside one could take forever
+    if second is None or cores() == 1 or threading.current_thread().name.startswith(NAME):
         yield work(first)
         if second is not None:
             yield work(second)
