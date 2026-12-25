@@ -52,7 +52,8 @@ TWIN = 1.0
 # A groove is level up to FLOOR from its middle and ends at EDGE.
 FLOOR, EDGE = 0.28, 0.58
 # What a part of the model is made of: painted in the model's own colors, bare, or a window.
-PAINTED, BARE, GLASS = 0, 1, 2
+# A grille is bare too, but nothing to look for seams around.
+PAINTED, BARE, GLASS, GRILLE = 0, 1, 2, 3
 # An engine is just as full on a large print, only its details lie farther apart there. So to
 # find machinery the model counts as this many line widths long, whatever its size.
 SPAN = 375.0

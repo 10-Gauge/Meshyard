@@ -317,6 +317,47 @@ def test_lines_hard_against_an_edge_go(plate):
 
 # an engine on a hull 90 mm long: ribs and pipes 0.8 mm apart
 ENGINE = (-31.5, -5.5, -14.5, 5.5)
+def plates(gap=0.05, y=(-15, 15)):
+    """Two plates of two triangles each, 0.18 mm under a surface at z = 0, with a gap along x."""
+    def plate(y0, y1):
+        a, b, c, d = np.array([[-20, y0, -0.18], [20, y0, -0.18], [20, y1, -0.18], [-20, y1, -0.18]], float)
+        return [[a, b, c], [a, c, d]]
+    return np.array(plate(y[0], -gap / 2) + plate(gap / 2, y[1]))
+
+
+def seams_on(tri, kind=panellines.BARE, bump=None):
+    v, f = squares(-20, -15, 20, 15, 0.2)
+    if bump is not None:
+        v[bump(v), 2] = 3.0
+    kind = np.broadcast_to(kind, len(tri))
+    return relief.seams(relief.Surface(v, f, 0.18, 0.68, tri, kind=kind), 0.4)
+
+
+def test_a_seam_past_a_bracket_is_found_from_both_sides():
+    """The plates' edges run the whole length, and right in their middle a bracket stands
+    beside them, so close that the surface nearest there is its side."""
+    tri = plates()
+    free = seams_on(tri)
+    m = seams_on(tri, bump=lambda v: (np.abs(v[:, 0]) < 1.05) & (v[:, 1] > -0.05) & (v[:, 1] < 4))
+    for side in (-1, 1):
+        away = side * m.place[:, 0] > 2
+        assert abs(m.size[away].sum() / free.size[side * free.place[:, 0] > 2].sum() - 1) < 0.02
+
+
+def test_the_gap_around_a_grille_is_no_seam():
+    tri = plates()
+    assert seams_on(tri) is not None
+    assert seams_on(tri, [panellines.BARE] * 2 + [panellines.GRILLE] * 2) is None
+
+
+def test_a_fold_in_one_sheet_is_no_seam():
+    """The rim of a frame drops a hair and goes on: too steep to walk over, but all one piece."""
+    a, b, c, d = [-20, 0, -0.18], [20, 0, -0.18], [0, 0.03, -0.21], [0, 15, -0.18]
+    e, f = [-20, -15, -0.18], [20, -15, -0.18]
+    tri = np.array([[e, f, b], [e, b, a], [a, b, c], [a, c, d], [c, b, d]], float)
+    assert seams_on(tri) is None
+
+
 RIBS = ([[[x, -5], [x, 5]] for x in np.arange(-31, -14.9, 0.8)]
         + [[[-31, y], [-15, y]] for y in np.arange(-5, 5.5, 2.0)])
 

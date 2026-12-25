@@ -53,6 +53,8 @@ SEAM_WIDTHS = 2.0
 LINE_WIDTHS = 5.0
 # Where a seam closes up for no more than this many line widths, its line runs on.
 SHUT_WIDTHS = 8.0
+# An edge longer than this many line widths is looked at in these spots, not just its middle.
+LONG_WIDTHS, EDGE_SPOTS = 3.0, (0.1, 0.3, 0.5, 0.7, 0.9)
 # Gaps are measured every so often along an edge (mm), or every blur if that is wider.
 PROBE_MM = 0.1
 # Shapes that fill this share of a printed line's width, over at least this many widths, can
@@ -149,7 +151,9 @@ class Surface:
         self.v, self.f, self.n = v, f, finemesh.vertex_normals(v, f, 1)
         self.skin, self.far, self.tri = skin, far, tri
         self.source = source    # a finemesh.SurfaceDistance to the model around all of it, if there is one
-        self.kind = kind        # what each triangle of the model is made of (panellines.PAINTED ...), if known
+        # which triangles belong to a grille, and what each one is made of (panellines.PAINTED ...), if known
+        self.grille = kind == panellines.GRILLE if kind is not None else np.zeros(len(tri), bool)
+        self.kind = np.where(self.grille, panellines.BARE, kind) if kind is not None else None
         # the whole model, in case these are the triangles of one piece
         self.model = model or panellines.Model(float(np.ptp(tri.reshape(-1, 3), axis=0).max()))
         self.tree = cKDTree(v, balanced_tree=False, compact_nodes=False)
@@ -323,9 +327,24 @@ def _look_up(img: np.ndarray, uv: np.ndarray) -> np.ndarray:
             + (img[y1, x0] * (1 - fx) + img[y1, x1] * fx) * fy)
 
 
+def _up_along(on: Surface, start: np.ndarray, end: np.ndarray, width: float):
+    """The printed surface's vertex nearest the middle of each edge (-1: none near) and which
+    way it faces there. Along an edge longer than a few line widths, the spot that agrees best
+    with the others: the seam of a door can run right past a bracket, and if its middle
+    happens to be there, the bracket's side would speak for all of it."""
+    i, _ = on.over((start + end) / 2)
+    long = np.flatnonzero(np.linalg.norm(end - start, axis=1) > LONG_WIDTHS * width)
+    if len(long):
+        spots = np.stack([on.over(start[long] + t * (end - start)[long])[0] for t in EDGE_SPOTS], axis=1)
+        n = on.n[spots] * (spots >= 0)[..., None]
+        i[long] = spots[np.arange(len(long)), np.einsum("nik,njk->ni", n, n).argmax(axis=1)]
+    return i, on.n[i]
+
+
 def seams(on: Surface, width: float) -> Marks | None:
     """The gaps between modeled panels (doors, hatches, hull plates) that the printed
-    surface runs straight over."""
+    surface runs straight over. A grille set into its frame is no panel: the gap around it
+    only shows here and there, and paint already sets the two apart."""
     widest = SEAM_WIDTHS * width
     tri = on.tri
     mid = tri.mean(axis=1)
@@ -335,6 +354,7 @@ def seams(on: Surface, width: float) -> Marks | None:
     t = tri[near]
     n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
     area = np.linalg.norm(n, axis=1)
+    grille = on.grille[near][area > 1e-9]
     t, n = t[area > 1e-9], n[area > 1e-9] / area[area > 1e-9, None]
     if not len(t):
         return None
@@ -349,12 +369,12 @@ def seams(on: Surface, width: float) -> Marks | None:
     length = np.linalg.norm(end - start, axis=1)
     along = (end - start) / np.maximum(length, 1e-9)[:, None]
     mid = (start + end) / 2
-    i, _ = on.over(mid)
-    up = on.n[i]
+    i, up = _up_along(on, start, end, width)
     # edges where the panel ends on one side: its triangles that lie along the printed
     # surface are all on the other
     face = np.repeat(np.arange(len(t)), 3)
     lies = (np.abs(np.einsum("ij,ij->i", n[face], up[edge])) > 0.85) & (i[edge] >= 0) & (a != b)
+    lies &= ~grille[face]
     into = p[c] - mid[edge]
     for w in (along[edge], up[edge]):
         into -= np.einsum("ij,ij->i", into, w)[:, None] * w
@@ -382,19 +402,28 @@ def seams(on: Surface, width: float) -> Marks | None:
     source = on.source or finemesh.SurfaceDistance.around(t, x, max(1.4 * widest, on.far), max(0.08, widest / 8))
     ok = on.showing(x, up, off, 0.012, source)
     x, long, away, along, up, off, at = x[ok], long[ok], away[ok], along[ok], up[ok], off[ok], at[ok]
+    here = np.full(len(tri), -1)        # the triangles here by their number in the whole model
+    here[near[area > 1e-9]] = np.arange(len(t))
+    ends, gone = np.stack([key[one[r]] // len(p), key[one[r]] % len(p)], axis=1)[at], np.zeros(len(x), bool)
     # step away from the edge until the next panel is underfoot
     gap, shut = np.zeros(len(x)), np.zeros(len(x), bool)
     todo, last = np.arange(len(x)), 0.0
     for w in (0.008, 0.016, 0.03, 0.05, 0.08, 0.12, 0.18, 0.26, 0.36, 0.5, 0.65, 0.8, 1.0, 1.25, 1.6):
         if last >= widest or not len(todo):
             break
-        d, _ = source.query(x[todo] + away[todo] * w, 1.05 * w, near=10)
+        d, to = source.query(x[todo] + away[todo] * w, 1.05 * w, near=10)
         there = d < 0.35 * w
+        found = todo[there]
+        to = here[to[there]] if source is on.source else to[there]
+        # a rounded or stepped rim has edges too: what lies behind one hangs together with it
+        none = (to >= 0) & (grille[to] | (last > 0) & (ids[to][:, :, None] == ends[found][:, None]).any(axis=(1, 2)))
+        gone[found[none]] = True
         if last:
             gap[todo[there]] = (last + w) / 2
         else:
             shut[todo[there]] = True
         todo, last = todo[~there], w
+    gap[gone] = 0
     now = np.full(parts.sum(), -1)
     now[at] = np.arange(len(at))
     links = now[links]
