@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import trimesh
 
-from . import finemesh
+from . import finemesh, parallel
 
 MODES = ("one", "turrets", "guns", "kit")
 # item kinds each mode takes off by itself
@@ -1007,7 +1007,7 @@ def plan_cuts(g, opts, axes: np.ndarray, keep_out: list, tower: float, log=print
     to_bed = turn @ axes.T
     q = max(1, int(round(max(g.shape) / 220)))
     v = g.v[q // 2::q, q // 2::q, q // 2::q]
-    edge = v & ~ndimage.binary_erosion(v, structure=ndimage.generate_binary_structure(3, 1))
+    edge = v & ~parallel.erode(v)
     step = g.pitch * q
     pts = g.origin + (np.argwhere(edge) * q + q // 2 + 0.5) * g.pitch
     if not len(pts):

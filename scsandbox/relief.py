@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import finemesh, panellines
+from . import finemesh, panellines, parallel
 
 # Never cut or raise more than this (mm): a stretched sheet can ask for centimeters.
 MAX_DEPTH_MM = 1.0
@@ -170,13 +170,13 @@ class Surface:
 
     def close(self, p: np.ndarray, within: float) -> np.ndarray:
         """Which points lie within that distance of the surface."""
-        d, _ = self.tree.query(p, distance_upper_bound=within, workers=-1)
+        d, _ = self.tree.query(p, distance_upper_bound=within, workers=parallel.workers(p))
         return np.isfinite(d)
 
     def over(self, p: np.ndarray):
         """The surface's vertex nearest each point (-1: none near) and how far above the
         point the surface runs there."""
-        d, i = self.tree.query(p, distance_upper_bound=1.5 * self.far, workers=-1)
+        d, i = self.tree.query(p, distance_upper_bound=1.5 * self.far, workers=parallel.workers(p))
         i = np.where(np.isfinite(d), i, -1)
         return i, np.einsum("ij,ij->i", self.v[i] - p, self.n[i])
 
@@ -219,7 +219,7 @@ class Relief:
         """What the sheets that lie bare draw on the surface."""
         t = self.tri
         mid = t.mean(axis=1)
-        d, _ = on.tree.query(mid, workers=-1)
+        d, _ = on.tree.query(mid, workers=parallel.workers(mid))
         near = np.nonzero(d < on.far + np.linalg.norm(t - mid[:, None], axis=2).max(axis=1))[0]
         if not len(near):
             return None
@@ -330,7 +330,7 @@ def seams(on: Surface, width: float) -> Marks | None:
     widest = SEAM_WIDTHS * width
     tri = on.tri
     mid = tri.mean(axis=1)
-    d, _ = on.tree.query(mid, distance_upper_bound=2 * on.far, workers=-1)
+    d, _ = on.tree.query(mid, distance_upper_bound=2 * on.far, workers=parallel.workers(mid))
     size = np.linalg.norm(tri - mid[:, None], axis=2).max(axis=1)
     near = np.nonzero(np.where(np.isfinite(d), d, 2 * on.far) < on.far + size)[0]
     t = tri[near]
@@ -498,16 +498,16 @@ class Details:
         """Which points, or things as large as `extra` around them, a detail moves."""
         if self.busy is None or not len(x):
             return np.zeros(len(x), bool)
-        d, _ = self.busy.query(x, distance_upper_bound=self.reach + np.max(extra), workers=-1)
+        d, _ = self.busy.query(x, distance_upper_bound=self.reach + np.max(extra), workers=parallel.workers(x))
         return d < self.reach + extra
 
-    def _blurred(self, x: np.ndarray, n: np.ndarray, scale: bool, chunk: int = 100_000):
+    def _blurred(self, x: np.ndarray, n: np.ndarray, scale: bool):
         m, s = self.marks, self.sigma
         k = min(NEIGHBORS, len(m) + 1)
         fill, strong, true, local = (np.zeros(len(x)) for _ in range(4))
-        for a in range(0, len(x), chunk):
-            part = slice(a, a + chunk)
-            d, i = self.tree.query(x[part], k=k, distance_upper_bound=self.reach, workers=-1)
+
+        def some(part):
+            d, i = self.tree.query(x[part], k=k, distance_upper_bound=self.reach)
             hit = np.isfinite(d)
             i, d = np.where(hit, i, 0), np.where(hit, d, self.reach)
             # marks around a corner count less, those on the far side of a thin part not at all
@@ -519,6 +519,7 @@ class Details:
                 true[part] = (g * m.height[i]).sum(axis=1)
                 wide = np.exp(-d * d / (2 * (WIDE * s) ** 2)) * (facing > 0)
                 local[part] = (np.abs(self.fill)[i] * wide).max(axis=1)
+        parallel.by_rows(some, len(x), 20_000)
         spot = 2 * math.pi * s * s
         return (fill / spot, strong, true / spot, local) if scale else fill / spot
 
@@ -564,7 +565,7 @@ def _own_size(marks: Marks, width: float) -> np.ndarray:
     x = x[(np.linalg.norm(high - low, axis=1) >= OWN_WIDTHS * width)[group]]
     if not len(x):
         return np.zeros(len(marks), bool)
-    d, _ = cKDTree(x).query(marks.place, distance_upper_bound=width, workers=-1)
+    d, _ = cKDTree(x).query(marks.place, distance_upper_bound=width, workers=parallel.workers(marks.place))
     return np.isfinite(d)
 
 
@@ -597,7 +598,7 @@ def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None
     main = panellines.main_lines(cut, on, width)
 
     def inside(marks: Marks) -> np.ndarray:
-        return busy[on.tree.query(marks.place, workers=-1)[1]]
+        return busy[on.tree.query(marks.place, workers=parallel.workers(marks.place))[1]]
     within = inside(full.marks)
     within[shows] = panellines.beside(full.marks.pick(shows), within[shows], main, width)
     deep, shallow = [full.marks.pick(within)], []

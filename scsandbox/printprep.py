@@ -50,7 +50,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import bambu, finemesh, hoses, paintcut, paints, panellines, patterns, relief, split, thicken
+from . import bambu, finemesh, hoses, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
 from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
@@ -438,28 +438,52 @@ class SurfacePaint:
         return self.color_of[self.nearest_sample(points, normals)]
 
     def nearest_sample(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
-        k = min(8, len(self.ids))
-        dist, idx = self.tree.query(points, k=k, workers=-1)
-        dist, idx = dist.reshape(-1, k), self.ids[idx.reshape(-1, k)]
-        near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
-        return idx[np.arange(len(idx)), near]
+        k, tree = min(8, len(self.ids)), self.tree
+
+        def look(points, normals):
+            dist, idx = tree.query(points, k=k)
+            dist, idx = dist.reshape(-1, k), self.ids[idx.reshape(-1, k)]
+            near = self._pick(points, normals, dist, self.pts[idx], self.nrm[idx])
+            return idx[np.arange(len(idx)), near]
+        return self._in_steps(look, points, normals)
 
     def _pick_exact(self, points, normals, k: int = 16):
-        faces, hit, sample = self._surface_under(points, normals, k)
-        return self._color_on(faces, hit, self.color_of[sample])
+        idx = self._candidates(points, k)
+        out = self.color_of[idx[:, 0]]
+        # in the middle of a color, all the surfaces around have that one: no need to tell
+        # which of them it is
+        some = np.flatnonzero((self.color_of[idx] != out[:, None]).any(axis=1) | self._wears_pattern(idx))
+        if len(some):
+            faces, hit, sample = self._surface_under(points[some], normals[some], idx=idx[some])
+            out[some] = self._color_on(faces, hit, self.color_of[sample])
+        return out
 
-    def _surface_under(self, points, normals, k: int = 16, tree=None, ids=None):
-        """(source triangle each point shows, the spot on it, a sample of it), looked for
-        in all the samples or only in those of `tree` (numbered `ids`)."""
+    def _wears_pattern(self, idx) -> np.ndarray:
+        """Which rows have a sample on a patterned panel among them."""
+        if not self.patterns:
+            return np.zeros(len(idx), bool)
+        return (self.worn[self.face_of[idx]] >= 0).any(axis=1)
+
+    def _candidates(self, points, k: int = 16, tree=None, ids=None) -> np.ndarray:
+        """The k samples nearest to each point."""
         if tree is None:
             tree, ids = self.tree, self.ids
         k = min(k, len(ids))
-        _, idx = tree.query(points, k=k, workers=-1)
-        idx = ids[idx.reshape(-1, k)]
+        return ids[tree.query(points, k=k)[1].reshape(-1, k)]
+
+    def _surface_under(self, points, normals, k: int = 16, tree=None, ids=None, idx=None):
+        """(source triangle each point shows, the spot on it, a sample of it), looked for
+        in all the samples, or only in those of `tree` (numbered `ids`), or in those listed
+        for each point in idx."""
+        if idx is None:
+            idx = self._candidates(points, k, tree, ids)
+        k = idx.shape[1]
         faces = np.sort(self.face_of[idx], axis=1)              # candidate source triangles
         dup = np.zeros(faces.shape, bool)
         dup[:, 1:] = faces[:, 1:] == faces[:, :-1]
-        hit = trimesh.triangles.closest_point(self.tris[faces.ravel()], np.repeat(points, k, axis=0)).reshape(-1, k, 3)
+        hit = np.zeros((*faces.shape, 3))       # most triangles have several of the samples
+        row, col = np.nonzero(~dup)
+        hit[row, col] = trimesh.triangles.closest_point(self.tris[faces[row, col]], points[row])
         dist = np.linalg.norm(hit - points[:, None, :], axis=2)
         dist[dup] = np.inf
         sample = self._sample_of_face(faces)
@@ -500,7 +524,15 @@ class SurfacePaint:
 
     def region(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Like filament, but one number past the last filament on every patterned panel."""
-        return self._in_steps(lambda p, n: self.look(self._surface_under(p, n)[2]), points, normals)
+        def look(p, n):
+            idx = self._candidates(p)
+            seen = self.look(idx)
+            out = seen[:, 0]
+            some = np.flatnonzero((seen != out[:, None]).any(axis=1))
+            if len(some):
+                out[some] = self.look(self._surface_under(p[some], n[some], idx=idx[some])[2])
+            return out
+        return self._in_steps(look, points, normals)
 
     def look(self, sample: np.ndarray) -> np.ndarray:
         """Filament of each sample, or one number past the last on a patterned panel."""
@@ -518,12 +550,13 @@ class SurfacePaint:
             return self.slot[self._color_on(faces, hit, self.color_of[sample])]
         return self._in_steps(look, points, normals)
 
-    @staticmethod
-    def _in_steps(look, points, normals, step: int = 100_000):
-        """look(points, normals) in batches, to keep memory down."""
+    def _in_steps(self, look, points, normals, step: int = 25_000):
+        """look(points, normals) in batches, to keep memory down, several at a time."""
         if not len(points):
             return np.zeros(0, int)
-        return np.concatenate([look(points[i:i + step], normals[i:i + step]) for i in range(0, len(points), step)])
+        for made_on_first_use in (lambda: self.tree, lambda: self._sample_of_face(0)):
+            made_on_first_use()     # and not by several threads at once
+        return np.concatenate(list(parallel.in_order(lambda s: look(points[s], normals[s]), parallel.slices(len(points), step))))
 
     def _sample_of_face(self, faces):
         """A sample on each source triangle (they share the triangle's color and normal)."""
@@ -1320,7 +1353,7 @@ class Grid:
             if smooth:
                 # A hard 0/1 grid meshes as voxel-sized terraces; blurring it first gives
                 # a field whose 0.5 level crosses between voxel centers.
-                ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
+                parallel.blur(field, SMOOTH_SIGMA_VOXELS, 3.0)
         elif self.add_sdf or self.cut_sdf or self.add_local:
             exact = self._apply_exact(field)
         mesh = self._surface(field, level, smooth)
@@ -1366,7 +1399,7 @@ class Grid:
         v, f = np.asarray(mesh.vertices), np.asarray(mesh.faces)
         spot, solid = self._spot(v), field
         if _inner_shells(mesh).any():       # the walls around a cavity are no thin parts
-            solid = np.where((field >= 0) & ndimage.binary_fill_holes(field < 0), np.float32(-self.pitch), field)
+            solid = np.where((field >= 0) & parallel.fill_holes(field < 0), np.float32(-self.pitch), field)
         fine = np.zeros(len(v), bool)
         for cut in self.cut_sdf:            # and neither are those around the stand's socket
             fine |= cut(*v.T) < least.mm
@@ -1410,7 +1443,8 @@ class Grid:
         xs = self.origin[0] + (np.arange(field.shape[0]) - 2 + 0.5) * p
         ys = self.origin[1] + (np.arange(field.shape[1]) - 2 + 0.5) * p
         X, Y = np.meshgrid(xs, ys, indexing="ij")
-        for k in range(field.shape[2]):
+
+        def layer(k):
             z = float(self.origin[2] + (k - 2 + 0.5) * p)
             sl = field[:, :, k]
             model = sl.copy()
@@ -1427,6 +1461,11 @@ class Grid:
             for f in self.cut_sdf:
                 np.maximum(sl, -f(X, Y, z), out=sl)
             exact[:, :, k] = sl != model
+
+        def layers(s):
+            for k in range(s.start, s.stop):
+                layer(k)
+        parallel.by_rows(layers, field.shape[2], 16)
         return exact
 
     def _signed_field(self, parts, log=print, piece=None):
@@ -1445,10 +1484,9 @@ class Grid:
         # thinner than ~0.9 voxel and the sampled sheet breaks up between voxel centers
         skin = np.float32(max(SKIN_MM, 0.9 * p))
         self.skin = float(skin)
-        cross = ndimage.generate_binary_structure(3, 1)
-        edge = self.v & ~ndimage.binary_erosion(self.v, structure=cross)  # inner boundary layer
-        near = ndimage.binary_dilation(edge, structure=cross, iterations=1)
-        band = ndimage.binary_dilation(near, structure=cross, iterations=band_w - 1)
+        edge = self.v & ~parallel.erode(self.v)     # inner boundary layer
+        near = parallel.dilate(edge)
+        band = parallel.dilate(near, band_w - 1)
         del edge
         if piece is None:
             tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
@@ -1457,15 +1495,18 @@ class Grid:
             tri = np.concatenate(own)
             self.own = tri, np.repeat(np.arange(len(parts)), [len(t) for t in own])
         samples, faces = [], []
-        for pts, face in finemesh.surface_samples(tri, p):
+
+        def close(pts, face):
             idx = self.index(pts)
             keep = near[idx[:, 0], idx[:, 1], idx[:, 2]]
             if piece is not None:       # a piece's grid only reaches around itself
                 keep &= ((pts > self.origin) & (pts < self.origin + np.array(self.shape) * p)).all(axis=1)
-            if keep.any():
-                samples.append(pts[keep])
-                faces.append(face[keep])
-        del near
+            return pts[keep], face[keep]
+        for pts, face in finemesh.surface_samples(tri, p, use=close):
+            if len(pts):
+                samples.append(pts)
+                faces.append(face)
+        del near, close
         if not samples or sum(len(s) for s in samples) < 30:
             return None
         pts, faces = np.concatenate(samples), np.concatenate(faces)
@@ -1479,7 +1520,7 @@ class Grid:
         del near_src, pts, centers
         # core: blurred occupancy as an approximate distance, shifted one voxel inward
         field = self.v.astype(np.float32)
-        ndimage.gaussian_filter(field, sigma=SMOOTH_SIGMA_VOXELS, output=field, truncate=3.0)
+        parallel.blur(field, SMOOTH_SIGMA_VOXELS, 3.0)
         # occupancy 1 -> -p (well inside), surface at occupancy 0.75: about half a voxel in
         field = (0.5 - field) * np.float32(4 * p) + np.float32(p)
         field[bi] = np.minimum(field[bi], d - skin)
@@ -1539,7 +1580,6 @@ def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print, middle=None)
     """The cells a model fills. middle: a spot on the plane where its left and right side
     meet and the way across; the cells lie alike on both sides then, and so does all that
     is made from them."""
-    from scipy import ndimage
     lo, hi = _bounds(parts)
     pitch = opts.voxel_mm
     need = np.prod(np.ceil((hi - lo + 2 * extra_mm) / pitch) + 1)
@@ -1556,19 +1596,20 @@ def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print, middle=None)
         if abs(across[ax]) > 0.9999:    # less than half a cell to the next border or center
             g.origin[ax] -= -2 * (spot[ax] - g.origin[ax]) / pitch % 1 * pitch / 2
     tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
-    for pts, _ in finemesh.surface_samples(tri, pitch * 0.5):
+
+    def mark(pts, _):
         idx = g.index(pts)
         g.v[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    for _ in finemesh.surface_samples(tri, pitch * 0.5, use=mark):
+        pass
     surface = g.v
     # Game hulls are open shells full of seams, intakes and gaps, so "fill what is
     # enclosed" alone leaves a one-voxel skin. Close gaps up to ~2 * SEAL_MM first,
     # then treat a voxel as inside if it is enclosed, or has hull on all six sides.
-    cross = ndimage.generate_binary_structure(3, 1)
-    closed = ndimage.binary_dilation(surface, structure=cross, iterations=seal)
-    closed = ndimage.binary_erosion(closed, structure=cross, iterations=seal, border_value=0)
+    closed = parallel.erode(parallel.dilate(surface, seal), seal)
     closed |= surface
-    g.v = ndimage.binary_fill_holes(closed) | _enclosed_six_ways(closed)
-    g.v = ndimage.binary_fill_holes(g.v)
+    g.v = parallel.fill_holes(closed) | _enclosed_six_ways(closed)
+    g.v = parallel.fill_holes(g.v)
     _drop_specks(g.v, 27)
     return g
 
@@ -1584,11 +1625,14 @@ def _grid_pitch(parts, opts: PrintOptions) -> float:
 
 def _enclosed_six_ways(v: np.ndarray) -> np.ndarray:
     """Voxels with occupied voxels somewhere along all six axis directions."""
-    inside = v.copy()
-    inside[...] = True
+    inside = np.ones(v.shape, bool)
     for ax in range(3):
-        inside &= np.logical_or.accumulate(v, axis=ax)
-        inside &= np.flip(np.logical_or.accumulate(np.flip(v, ax), axis=ax), ax)
+        def work(s):
+            part = (slice(None), s) if ax == 0 else s
+            some = v[part]
+            inside[part] &= np.logical_or.accumulate(some, axis=ax)
+            inside[part] &= np.flip(np.logical_or.accumulate(np.flip(some, ax), axis=ax), ax)
+        parallel.by_rows(work, v.shape[1 if ax == 0 else 0], 16)
     return inside
 
 
@@ -1596,8 +1640,7 @@ def _drop_specks(v: np.ndarray, min_voxels: int) -> None:
     from scipy import ndimage
     labels, n = ndimage.label(v)
     if n > 1:
-        sizes = ndimage.sum(v, labels, range(1, n + 1))
-        v &= np.isin(labels, np.nonzero(sizes >= min_voxels)[0] + 1)
+        v &= parallel.having(labels, np.append(False, parallel.sizes(labels, n) >= min_voxels))
 
 
 # loose pieces under this share of the main body, still apart after joining, are debris
@@ -1612,11 +1655,11 @@ def drop_loose_bits(g: Grid, log=print) -> int:
     labels, n = ndimage.label(g.v)
     if n <= 1:
         return 0
-    sizes = ndimage.sum(g.v, labels, range(1, n + 1))
-    keep = np.nonzero(sizes >= LOOSE_SHARE * sizes.max())[0] + 1
-    dropped = n - len(keep)
+    sizes = parallel.sizes(labels, n)
+    keep = np.append(False, sizes >= LOOSE_SHARE * sizes.max())
+    dropped = n - np.count_nonzero(keep)
     if dropped:
-        g.v &= np.isin(labels, keep)
+        g.v &= parallel.having(labels, keep)
         log(f"  removed {dropped} loose bit(s) too small to print on their own")
     return dropped
 
@@ -1647,7 +1690,7 @@ def connect_pieces(g: Grid, min_mm: float, max_gap_mm: float, log=print) -> int:
     labels, n = ndimage.label(g.v)
     if n <= 1:
         return 0
-    sizes = ndimage.sum(g.v, labels, range(1, n + 1))
+    sizes = parallel.sizes(labels, n)
     main = int(np.argmax(sizes)) + 1
     reach = int(math.ceil(max_gap_mm / g.pitch)) + 1
     r = max(2, int(math.ceil(max(min_mm, 0.6) / 2 / g.pitch)))
@@ -1703,16 +1746,14 @@ def thicken_thin_features(g: Grid, min_mm: float, log=print) -> dict:
     if r < 1.0:     # to_mesh gives everything about that much body at this grid size
         return {"thickened": 0}
     ri = int(math.ceil(r))
-    ball = _ball(ri)
-    opened = ndimage.binary_opening(g.v, structure=ball)
+    opened = parallel.open_ball(g.v, ri)
     thin = g.v & ~opened
     if not thin.any():
         return {"thickened": 0}
-    touching = thin & ndimage.binary_dilation(opened, structure=np.ones((3, 3, 3), bool))
+    touching = thin & parallel.dilate_box(opened)
     labels, n = ndimage.label(thin, structure=np.ones((3, 3, 3), bool))
-    idx = np.arange(1, n + 1)
-    size = ndimage.sum(thin, labels, idx)
-    contact = ndimage.sum(touching, labels, idx)
+    size = parallel.sizes(labels, n)
+    contact = parallel.sizes(labels, n, touching)
     boxes = ndimage.find_objects(labels)
     chosen = []
     for i, box in enumerate(boxes):
@@ -1996,9 +2037,8 @@ def _part_of_a_sheet(own: np.ndarray, comp: np.ndarray, run: np.ndarray, most: f
 
 
 def hollow(g: Grid, wall_mm: float, keep_solid: np.ndarray | None = None) -> None:
-    from scipy import ndimage
     n = max(1, int(round(wall_mm / g.pitch)))
-    inner = ndimage.binary_erosion(g.v, structure=_ball(1), iterations=n)
+    inner = parallel.erode(g.v, n)
     if keep_solid is not None:
         inner &= ~keep_solid
     g.v &= ~inner
@@ -2065,13 +2105,13 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     yy, xx = np.ogrid[-rp:rp + 1, -rp:rp + 1]
     foot = xx * xx + yy * yy <= rp * rp
     lowf = np.where(any_z, low, g.shape[2]).astype(np.int32)
-    rise = ndimage.maximum_filter(lowf, footprint=foot, mode="constant", cval=g.shape[2]) - lowf
+    rise = parallel.disk_filter(ndimage.maximum_filter, lowf, foot, g.shape[2]) - lowf
     # and whether anything hangs lower inside the post's path (a fin beside a flat belly:
     # the post drops straight down through it)
     rc = rp + max(1, int(round(1.0 / g.pitch)))
     yy, xx = np.ogrid[-rc:rc + 1, -rc:rc + 1]
     path = xx * xx + yy * yy <= rc * rc
-    drop = lowf - ndimage.minimum_filter(lowf, footprint=path, mode="constant", cval=g.shape[2])
+    drop = lowf - parallel.disk_filter(ndimage.minimum_filter, lowf, path, g.shape[2])
     need = int(math.ceil((peg_depth + 1.0) / g.pitch))
     side_w = 1.0 if opts.figure else 3.0
     front_w = 0.0 if opts.figure else 1.0

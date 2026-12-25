@@ -13,6 +13,8 @@ from __future__ import annotations
 import numpy as np
 import trimesh
 
+from . import parallel
+
 # Triangles along a paint line are split until their edges are no longer than this (mm).
 LINE_EDGE_MM = 0.25
 # Triangles in a camo are first split until their edges are no longer than this (mm): the
@@ -83,7 +85,7 @@ def _unique_edges(faces: np.ndarray):
     runs from its vertex 0 to 1, edge 1 from 1 to 2, edge 2 from 2 to 0."""
     e = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1).astype(np.int64)
     n = int(e.max()) + 1 if len(e) else 1
-    keys, inv = np.unique(e[:, 0] * n + e[:, 1], return_inverse=True)   # 1D keys sort much faster
+    keys, inv = parallel.unique_inverse(e[:, 0] * n + e[:, 1])      # 1D keys sort much faster
     return np.c_[keys // n, keys % n], inv.reshape(-1, 3)
 
 
@@ -132,17 +134,22 @@ def _clear_specks(edges: np.ndarray, labels: np.ndarray, k: int, passes: int = 3
     """A vertex whose color hardly any neighbor shares takes the color most of them have
     (stray dots and one-vertex strands go; real lines stay)."""
     lab = labels.copy()
-    n = len(lab)
     for _ in range(passes):
-        votes = np.zeros((n, k), np.int32)
-        np.add.at(votes, (edges[:, 0], lab[edges[:, 1]]), 1)
-        np.add.at(votes, (edges[:, 1], lab[edges[:, 0]]), 1)
-        own = votes[np.arange(n), lab]
+        # only where a neighbor has another color
+        near = np.zeros(len(lab), bool)
+        near[edges[lab[edges[:, 0]] != lab[edges[:, 1]]]] = True
+        some = np.flatnonzero(near)
+        if not len(some):
+            break
+        nth = np.cumsum(near) - 1
+        (i, j), (p, q) = edges[near[edges[:, 0]]].T, edges[near[edges[:, 1]]].T
+        votes = np.bincount(np.append(nth[i] * k + lab[j], nth[q] * k + lab[p]), minlength=len(some) * k).reshape(-1, k)
+        own = votes[np.arange(len(some)), lab[some]]
         best = np.argmax(votes, axis=1)
-        flip = (own <= 1) & (votes.max(axis=1) >= 3) & (best != lab)
+        flip = (own <= 1) & (votes.max(axis=1) >= 3) & (best != lab[some])
         if not flip.any():
             break
-        lab[flip] = best[flip]
+        lab[some[flip]] = best[flip]
     return lab
 
 
@@ -294,18 +301,30 @@ def _too_narrow(V, N, lab, B, NB, colors, reach: float, slack: float = LINE_EDGE
     on the lines between colors, NB: the normals there, colors: the two that meet. slack: how
     far the next vertex may be from the middle of the disc."""
     from scipy.spatial import cKDTree
-    n = len(V)
+    n, tree = len(V), cKDTree(B)
     # how far each vertex is from the edge of its own color, on its own side of the part
-    d, i = cKDTree(B).query(V, k=min(24, len(B)), distance_upper_bound=2 * reach, workers=-1)
-    d, i = d.reshape(n, -1), i.reshape(n, -1)
-    ok = i < len(B)
-    i = np.where(ok, i, 0)
-    ok &= (np.einsum("ij,ikj->ik", N, NB[i]) > 0.5) & (colors[i] == lab[:, None, None]).any(axis=2)
-    dist = np.where(ok, d, np.inf).min(axis=1)
+    dist = np.full(n, np.inf)
+
+    def measure(s):
+        some = np.flatnonzero(np.isfinite(tree.query(V[s], distance_upper_bound=2 * reach)[0])) + s.start
+        k = min(24, len(B))
+        d, i = (x.reshape(-1, k) for x in tree.query(V[some], k=k, distance_upper_bound=2 * reach))
+        ok = i < len(B)
+        i = np.where(ok, i, 0)
+        ok &= (np.einsum("ij,ikj->ik", N[some], NB[i]) > 0.5) & (colors[i] == lab[some, None, None]).any(axis=2)
+        dist[some] = np.where(ok, d, np.inf).min(axis=1)
+    parallel.by_rows(measure, n)
     thin = np.zeros(n, bool)
     for c in np.unique(lab):
         mine = np.nonzero(lab == c)[0]
         core = mine[dist[mine] >= reach]
+        if not len(core):
+            thin[mine] = True
+            continue
+        mine = mine[dist[mine] < reach]
+        if not len(mine):
+            continue
+        core = core[parallel.close_by(V[core], V[mine], reach + slack)]
         if not len(core):
             thin[mine] = True
             continue

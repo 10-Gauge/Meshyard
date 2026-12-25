@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import finemesh
+from . import finemesh, parallel
 
 # All of these are in times the least thickness. A thin part grows if it sticks out this far
 # from what is thick enough: not at all up to the first of these, fully from the second on.
@@ -52,6 +52,15 @@ class Least:
 def run(field: np.ndarray, spot: np.ndarray, way: np.ndarray, far: float, step: float, inside: bool = True) -> np.ndarray:
     """How far one gets from these spots of a distance field, at most `far` along `way` (in
     cells), before the material ends, or with inside=False before it begins."""
+    out = np.empty(len(spot))
+
+    def some(s):
+        out[s] = _run(field, spot[s], way[s], far, step, inside)
+    parallel.by_rows(some, len(spot), 25_000)
+    return out
+
+
+def _run(field: np.ndarray, spot: np.ndarray, way: np.ndarray, far: float, step: float, inside: bool) -> np.ndarray:
     from scipy import ndimage
     out, go, before = np.full(len(spot), float(far)), np.arange(len(spot)), np.full(len(spot), -1e-6)
     for k in range(1, int(math.ceil(far / step)) + 1):
@@ -212,7 +221,6 @@ def growth(v: np.ndarray, f: np.ndarray, spot: np.ndarray, field: np.ndarray, pi
 def move_out(field: np.ndarray, corner: np.ndarray, pitch: float, v: np.ndarray, f: np.ndarray, grow: np.ndarray):
     """Move the surface (v, f) of a distance field out by `grow` mm at each vertex. corner: the
     middle of the field's first cell. Returns the cells that changed."""
-    from scipy import ndimage
     from scipy.spatial import cKDTree
     reach = float(grow.max()) + 1.8 * pitch
     # with everything around that stays: a cell belongs to the surface nearest to it, and what
@@ -223,7 +231,7 @@ def move_out(field: np.ndarray, corner: np.ndarray, pitch: float, v: np.ndarray,
     points, face = (np.concatenate(x) for x in zip(*finemesh.surface_samples(tri, pitch)))
     near, moves = np.zeros(field.shape, bool), (grow[f] > 0).any(axis=1)[face]
     near[tuple(np.clip(np.rint((points[moves] - corner) / pitch).astype(np.int64), 0, np.array(field.shape) - 1).T)] = True
-    near = ndimage.binary_dilation(near, ndimage.generate_binary_structure(3, 1), iterations=int(math.ceil(reach / pitch)) + 1)
+    near = parallel.dilate(near, int(math.ceil(reach / pitch)) + 1)
     cells = np.stack(np.nonzero(near), axis=1)
     del near
     at = corner + cells * pitch

@@ -19,6 +19,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import parallel
+
 # Marks closer than this (in line widths, like all of these) are one line.
 MERGE = 1.5
 # Spots along a line are about this far apart.
@@ -77,7 +79,7 @@ def _dot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.einsum("ij,ij->i", a, b)
 
 
-def _spread(marks, place, normal, sigma: float, chunk: int = 20_000):
+def _spread(marks, place, normal, sigma: float):
     """How the marks (place, normal, weight) lie around each spot, in the plane of the
     surface: the way to their middle, the direction they run in, and how far they stray
     from it (0: a clean line)."""
@@ -86,9 +88,9 @@ def _spread(marks, place, normal, sigma: float, chunk: int = 20_000):
     tree, reach = cKDTree(at), 2.5 * sigma
     middle, along, stray = np.zeros_like(place), np.zeros_like(place), np.zeros(len(place))
     k = min(48, len(at))
-    for a in range(0, len(place), chunk):
-        s = slice(a, a + chunk)
-        d, i = tree.query(place[s], k=k, distance_upper_bound=reach, workers=-1)
+
+    def some(s):
+        d, i = tree.query(place[s], k=k, distance_upper_bound=reach)
         d, i = d.reshape(-1, k), i.reshape(-1, k)
         hit = np.isfinite(d)
         i, d = np.where(hit, i, 0), np.where(hit, d, reach)
@@ -102,6 +104,7 @@ def _spread(marks, place, normal, sigma: float, chunk: int = 20_000):
         size, way = np.linalg.eigh(np.einsum("ik,ikj,ikl->ijl", w, q, q) / total[..., None])
         along[s] = way[:, :, 2]
         stray[s] = size[:, 1] / np.maximum(size[:, 2], 1e-18)
+    parallel.by_rows(some, len(place), 10_000)
     return middle, along, stray
 
 
@@ -228,7 +231,7 @@ def _smooth_around(place, normal, surface, width: float, chunk: int = 4000) -> n
     out = np.zeros(len(place))
     for a in range(0, len(place), chunk):
         x, n = place[a:a + chunk], normal[a:a + chunk]
-        found = surface.tree.query_ball_point(x, AROUND * width, workers=-1)
+        found = surface.tree.query_ball_point(x, AROUND * width, workers=parallel.workers(x))
         many = np.array([len(i) for i in found])
         i, to = np.concatenate([np.asarray(i, np.int64) for i in found]), np.repeat(np.arange(len(x)), many)
         same = _dot(surface.n[i], n[to]) > 0.8
@@ -482,7 +485,9 @@ def _on_a_wing(place: np.ndarray, normal: np.ndarray, surface) -> bool:
     out = np.zeros(len(place), bool)
     for far in np.arange(surface.skin, deep, surface.skin):
         todo = np.flatnonzero(~out)
-        d, i = surface.tree.query(place[todo] - far * normal[todo], distance_upper_bound=surface.skin, workers=-1)
+        if 2 * len(todo) < len(out):        # that settles it
+            return True
+        d, i = surface.tree.query(place[todo] - far * normal[todo], distance_upper_bound=surface.skin, workers=parallel.workers(todo))
         near = np.isfinite(d)
         near[near] = _dot(surface.n[i[near]], normal[todo][near]) < -0.3
         out[todo[near]] = True
@@ -508,7 +513,7 @@ def _both_sides(lines: list[np.ndarray], marks, surface, width: float) -> list[n
 
     def described(x):
         way = np.gradient(x, axis=0)
-        n = surface.n[surface.tree.query(x, workers=-1)[1]]
+        n = surface.n[surface.tree.query(x, workers=parallel.workers(x))[1]]
         way /= np.maximum(np.linalg.norm(way, axis=1, keepdims=True), 1e-12)
         return x, n, way, np.full(len(x), _on_a_wing(x, n, surface))
 
@@ -516,7 +521,7 @@ def _both_sides(lines: list[np.ndarray], marks, surface, width: float) -> list[n
         """Which spots of a line the model has marks at that run the same way. Short gaps
         are fine."""
         _, n, way, _ = described(x)
-        near = tree.query_ball_point(x, TWIN * width, workers=-1)
+        near = tree.query_ball_point(x, TWIN * width, workers=parallel.workers(x))
         i, j = np.repeat(np.arange(len(x)), [len(y) for y in near]), np.concatenate([np.asarray(y, np.int64) for y in near])
         ok = np.zeros(len(x), bool)
         ok[i[(_dot(n[i], up[j]) > 0.3) & (np.abs(_dot(way[i], runs[j])) > 0.8)]] = True
@@ -531,7 +536,7 @@ def _both_sides(lines: list[np.ndarray], marks, surface, width: float) -> list[n
         free = np.ones(len(x), bool)
         if others:
             p, facing, along, wing = (np.concatenate(y) for y in zip(*others))
-            near = cKDTree(p).query_ball_point(x, 0.9 * APART * width, workers=-1)
+            near = cKDTree(p).query_ball_point(x, 0.9 * APART * width, workers=parallel.workers(x))
             i, j = np.repeat(np.arange(len(x)), [len(y) for y in near]), np.concatenate([np.asarray(y, np.int64) for y in near])
             q = p[j] - x[i]
             d, aside = np.linalg.norm(q, axis=1), np.linalg.norm(q - _dot(q, way[i])[:, None] * way[i], axis=1)
@@ -662,7 +667,7 @@ def machinery(marks, surface) -> np.ndarray:
     if not body.any():
         return none
     # where the marks crowd together on them. That changes slowly: larger blocks will do to add up
-    marked = np.isfinite(cKDTree(marks.place).query(v, distance_upper_bound=0.6 * look, workers=-1)[0])
+    marked = np.isfinite(cKDTree(marks.place).query(v, distance_upper_bound=0.6 * look, workers=parallel.workers(v))[0])
     marked = np.bincount(to, each * marked)
     block, middle, facing = _patches(place, normal, 5 * look)
     pairs = cKDTree(place).sparse_distance_matrix(cKDTree(middle), WITHIN * look, output_type="ndarray")
@@ -671,7 +676,7 @@ def machinery(marks, surface) -> np.ndarray:
     some, whole = (np.bincount(i[ok], np.bincount(block, x * bare)[j[ok]], n) for x in (marked, area))
     out = reached(body, large(body & (some > CROWDED * whole), marked, LARGE), NEAR)
     if model.middle is not None:    # the same left and right
-        d, i = cKDTree(place).query(model.mirrored(place), distance_upper_bound=2 * look, workers=-1)
+        d, i = cKDTree(place).query(model.mirrored(place), distance_upper_bound=2 * look, workers=parallel.workers(place))
         ok = np.isfinite(d) & bare
         facing = model.mirrored(place + normal) - model.mirrored(place)
         ok[ok] = out[i[ok]] & (_dot(facing[ok], normal[i[ok]]) > 0.3)
@@ -686,12 +691,12 @@ def beside(marks, within: np.ndarray, lines: list[np.ndarray], width: float) -> 
     from scipy.spatial import cKDTree
     left = ~within
     if lines:
-        d, _ = cKDTree(np.concatenate(lines)).query(marks.place, distance_upper_bound=0.75 * width, workers=-1)
+        d, _ = cKDTree(np.concatenate(lines)).query(marks.place, distance_upper_bound=0.75 * width, workers=parallel.workers(marks.place))
         left &= ~np.isfinite(d)
     if not left.any() or not within.any():
         return within
     place, normal = marks.place[left], marks.normal[left]
-    d, i = cKDTree(marks.place[within]).query(place, distance_upper_bound=BESIDE * width, workers=-1)
+    d, i = cKDTree(marks.place[within]).query(place, distance_upper_bound=BESIDE * width, workers=parallel.workers(place))
     near = np.isfinite(d)
     near[near] = _dot(normal[near], marks.normal[within][i[near]]) > 0.3
     to, middle, facing = _patches(place, normal, 0.5 * width)
@@ -707,7 +712,7 @@ def outside(lines: list[np.ndarray], busy: np.ndarray, surface) -> list[np.ndarr
     """The lines without what runs through machinery, whose own details take over there."""
     out = []
     for line in lines:
-        free = ~busy[surface.tree.query(line, workers=-1)[1]]
+        free = ~busy[surface.tree.query(line, workers=parallel.workers(line))[1]]
         edge = np.flatnonzero(np.diff(np.concatenate([[False], free, [False]]).astype(int)))
         out += [line[max(a - 3, 0):b + 3] for a, b in zip(edge[::2], edge[1::2]) if b - a > 3]
     return out
@@ -801,7 +806,7 @@ class Grooves:
         self.place = np.concatenate(lines)
         self.along = np.concatenate([np.gradient(x, axis=0) for x in lines])
         self.along /= np.maximum(np.linalg.norm(self.along, axis=1, keepdims=True), 1e-12)
-        self.normal = surface.n[surface.tree.query(self.place, workers=-1)[1]]
+        self.normal = surface.n[surface.tree.query(self.place, workers=parallel.workers(self.place))[1]]
         self.tree = cKDTree(self.place)
 
     @property
@@ -812,15 +817,15 @@ class Grooves:
         """Which points, or things as large as `extra` around them, a line moves."""
         if not len(x):
             return np.zeros(0, bool)
-        d, _ = self.tree.query(x, distance_upper_bound=self.reach + np.max(extra), workers=-1)
+        d, _ = self.tree.query(x, distance_upper_bound=self.reach + np.max(extra), workers=parallel.workers(x))
         return d < self.reach + extra
 
-    def heights(self, x: np.ndarray, n: np.ndarray, chunk: int = 200_000) -> np.ndarray:
+    def heights(self, x: np.ndarray, n: np.ndarray) -> np.ndarray:
         """Height of the surface at x (mm, negative: cut in)."""
         off, k = np.full(len(x), np.inf), min(6, len(self.place))
-        for a in range(0, len(x), chunk):
-            s = slice(a, a + chunk)
-            d, i = self.tree.query(x[s], k=k, distance_upper_bound=self.reach, workers=-1)
+
+        def some(s):
+            d, i = self.tree.query(x[s], k=k, distance_upper_bound=self.reach)
             d, i = d.reshape(-1, k), i.reshape(-1, k)
             hit = np.isfinite(d)
             i = np.where(hit, i, 0)
@@ -831,5 +836,6 @@ class Grooves:
             d = np.hypot(aside, np.maximum(far - 0.55 * STEP * self.width, 0))
             d[~hit | (np.einsum("ij,ikj->ik", n[s], self.normal[i]) < 0.2)] = np.inf
             off[s] = d.min(axis=1)
+        parallel.by_rows(some, len(x), 50_000)
         r = np.clip((EDGE - off / self.width) / (EDGE - FLOOR), 0, 1)
         return -r * r * (3 - 2 * r) * np.maximum(self.depth, self.flat * np.abs(n[:, 2]))

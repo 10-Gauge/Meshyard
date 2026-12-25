@@ -8,8 +8,10 @@ import math
 
 import numpy as np
 
+from . import parallel
+
 # Points handled at a time, to keep memory flat on big ships.
-CHUNK = 2_000_000
+CHUNK = 500_000
 # How far, in spacings, a spot of a triangle can be from its samples: in a pointed corner
 # only the row below is near.
 FARTHEST = 1.12
@@ -19,12 +21,13 @@ FILE_STEP = 1e-4
 
 # --- the source triangles -------------------------------------------------------
 
-def surface_samples(tri: np.ndarray, spacing: float, chunk: int = CHUNK):
+def surface_samples(tri: np.ndarray, spacing: float, chunk: int = CHUNK, use=None):
     """Yield (points, triangle index) covering every triangle of tri (n, 3, 3), with no
     spot farther than FARTHEST * spacing from a point (most are within 0.7).
 
     Each triangle is filled with rows parallel to its longest side, so long thin panels
-    get as few points as their size allows. A triangle's points all come in one chunk."""
+    get as few points as their size allows. A triangle's points all come in one chunk.
+    With `use`, yields use(points, triangle index) instead, worked out on several cores."""
     tri = np.asarray(tri, np.float64)
     if not len(tri):
         return
@@ -38,10 +41,10 @@ def surface_samples(tri: np.ndarray, spacing: float, chunk: int = CHUNK):
     # points in each triangle, about, to cut the work into even chunks
     guess = (rows + 1) * (base / spacing / 2 + 2)
     cuts = np.searchsorted(np.cumsum(guess), np.arange(chunk, guess.sum() + chunk, chunk))
-    start = 0
-    for end in np.unique(np.minimum(cuts + 1, len(tri))):
-        if end <= start:
-            continue
+    ends = np.unique(np.minimum(cuts + 1, len(tri))).tolist()
+
+    def some(part):
+        start, end = part
         t, r = turned[start:end], rows[start:end]
         which = np.repeat(np.arange(len(t)), r + 1)
         step = np.arange(len(which)) - np.repeat(np.cumsum(r + 1) - (r + 1), r + 1)
@@ -52,8 +55,9 @@ def surface_samples(tri: np.ndarray, spacing: float, chunk: int = CHUNK):
         row = np.repeat(np.arange(len(which)), gaps + 1)
         at = np.arange(len(row)) - np.repeat(np.cumsum(gaps + 1) - (gaps + 1), gaps + 1)
         g = (at / np.maximum(gaps[row], 1))[:, None]
-        yield a[row] + g * (b[row] - a[row]), which[row] + start
-        start = int(end)
+        points, face = a[row] + g * (b[row] - a[row]), which[row] + start
+        return (points, face) if use is None else use(points, face)
+    yield from parallel.in_order(some, zip([0] + ends[:-1], ends))
 
 
 def cut_out(tri: np.ndarray, takes, size: float) -> np.ndarray:
@@ -159,31 +163,30 @@ class SurfaceDistance:
         mid = tri[some].mean(axis=1)
         size = np.linalg.norm(tri[some] - mid[:, None], axis=2).max(axis=1)
         small = size < reach
-        d, _ = tree.query(mid[small], distance_upper_bound=2 * reach, workers=-1)
+        d, _ = tree.query(mid[small], distance_upper_bound=2 * reach, workers=parallel.workers(mid))
         away = np.zeros(len(some), bool)
         away[np.nonzero(small)[0][d > reach + size[small]]] = True
         some = some[~away]
-        points, faces = [], []
-        for p, f in surface_samples(tri[some], spacing):
-            d, _ = tree.query(p, distance_upper_bound=reach, workers=-1)
-            ok = np.isfinite(d)
-            points.append(p[ok])
-            faces.append(some[f[ok]])
+
+        def close(p, f):
+            ok = np.isfinite(tree.query(p, distance_upper_bound=reach)[0])
+            return p[ok], some[f[ok]]
+        points, faces = zip(*surface_samples(tri[some], spacing, use=close)) if len(some) else ((), ())
         if not points or not sum(map(len, points)):
             return None
         return cls(tri, np.concatenate(points), np.concatenate(faces), spacing, near)
 
-    def query(self, x: np.ndarray, cap: float, near: int | None = None, chunk: int = CHUNK):
+    def query(self, x: np.ndarray, cap: float, near: int | None = None):
         """(distance, triangle) per point; farther than cap gives (cap, -1). With more
         `near` samples to go by it is right in tighter spots."""
         dist = np.full(len(x), cap, np.float32)
         face = np.full(len(x), -1, np.int64)
-        for s in range(0, len(x), chunk):
-            p = np.asarray(x[s:s + chunk], np.float64)
-            far, i = self.tree.query(p, k=near or self.near, workers=-1,
-                                     distance_upper_bound=cap + FARTHEST * self.spacing)
+
+        def some(s):
+            p = np.asarray(x[s], np.float64)
+            far, i = self.tree.query(p, k=near or self.near, distance_upper_bound=cap + FARTHEST * self.spacing)
             far, i = far.reshape(len(p), -1), i.reshape(len(p), -1)
-            best, mine = dist[s:s + chunk], face[s:s + chunk]
+            best, mine = dist[s], face[s]
             for col in range(i.shape[1]):
                 # only triangles that can beat the best so far
                 at = np.nonzero((i[:, col] < len(self.points)) & (far[:, col] - FARTHEST * self.spacing < best))[0]
@@ -199,6 +202,7 @@ class SurfaceDistance:
                 closer = exact < best[at]
                 best[at[closer]] = exact[closer]
                 mine[at[closer]] = f[closer]
+        parallel.by_rows(some, len(x), 50_000)
         return dist, face
 
 

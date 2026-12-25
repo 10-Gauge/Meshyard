@@ -12,7 +12,7 @@ import math
 
 import numpy as np
 
-from . import panellines
+from . import panellines, parallel
 from .paintcut import PRINT_WIDTHS, _look_alikes
 
 # A hose is at least this many times longer than the way around it.
@@ -77,16 +77,6 @@ def thin(tri: np.ndarray, part: np.ndarray, most: float) -> np.ndarray:
     return np.where(hose[piece], piece, -1)
 
 
-def _near(points: np.ndarray, spots: np.ndarray, reach: float) -> np.ndarray:
-    """Which points are within about `reach` of a spot: never misses one, may have some more."""
-    low = points.min(axis=0) - 2 * reach
-    size = np.ceil((points.max(axis=0) - low) / reach).astype(np.int64) + 2
-    cells = np.unique(((spots - low) // reach).astype(np.int64), axis=0)
-    around = np.stack(np.meshgrid(*[[-1, 0, 1]] * 3), axis=-1).reshape(-1, 3)
-    step = np.array([1, size[0], size[0] * size[1]])
-    return np.isin(((points - low) // reach).astype(np.int64) @ step, ((cells[:, None] + around).reshape(-1, 3)) @ step)
-
-
 def _lying(paint, nozzle_mm: float) -> np.ndarray:
     """The number of the thin hose each triangle of the model is on, -1 where it is none. One
     that runs through the air isn't counted: there is nothing else to show."""
@@ -100,7 +90,7 @@ def _lying(paint, nozzle_mm: float) -> np.ndarray:
     if not len(on) or not len(rest):
         return np.full(len(hose), -1)
     rest = paint.pts[rest]
-    rest = rest[_near(rest, paint.pts[on], nozzle_mm)]
+    rest = rest[parallel.close_by(rest, paint.pts[on], nozzle_mm)]
     if not len(rest):
         return np.full(len(hose), -1)
     close = np.isfinite(cKDTree(rest).query(paint.pts[on], distance_upper_bound=nozzle_mm, workers=-1)[0])
@@ -141,7 +131,7 @@ def paint_over(paint, looks, meshes, seen, nozzle_mm: float):
         near = np.isfinite(cKDTree(place[number >= 0]).query(place, distance_upper_bound=width, workers=-1)[0])
         rest = copy.copy(sp)
         rest.ids = sp.ids[hose[sp.face_of[sp.ids]] < 0]
-        rest.ids = rest.ids[_near(sp.pts[rest.ids], at[near], 2 * width)]
+        rest.ids = rest.ids[parallel.close_by(sp.pts[rest.ids], at[near], 2 * width)]
         rest._tree = None
         if len(rest.ids):
             spots.append((place[near], number[near], np.asarray(mesh.area_faces)[near], paint.look(sample[near]),
