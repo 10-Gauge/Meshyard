@@ -31,7 +31,7 @@ METAL_SPEC = 0.2
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 31   # bump to repaint cached painted models
+LIVERY_VERSION = 32   # bump to repaint cached painted models
 DEFAULT = "default"
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
@@ -152,7 +152,8 @@ def palette(install: Install, rel: str) -> dict | None:
 
 def palette_lin(install: Install, rel: str) -> dict | None:
     """A palette record in linear color: {"primary", "secondary", "tertiary", "glass",
-    "spec": {channel: rgb}} (the spec color is what a metallic paint shows)."""
+    "decal": [R, G, B], "spec": {channel: rgb}} (the spec color is what a metallic paint
+    shows, the decal colors what a camo can paint its red, green and blue areas in)."""
     p = palette(install, rel)
     if p is None:
         return None
@@ -166,6 +167,7 @@ def palette_lin(install: Install, rel: str) -> dict | None:
         sc = ((root.get(f"entry{k}") or {}).get("specColor")) or {}
         out["spec"][ch] = [_linear(int(sc.get(c, 0))) for c in "rgb"]
     out["glass"] = [_linear(v) for v in p["glass"]]
+    out["decal"] = [[_linear(v) for v in rgb] for rgb in p["decal"]]
     return out
 
 
@@ -534,14 +536,14 @@ def _stencil_specs(sm: dict):
 
 
 def _stencil_colors(sm: dict, pal: dict) -> list[list[float]]:
-    """The colors a tint-override stencil paints: its red, green and blue areas take the
-    palette's primary, secondary and tertiary paint (each scaled by its
-    StencilDiffuseColor). The Idris Sharktooth ("beige beige black") gets a black hull with
-    beige tiger stripes and outlines; the Avenger's grey black red camo three greys, its
-    red left to the trims."""
-    names = ("StencilDiffuseColor", "StencilDiffuseColor2", "StencilDiffuseColor3")
-    return [[a * b for a, b in zip(pal[CHANNELS[c]], _rgb_param(sm, names[c]) or [1.0, 1.0, 1.0])]
-            for c in range(3)]
+    """The colors a tint-override stencil paints in its red, green and blue areas.
+    StencilTintOverride 1 takes the palette's three paints, 2 its three decal colors: the
+    Meteor PYAM Exec's camo is black, olive and dark green, its tertiary paint the yellow
+    of the trims. Either way they replace the material's StencilDiffuseColors, which are
+    leftovers there (the Hornet's desert camo carries three near blacks)."""
+    if _param(sm, "StencilTintOverride", 1) >= 2 and pal.get("decal"):
+        return [list(c) for c in pal["decal"]]
+    return [list(pal[ch]) for ch in CHANNELS]
 
 
 def _stencil_paints(sm: dict | None) -> list[list[float]] | None:
@@ -570,6 +572,12 @@ def camo_colors(colors: list[list[float]]) -> list[list[float]]:
     return [[v * k for v in c] for c in colors]
 
 
+def _shares_surface(w) -> bool:
+    """Whether a stencil's channels share out the whole surface between them: a camo."""
+    import numpy as np
+    return w.shape[2] > 1 and float((np.abs(w.sum(axis=2) - 1) < 0.25).mean()) > 0.8
+
+
 def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float,
                  tiling: float = 1.0) -> bytes | None:
     """Base color image for a stencil with its own colors: each channel's areas in its
@@ -583,9 +591,8 @@ def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], o
     if not used:
         return None
     w = a[..., used]
-    if len(used) > 1 and float((np.abs(w.sum(axis=2) - 1) < 0.25).mean()) > 0.8:
-        # the channels share out the whole surface (a camo): each spot is one color, with
-        # sharp edges; the image alone is small and blurs into clouds up close
+    if _shares_surface(w):
+        # a camo: each spot is one color, with sharp edges; the image alone is small and blurs into clouds up close
         w = _crisp_share(w, max(1, min(4, 2048 // max(w.shape[:2]))))
     w = w / np.maximum(w.sum(axis=2, keepdims=True), 1.0) * opacity
     col = w @ np.asarray([colors[c][:3] for c in used]) + (1 - w.sum(axis=2, keepdims=True)) * np.asarray(base[:3])
@@ -597,21 +604,28 @@ def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]]
     """Base color image for a tint-override stencil.
 
     A camo "generator" stencil (blue marks the camo, green its pattern inside the blue:
-    the Idris Sharktooth) paints the camo in the tertiary paint, black on the Sharktooth,
+    the Idris Sharktooth) paints the camo in its blue color, near black on the Sharktooth,
     and the pattern part way back toward the panel's own color: the dark grey hull with
     lighter grey tiger stripes the game shows. Its red only edges the camo and paints
-    nothing. Other stencils lay each channel's areas in its color (blue first, red on top:
-    the Avenger's grey black red camo in three greys). A channel flat all over marks
-    nothing."""
+    nothing. A camo whose channels share out the whole surface is drawn like one with its
+    own colors, and brought up like one when it is lighter than the panel's paint (the
+    Meteor PYAM Exec's); a darker one keeps its place under the hull's color (the
+    Nightbreak greys). Other stencils lay each channel's areas in its color, blue first
+    and red on top. A channel flat all over marks nothing."""
     import numpy as np
     try:
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
         return None
-    if _generator_stencil(a):
+    generator = _generator_stencil(a)
+    used = [c for c in range(len(colors)) if np.ptp(a[..., c]) >= 0.02]
+    if not generator and _shares_surface(a[..., used]):
+        lighter = max(max(colors[c][:3]) for c in used) > max(base[:3])
+        return stencil_camo(mask_png, base, camo_colors(colors) if lighter else colors, opacity, tiling)
+    if generator:
         a = _crisp(a, 4)
     col = np.ones(a.shape[:2] + (3,)) * np.asarray(base[:3])
-    if _generator_stencil(a):
+    if generator:
         blue, green = (a[..., 2] * opacity)[..., None], a[..., 1:2] * a[..., 2:3]
         dark = np.asarray(colors[2][:3])
         # neutral grey stripes: the panel's brightness, not its beige

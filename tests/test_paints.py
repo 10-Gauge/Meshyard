@@ -298,6 +298,34 @@ def test_a_camo_with_its_own_colors_is_painted_in_them(tmp_path):
     assert rgb != printprep.NEUTRAL_RGB and black[1] < rgb[1] < tan[1]
 
 
+def test_a_tint_override_camo_takes_the_palettes_decal_colors(tmp_path):
+    """The Meteor PYAM Exec: black, olive and dark green camo, yellow only on the trims."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    lin = lambda *rgb: [paints._linear(v) for v in rgb]  # noqa: E731
+    pal = {"primary": lin(38, 38, 38), "secondary": lin(34, 34, 34), "tertiary": lin(210, 160, 60),
+           "decal": [lin(15, 15, 15), lin(47, 50, 41), lin(23, 27, 23)]}
+    own = {"StencilDiffuseColor": "0.005,0.005,0.005", "StencilDiffuseColor2": "0.028,0.032,0.022"}
+    two = {"public_params": {"StencilTintOverride": 2, **own}}
+    assert paints._stencil_colors(two, pal) == pal["decal"]                       # not darkened twice
+    one = {"public_params": {"StencilTintOverride": 1, **own}}
+    assert paints._stencil_colors(one, pal) == [pal[c] for c in paints.CHANNELS]
+    _rgb_mask(tmp_path / "camo.png")
+
+    def spots(base, colors):
+        a = np.asarray(Image.open(io.BytesIO(paints.stencil_palette(tmp_path / "camo.png", base, colors, 1.0)))).astype(int)
+        k = len(a) // 32
+        return a[4 * k, 4 * k], a[4 * k, 28 * k], a[28 * k, 4 * k]
+    black, olive, green = spots(pal["primary"], pal["decal"])
+    assert black.sum() < green.sum() < olive.sum() and olive[1] > 80             # bright enough to see
+    assert olive.max() - olive.min() < 25 and green[1] == green.max()             # no yellow
+    # the Nightbreak's camo is darker than its hull paint, and stays so
+    greys = [lin(40, 40, 40), lin(45, 45, 45), lin(48, 48, 48)]
+    assert [int(c[0]) for c in spots(lin(57, 57, 57), greys)] == [40, 45, 48]
+
+
 def test_light_camos_keep_their_colors_and_darker_ones_stay_darker():
     assert paints.camo_colors([[0.96, 0.95, 0.93], [0.27, 0.28, 0.3]])[0] == [0.96, 0.95, 0.93]
     dark, mid = (max(paints.camo_colors([[v] * 3])[0]) for v in (0.03, 0.17))
