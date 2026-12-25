@@ -12,6 +12,9 @@ from . import parallel
 
 # Points handled at a time, to keep memory flat on big ships.
 CHUNK = 500_000
+# Cells yielded at a time. What the decals draw is gathered chunk by chunk, so another size
+# gives slightly different panel lines.
+CELL_CHUNK = 2_000_000
 # How far, in spacings, a spot of a triangle can be from its samples: in a pointed corner
 # only the row below is near.
 FARTHEST = 1.12
@@ -78,7 +81,7 @@ def cut_out(tri: np.ndarray, takes, size: float) -> np.ndarray:
     return np.concatenate(out)
 
 
-def surface_cells(corners: np.ndarray, across: np.ndarray, along: np.ndarray, chunk: int = CHUNK):
+def surface_cells(corners: np.ndarray, across: np.ndarray, along: np.ndarray, chunk: int = CELL_CHUNK):
     """Yield (values, triangle index, area) for the middle of every cell of a fine grid on
     each triangle: rows parallel to its longest side, about `across` apart, with cells about
     `along` long (mm, per triangle). corners is (n, 3, k): the place of each corner, then
