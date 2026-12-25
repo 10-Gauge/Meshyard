@@ -41,8 +41,8 @@ def thin(tri: np.ndarray, part: np.ndarray, most: float) -> np.ndarray:
     at = np.asarray(tri, float).reshape(-1, 3)
     low = at.min(axis=0)
     grid = np.rint((at - low) * ((2 ** 20) / max(float((at.max(axis=0) - low).max()), 1e-9))).astype(np.int64)
-    place = np.unique(grid @ np.array([1, 2 ** 21, 2 ** 42]), return_inverse=True)[1].ravel()
-    _, first, corner = np.unique(place * (int(part.max()) + 1) + np.repeat(part, 3), return_index=True, return_inverse=True)
+    place = parallel.unique(grid @ np.array([1, 2 ** 21, 2 ** 42]))[1]
+    _, first, corner = parallel.unique(place * (int(part.max()) + 1) + np.repeat(part, 3), index=True)
     v, f = at[first], corner.reshape(-1, 3)
     e = np.unique(np.sort(f[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1) @ np.array([len(v), 1]))
     a, b = e // len(v), e % len(v)

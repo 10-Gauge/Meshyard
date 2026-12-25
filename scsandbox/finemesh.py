@@ -327,8 +327,10 @@ def _welded(v: np.ndarray, f: np.ndarray, labels: np.ndarray | None):
 def _without_pockets(f: np.ndarray, labels: np.ndarray | None):
     """A pocket squeezed flat leaves triangles back to back: take those out."""
     order = np.sort(f, axis=1)
-    _, same, times = np.unique(order, axis=0, return_inverse=True, return_counts=True)
-    same = same.ravel()
+    n = int(order.max()) + 1 if len(order) else 1
+    _, same = parallel.unique(order[:, 0].astype(np.int64) * n + order[:, 1])
+    _, same = parallel.unique(same * n + order[:, 2])
+    times = np.bincount(same)
     if not (times > 1).any():
         return f, labels
     # +1 or -1: which way around each one goes

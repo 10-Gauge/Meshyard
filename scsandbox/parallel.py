@@ -119,15 +119,21 @@ def dilate_box(v: np.ndarray) -> np.ndarray:
     return v
 
 
-def disk_filter(kind, a: np.ndarray, footprint: np.ndarray, outside) -> np.ndarray:
-    """kind (ndimage.maximum_filter or minimum_filter) of a 2D array, where the cells around it
-    hold `outside`."""
-    r = len(footprint) // 2
-    wide, out = np.pad(a, r, constant_values=outside), np.empty_like(a)
-
-    def work(s):
-        out[s] = kind(wide[s.start:s.stop + 2 * r], footprint=footprint)[r:-r, r:-r]
-    by_rows(work, len(a), 32)
+def disk_filter(pick, a: np.ndarray, radius: int, outside) -> np.ndarray:
+    """The largest (pick: np.maximum) or smallest (np.minimum) value of a 2D array within
+    radius cells of each one. The cells around the array hold `outside`. The same as ndimage's
+    maximum_filter and minimum_filter with a disk, in a fraction of the time."""
+    r = int(radius)
+    wide = np.pad(a, r, constant_values=outside)
+    line, out = wide.copy(), a.copy()       # line: over the cells up to h along the row
+    reach = {x: math.isqrt(r * r - x * x) for x in range(-r, r + 1)}
+    for h in range(r + 1):
+        if h:
+            pick(line[:, h:], wide[:, :-h], out=line[:, h:])
+            pick(line[:, :-h], wide[:, h:], out=line[:, :-h])
+        for x, far in reach.items():
+            if far == h:
+                pick(out, line[r + x:r + x + len(a), r:r + a.shape[1]], out=out)
     return out
 
 
@@ -230,11 +236,12 @@ def having(labels: np.ndarray, keep: np.ndarray) -> np.ndarray:
 
 # --- lists ------------------------------------------------------------------------------
 
-def unique_inverse(keys: np.ndarray):
-    """np.unique(keys, return_inverse=True) for a list of whole numbers."""
+def unique(keys: np.ndarray, index: bool = False):
+    """np.unique(keys, return_inverse=True) for a list of whole numbers; with index,
+    return_index=True as well."""
     n = cores()
     if len(keys) < 200_000 or n == 1:
-        return np.unique(keys, return_inverse=True)
+        return np.unique(keys, return_index=index, return_inverse=True)
     sample = np.sort(keys[::max(1, len(keys) // 4096)])
     cuts = np.unique(sample[np.linspace(0, len(sample) - 1, 2 * n + 1).astype(int)[1:-1]])
     ends = [None, *cuts.tolist(), None]
@@ -246,14 +253,16 @@ def unique_inverse(keys: np.ndarray):
         if high is not None:
             mine &= keys < high
         mine = np.flatnonzero(mine)
-        values, at = np.unique(keys[mine], return_inverse=True)
-        return mine, values, at
-    values, start = [], 0
-    for mine, some, at in in_order(work, zip(ends[:-1], ends[1:])):
-        inverse[mine] = at + start
+        return mine, np.unique(keys[mine], return_index=index, return_inverse=True)
+    values, first, start = [], [], 0
+    for mine, (some, *at, back) in in_order(work, zip(ends[:-1], ends[1:])):
+        inverse[mine] = back + start
         start += len(some)
         values.append(some)
-    return np.concatenate(values), inverse
+        if index:
+            first.append(mine[at[0]])
+    values = np.concatenate(values)
+    return (values, np.concatenate(first), inverse) if index else (values, inverse)
 
 
 def close_by(points: np.ndarray, spots: np.ndarray, reach: float) -> np.ndarray:

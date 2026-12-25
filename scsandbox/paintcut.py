@@ -83,9 +83,9 @@ RIDGE_FOOT_MM = 0.03
 def _unique_edges(faces: np.ndarray):
     """(edges as sorted vertex pairs, each face's three edge numbers). A face's edge 0
     runs from its vertex 0 to 1, edge 1 from 1 to 2, edge 2 from 2 to 0."""
-    e = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1).astype(np.int64)
-    n = int(e.max()) + 1 if len(e) else 1
-    keys, inv = parallel.unique_inverse(e[:, 0] * n + e[:, 1])      # 1D keys sort much faster
+    a, b = faces.astype(np.int64).ravel(), faces[:, [1, 2, 0]].astype(np.int64).ravel()
+    n = int(a.max()) + 1 if len(a) else 1
+    keys, inv = parallel.unique(np.minimum(a, b) * n + np.maximum(a, b))     # 1D keys sort much faster
     return np.c_[keys // n, keys % n], inv.reshape(-1, 3)
 
 

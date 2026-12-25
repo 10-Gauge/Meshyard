@@ -127,8 +127,7 @@ class Marks:
         axis = np.argmax(np.abs(self.normal), axis=1)
         side = axis * 2 + (self.normal[np.arange(len(self)), axis] > 0)
         c = np.floor((self.place - self.place.min(axis=0)) / cell).astype(np.int64)
-        _, to = np.unique((c[:, 0] << 42) | (c[:, 1] << 22) | (c[:, 2] << 3) | side, return_inverse=True)
-        to = to.ravel()
+        _, to = parallel.unique((c[:, 0] << 42) | (c[:, 1] << 22) | (c[:, 2] << 3) | side)
 
         def total(x):
             return np.bincount(to, x)
@@ -342,11 +341,10 @@ def seams(on: Surface, width: float) -> Marks | None:
     # the triangles' edges by place: files repeat a vertex for every smoothing group
     corner = t.reshape(-1, 3) - t.reshape(-1, 3).min(axis=0)
     corner = np.round(corner / max(2e-4, corner.max() / 2e6)).astype(np.int64)
-    _, first, ids = np.unique((corner[:, 0] << 42) | (corner[:, 1] << 21) | corner[:, 2],
-                              return_index=True, return_inverse=True)
+    _, first, ids = parallel.unique((corner[:, 0] << 42) | (corner[:, 1] << 21) | corner[:, 2], index=True)
     p, ids = t.reshape(-1, 3)[first], ids.reshape(-1, 3)
     a, b, c = ids.ravel(), np.roll(ids, -1, axis=1).ravel(), np.roll(ids, -2, axis=1).ravel()
-    key, edge = np.unique(np.minimum(a, b) * len(p) + np.maximum(a, b), return_inverse=True)
+    key, edge = parallel.unique(np.minimum(a, b) * len(p) + np.maximum(a, b))
     start, end = p[key // len(p)], p[key % len(p)]
     length = np.linalg.norm(end - start, axis=1)
     along = (end - start) / np.maximum(length, 1e-9)[:, None]
@@ -456,8 +454,7 @@ def _lines(place: np.ndarray, away: np.ndarray, long: np.ndarray, width: float) 
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
     cell = np.floor((place - place.min(axis=0)) / (0.5 * width)).astype(np.int64)
-    _, to = np.unique((cell[:, 0] << 42) | (cell[:, 1] << 21) | cell[:, 2], return_inverse=True)
-    to = to.ravel()
+    _, to = parallel.unique((cell[:, 0] << 42) | (cell[:, 1] << 21) | cell[:, 2])
     many = np.bincount(to)
     mid = np.stack([np.bincount(to, place[:, k]) / many for k in range(3)], axis=1)
     a, b = cKDTree(mid).query_pairs(1.25 * width, output_type="ndarray").T

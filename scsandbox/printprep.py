@@ -2102,16 +2102,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     # how far the underside rises within the post's footprint: small on a broad belly,
     # large under a thin fin or keel (the post would only touch its edge)
     rp = max(1, int(round(post_r / g.pitch)))
-    yy, xx = np.ogrid[-rp:rp + 1, -rp:rp + 1]
-    foot = xx * xx + yy * yy <= rp * rp
     lowf = np.where(any_z, low, g.shape[2]).astype(np.int32)
-    rise = parallel.disk_filter(ndimage.maximum_filter, lowf, foot, g.shape[2]) - lowf
+    rise = parallel.disk_filter(np.maximum, lowf, rp, g.shape[2]) - lowf
     # and whether anything hangs lower inside the post's path (a fin beside a flat belly:
     # the post drops straight down through it)
     rc = rp + max(1, int(round(1.0 / g.pitch)))
-    yy, xx = np.ogrid[-rc:rc + 1, -rc:rc + 1]
-    path = xx * xx + yy * yy <= rc * rc
-    drop = lowf - parallel.disk_filter(ndimage.minimum_filter, lowf, path, g.shape[2])
+    drop = lowf - parallel.disk_filter(np.minimum, lowf, rc, g.shape[2])
     need = int(math.ceil((peg_depth + 1.0) / g.pitch))
     side_w = 1.0 if opts.figure else 3.0
     front_w = 0.0 if opts.figure else 1.0

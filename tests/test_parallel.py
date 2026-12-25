@@ -83,20 +83,22 @@ def test_filters_match_scipy(cores):
     field = rng.random((40, 23, 31)).astype(np.float32)
     want = ndimage.gaussian_filter(field, 1.0, truncate=3.0)
     assert (parallel.blur(field, 1.0, 3.0) == want).all()
-    a = rng.random((90, 47))
-    y, x = np.ogrid[-3:4, -3:4]
-    disk = x * x + y * y <= 9
-    for kind in (ndimage.maximum_filter, ndimage.minimum_filter):
-        assert (parallel.disk_filter(kind, a, disk, 0.0) == kind(a, footprint=disk, mode="constant", cval=0.0)).all()
+    a = rng.integers(0, 50, (90, 47)).astype(np.int32)
+    for r in (1, 3, 11):
+        y, x = np.ogrid[-r:r + 1, -r:r + 1]
+        disk = x * x + y * y <= r * r
+        for pick, kind in ((np.maximum, ndimage.maximum_filter), (np.minimum, ndimage.minimum_filter)):
+            assert (parallel.disk_filter(pick, a, r, 40) == kind(a, footprint=disk, mode="constant", cval=40)).all()
 
 
 def test_unique_matches_numpy(cores):
     rng = np.random.default_rng(8)
     for keys in (rng.integers(0, 90_000, 300_000) * 5_000_000_007, np.zeros(250_000, np.int64),
                  np.sort(rng.integers(-50, 50, 250_000)), np.array([3, 1, 3])):
-        values, inverse = parallel.unique_inverse(keys)
-        want, at = np.unique(keys, return_inverse=True)
-        assert (values == want).all() and (inverse == at).all()
+        want = np.unique(keys, return_index=True, return_inverse=True)
+        for got, wanted in ((parallel.unique(keys), want[::2]), (parallel.unique(keys, index=True), want)):
+            assert len(got) == len(wanted)
+            assert all(np.array_equal(x, y) for x, y in zip(got, wanted))
 
 
 def test_nothing_within_reach_is_missed():

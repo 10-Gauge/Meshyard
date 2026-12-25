@@ -77,7 +77,9 @@ def open_sky(field: np.ndarray, spot: np.ndarray, way: np.ndarray) -> np.ndarray
     `way`: none (0) in a closed hollow, all of it (1) on the outside of a hull."""
     # spots right beside each other see the same
     key = np.c_[spot // SKIP, np.abs(way).argmax(axis=1), way[np.arange(len(way)), np.abs(way).argmax(axis=1)] > 0]
-    first, same = np.unique(key.astype(np.int64), axis=0, return_index=True, return_inverse=True)[1:]
+    key = key.astype(np.int64)
+    key -= key.min(axis=0)
+    first, same = parallel.unique(np.ravel_multi_index(tuple(key.T), key.max(axis=0) + 1), index=True)[1:]
     spot, way = spot[first], way[first]
     k = np.arange(RAYS) + 0.5
     z, turn = 1 - 2 * k / RAYS, k * math.pi * (3 - math.sqrt(5))
@@ -95,7 +97,7 @@ def open_sky(field: np.ndarray, spot: np.ndarray, way: np.ndarray) -> np.ndarray
         away[left[out]] = True
         left, cell = left[~out], cell[~out]
         left = left[(field[tuple(cell.T)] if close else coarse[tuple((cell // SKIP).T)]) > 0]
-    return (np.bincount(who, away, len(spot)) / np.maximum(np.bincount(who, minlength=len(spot)), 1))[same.ravel()]
+    return (np.bincount(who, away, len(spot)) / np.maximum(np.bincount(who, minlength=len(spot)), 1))[same]
 
 
 def _dot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -125,8 +127,8 @@ def growth(v: np.ndarray, f: np.ndarray, spot: np.ndarray, field: np.ndarray, pi
     from scipy.spatial import cKDTree
     none, count = (np.zeros(len(v)), 0), len(v)
     n = finemesh.vertex_normals(v, f, 2)
-    e = np.sort(f[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
-    a, b = np.unique(e, axis=0).T
+    a, b = f.astype(np.int64).ravel(), f[:, [1, 2, 0]].astype(np.int64).ravel()
+    a, b = np.divmod(parallel.unique(np.minimum(a, b) * count + np.maximum(a, b))[0], count)
     long = np.linalg.norm(v[a] - v[b], axis=1)
 
     def links(ok, weight=None):
