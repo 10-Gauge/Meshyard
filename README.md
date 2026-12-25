@@ -99,7 +99,7 @@ Each part is cut off flat at its neck, the narrowest spot where it meets the hul
 
 Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need.
 
-**Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up.
+**Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down.
 
 The pieces are cut after painting, so every one keeps its colors. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). It comes with supports switched on, because nearly every ship needs some. Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
 

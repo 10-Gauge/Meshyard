@@ -8,7 +8,8 @@ Two kinds of pieces:
   that frees the most of the item, lets it lift straight off, and leaves room for a pin.
 - Hull pieces: a hull too big for the printer is cut by flat planes into as few pieces as
   fit the build volume in the chosen print direction, as even as possible, with cuts
-  across the width mirrored about the centerline.
+  across the width mirrored about the centerline. Each piece stands on its flat cut when
+  that prints better than the way up the hull has there.
 
 Pieces join with loose pins in matching holes, so both faces stay flat: printed pins
 where there is room, and holes for a bit of 1.75 mm filament where there isn't.
@@ -931,12 +932,39 @@ class Slab:
 class Cuts:
     axes: np.ndarray               # columns: main cut direction, width, third
     slabs: list[Slab]
+    up: np.ndarray                 # away from the plate, in the chosen print direction
     pins: list[Pin] = field(default_factory=list)
     # small bits a cut left on their own: (low corner, high corner, cell, the cell they stay with)
     strays: list[tuple] = field(default_factory=list)
+    turned: set[int] = field(default_factory=set)      # cells that print the other way up
 
     def cells(self) -> list[tuple[int, int, int]]:
         return [(i, a, b) for i, s in enumerate(self.slabs) for a in range(len(s.wide) + 1) for b in range(len(s.high) + 1)]
+
+    @property
+    def level(self) -> int:
+        """Which of the directions stands upright: cuts across it are level with the plate."""
+        return int(np.argmax(np.abs(self.up @ self.axes)))
+
+    def ends(self, cell: int) -> tuple[float | None, float | None]:
+        """Where a piece's level cuts are along that direction, first the one with the lower
+        value (None: the hull just ends there)."""
+        i, _, b = self.cells()[cell]
+        s = self.slabs[i]
+        if self.level == 0:
+            return s.lo if i else None, s.hi if i < len(self.slabs) - 1 else None
+        return s.high[b - 1] if b else None, s.high[b] if b < len(s.high) else None
+
+    def stands_up(self, cell: int) -> bool:
+        """Whether a piece prints with the higher values of that direction up."""
+        return bool(self.up @ self.axes[:, self.level] > 0) != (cell in self.turned)
+
+    def below(self, cell: int, pts: np.ndarray) -> float:
+        """How far points stick out below the cut a piece stands on: it couldn't lie flat on
+        the plate with them. 0 when it stands on the hull's own shape."""
+        way = 1 if self.stands_up(cell) else -1
+        foot = self.ends(cell)[0 if way > 0 else 1]
+        return 0.0 if foot is None else max(0.0, way * foot - float((way * (pts @ self.axes[:, self.level])).min()))
 
     def locate(self, pts: np.ndarray) -> np.ndarray:
         """Cell number of each point."""
@@ -1086,7 +1114,7 @@ def plan_cuts(g, opts, axes: np.ndarray, keep_out: list, tower: float, log=print
     if pieces == 1:
         return None
     log(f"  cutting the hull into {pieces} pieces to fit {opts.bed_w_mm:g} x {opts.bed_d_mm:g} x {opts.bed_h_mm:g} mm")
-    return Cuts(A, slabs)
+    return Cuts(A, slabs, axes @ turn.T @ np.array([0, 0, 1.0]))
 
 
 def _reach(pts: np.ndarray) -> np.ndarray:
@@ -1095,9 +1123,64 @@ def _reach(pts: np.ndarray) -> np.ndarray:
                            [pts[:, 2].max(), -pts[:, 2].min()]])
 
 
+# a hull piece is turned over when that leaves less than this share of the trouble
+TURN_OVER = 0.7
+
+
+def turn_over(g, cuts: Cuts) -> None:
+    """Which pieces print the other way up. In the chosen direction one piece of a cut starts
+    on its flat cut face and the other one on whatever the hull ends in: a rear half printed
+    nose up would stand on its engines, on a few square millimeters, with supports under all
+    the rest. Turned over, it stands on the cut as well. That takes the same room and leaves
+    the layers along the ship as they are. The left and the right piece go the same way."""
+    q = max(1, int(round(max(g.shape) / 220)))
+    pts = g.origin + (np.argwhere(g.v[q // 2::q, q // 2::q, q // 2::q]) * q + q // 2 + 0.5) * g.pitch
+    cell = cuts.locate(pts)
+    frame = np.stack([np.cross(cuts.axes[:, 1], cuts.up), cuts.axes[:, 1], cuts.up])
+    at = pts @ frame.T
+    # slanted to the grid, cells have to be this much bigger so none of them is missed
+    size = g.pitch * q * (1.0 if np.abs(frame).max(axis=1).min() > 0.999 else 1.75)
+    pairs: dict[tuple, list[int]] = {}
+    for k, (i, a, b) in enumerate(cuts.cells()):
+        pairs.setdefault((i, min(a, len(cuts.slabs[i].wide) - a), b), []).append(k)
+    for pair in pairs.values():
+        if cuts.ends(pair[0])[1 if cuts.stands_up(pair[0]) else 0] is None:
+            continue                # its upper end isn't a cut: there's nothing better to stand on
+        as_is = over = 0.0
+        for k in pair:
+            c = at[cell == k]
+            if not len(c):
+                continue
+            c = np.floor((c - c.min(axis=0)) / size + 0.01).astype(int)
+            solid = np.zeros(c.max(axis=0) + 1, bool)
+            solid[tuple(c.T)] = True
+            as_is += _trouble(solid, size)
+            over += _trouble(solid[:, :, ::-1], size)
+        if over < TURN_OVER * as_is:
+            cuts.turned.update(pair)
+
+
+def _trouble(solid: np.ndarray, size: float) -> float:
+    """What makes a piece hard to print this way up (its cells, the third axis up), in mm2:
+    the area that hangs over, the supports below it, and a foot that is small for the rest."""
+    from scipy import ndimage
+    around = ndimage.generate_binary_structure(2, 2)
+    held = np.zeros(solid.shape[:2], bool)
+    hangs = supports = 0
+    for z in range(solid.shape[2] - 1, 0, -1):
+        layer, under = solid[:, :, z], solid[:, :, z - 1]
+        free = layer & ~ndimage.binary_dilation(under, around)
+        hangs += int(free.sum())
+        held = (held | free) & ~under           # a support goes on down to the next solid
+        supports += int(held.sum())
+    foot, shadow = int(solid[:, :, 0].sum()), int(solid.any(axis=2).sum())
+    return size ** 2 * (hangs + supports * size / 20 + 2 * max(0.0, 0.25 * shadow - foot))
+
+
 def find_strays(g, cuts: Cuts, opts, axes: np.ndarray, tower: float) -> None:
     """A cut across a wing root can leave the wing's tip on its own. A tip that small stays
-    on the piece it grows from when that piece still fits the plate: no loose bit to glue."""
+    on the piece it grows from when that piece still fits the plate: no loose bit to glue.
+    Unless that piece stands on the cut, which the tip would keep off the plate."""
     from scipy import ndimage
     bed = np.array([opts.bed_w_mm, opts.bed_d_mm, opts.bed_h_mm], float) - np.array([2 * BED_MARGIN, 2 * BED_MARGIN, 1.0])
     to_bed = pose_rotation(opts.print_pose) @ axes.T
@@ -1129,6 +1212,8 @@ def find_strays(g, cuts: Cuts, opts, axes: np.ndarray, tower: float) -> None:
             if not (around & (labs[home] == main[home])).any():
                 continue
             pts = g.origin + (np.argwhere(bit) * q + q // 2 + 0.5) * g.pitch
+            if cuts.below(home, pts):
+                continue
             both = np.maximum(reach[home], _reach(pts @ to_bed.T))
             pad = step * 0.9
             if _fits(both[None, :DIRS] + pad, both[None, DIRS] + both[None, DIRS + 1] + 2 * pad, bed, tower)[0]:
@@ -1266,7 +1351,7 @@ class Piece:
     mesh: trimesh.Trimesh
     paint: np.ndarray | None        # filament per face (1-based), None = unpainted
     turn: np.ndarray                # display position -> the way it prints
-    group: int = 0                  # hull pieces: the plate they belong to
+    group: int = 0                  # hull pieces and their loose ends: which one it is, from 1
 
 
 def _solid(vertices, faces, ids: bool = False):
@@ -1346,6 +1431,8 @@ class Plan:
 
 # what's left hanging free under this share of the hull once the items are off is debris
 SCRAP_SHARE = 0.0005
+TIP_MM3 = 25.0          # but not the end of something a cut went through
+SMALL_MM3 = 1000.0      # which prints with the items up to this size
 
 
 def _tidy_scraps(plan: Plan, g) -> None:
@@ -1473,6 +1560,9 @@ def add_cuts(plan: Plan, hull, posts, tower: float, log=print) -> None:
     keep += [(j.pin.at, max(j.pin.r + 2, j.pin.down) + 2.0) for j in plan.joints]
     plan.cuts = plan_cuts(hull, plan.opts, plan.axes, keep, tower, log)
     if plan.cuts:
+        turn_over(hull, plan.cuts)
+        if plan.cuts.turned:
+            log(f"  {len(plan.cuts.turned)} of them print the other way up, to stand on their flat cut")
         find_strays(hull, plan.cuts, plan.opts, plan.axes, tower)
         plan_pins(hull, plan.cuts, keep)
 
@@ -1770,25 +1860,49 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
     if away:
         hull = hull - Manifold.batch_boolean(away, OpType.Add)
     labels = paints[0]
-    bed = pose_rotation(plan.opts.print_pose) @ plan.axes.T
+    bed, over = pose_rotation(plan.opts.print_pose) @ plan.axes.T, _rot(180, [0, 1, 0])
     if plan.cuts is None:
         cells = {0: [s for s in hull.decompose()]}
     else:
         cells = _cut_cells(hull, plan.cuts)
     biggest = max((s.volume() for c in cells.values() for s in c), default=0.0)
-    hulls = [(k, [s for s in c if s.volume() > max(2.0, SCRAP_SHARE * biggest)]) for k, c in cells.items()]
+    hulls = [(k, [s for s in c if s.volume() > max(2.0, SCRAP_SHARE * biggest) or _cut_from(s, k, plan.cuts)]) for k, c in cells.items()]
     hulls = [(k, c) for k, c in hulls if c]
-    for n, (_, solids) in enumerate(hulls, start=1):
+    for n, (k, solids) in enumerate(hulls, start=1):
         name = "Hull" if len(hulls) == 1 else f"Hull {n} of {len(hulls)}"
+        turn = over @ bed if plan.cuts and k in plan.cuts.turned else bed
         for i, s in enumerate(sorted(solids, key=lambda s: -s.volume())):
             m, paint = _back(s, mid, labels)
-            pieces.append(Piece(name if i == 0 else f"{name} part {i + 1}", "hull", m, paint, bed, group=n))
+            piece = Piece(name if i == 0 else f"{name} part {i + 1}", "hull", m, paint, turn, group=n)
+            side = _cut_from(s, k, plan.cuts) if i else ""
+            if side == "top":                   # its flat side is the upper one
+                piece.turn = over @ turn
+            if side == "top" or side and s.volume() < SMALL_MM3:
+                piece.kind = "item"             # prints with the turrets and pins
+            pieces.append(piece)
     return pieces
+
+
+def _cut_from(s, cell: int, cuts: Cuts | None) -> str:
+    """Whether a solid lies against the cut its piece stands on ("foot") or the one at its
+    upper end ("top"), like the end of a gun that reaches past a cut. Specks and slivers
+    don't count ("")."""
+    if cuts is None or s.volume() < TIP_MM3:
+        return ""
+    along = _points(s) @ cuts.axes[:, cuts.level]
+    low, high = cuts.ends(cell)
+    ends = low is not None and along.min() < low + 0.05, high is not None and along.max() > high - 0.05
+    foot, top = ends if cuts.stands_up(cell) else ends[::-1]
+    return "" if np.ptp(along) < 1.0 else "foot" if foot else "top" if top else ""
+
+
+def _points(s) -> np.ndarray:
+    return np.asarray(s.to_mesh64().vert_properties)[:, :3]
 
 
 def _cut_cells(hull, cuts: Cuts) -> dict[int, list]:
     """The hull cut into the plan's cells: cell -> its separate solids. Small scraps with
-    no pin of their own go back to the piece across the cut."""
+    no pin of their own go back to the piece across the cut, if it doesn't stand on it."""
     out: dict[int, list] = {}
     base, rest = 0, hull
     for i, s in enumerate(cuts.slabs):
@@ -1830,6 +1944,8 @@ def _return_scraps(cells: dict[int, list], cuts: Cuts) -> None:
                 home = (stays, n) if gap < 0.01 else None
             elif not pinned and s.volume() < 3000 and len(cells) > 1:
                 home = _across(s, cell, cells, cuts)
+                if home is not None and cuts.below(home[0], _points(s)) > 0.05:
+                    home = None
             if home is None:
                 keep.append(s)
             else:
@@ -1870,28 +1986,31 @@ def _face_down(down: np.ndarray) -> np.ndarray:
 
 def lay_out(pieces: list[Piece], bed: tuple[float, float, float], tower: float, log=print) -> list[dict]:
     """Put the pieces on plates, the way they print: every hull piece on a plate of its
-    own, the items and pins together, the stand on its own. Returns plates: {"name",
-    "items": [(piece, mesh)], "tower"}; meshes are around the plate's middle, on z = 0."""
+    own, the items, pins and small loose parts together, the stand on its own. Returns plates:
+    {"name", "items": [(piece, mesh)], "tower"}; meshes are around the plate's middle, on z = 0."""
     W, D = bed[0] - 2 * BED_MARGIN, bed[1] - 2 * BED_MARGIN
     plates = []
     groups: dict[int, list[Piece]] = {}
     for p in pieces:
         if p.kind == "hull":
             groups.setdefault(p.group, []).append(p)
+    small = [(p, _turned(p)) for p in pieces if p.kind in ("item", "pin")]
     for group in groups.values():
         meshes = [_turned(p) for p in group]
+        # a loose part from higher up can end inside another one when it's put on the plate
+        low = [float((p.mesh.vertices @ p.turn[2]).min()) for p in group]
+        stays = [abs(z - low[0]) < 0.05 or _alone(m, meshes) for z, m in zip(low, meshes)]
+        small += [(p, m) for p, m, ok in zip(group, meshes, stays) if not ok]
+        group, meshes = [p for p, ok in zip(group, stays) if ok], [m for m, ok in zip(meshes, stays) if ok]
         together = trimesh.util.concatenate(meshes) if len(meshes) > 1 else meshes[0]
         rot, corner, fits = _turn_to_fit(together, W, D, tower)
         for m in meshes:
             m.apply_transform(rot)
-            if len(meshes) > 1 and _alone(m, meshes):
-                m.apply_translation([0, 0, -m.bounds[0][2]])
         if not fits:
             log(f"  {group[0].name} is bigger than the plate ({W:.0f} x {D:.0f} mm usable)")
         plates.append({"name": group[0].name, "items": list(zip(group, meshes)), "tower": corner, "fits": fits})
-    small = [(p, _turned(p)) for p in pieces if p.kind in ("item", "pin")]
     if small:
-        n = len([p for p, _ in small if p.kind == "item"])
+        n = len([p for p, _ in small if p.kind != "pin"])
         name = "Items and pins" if n and len(small) > n else "Items" if n else "Pins"
         packed = _pack(small, W, D, tower)
         for i, items in enumerate(packed, start=1):
@@ -2018,7 +2137,7 @@ def pin_pieces(plan: Plan) -> list[Piece]:
     return out
 
 
-def pin_list(plan: Plan) -> list[str]:
+def pin_list(plan: Plan, pieces: list[Piece] = []) -> list[str]:
     """What to have at hand for assembly, in words."""
     printed: dict[float, int] = {}
     filament: list[float] = []
@@ -2031,4 +2150,7 @@ def pin_list(plan: Plan) -> list[str]:
     if filament:
         out.append(f"{len(filament)} piece(s) of 1.75 mm filament, {min(filament):g} to {max(filament):g} mm long"
                    if min(filament) != max(filament) else f"{len(filament)} piece(s) of 1.75 mm filament, {filament[0]:g} mm long")
+    tips = [p for p in pieces if p.kind == "item" and p.group]
+    if tips:
+        out.append(f"glue for {len(tips)} small end(s) a cut took off")
     return out

@@ -200,7 +200,7 @@
                             <ComboBox x:Name="PrinterBox" Header="Printer" HorizontalAlignment="Stretch" SelectionChanged="Printer_Changed"
                                       ToolTipService.ToolTip="With Bambu Studio on this PC, a 3MF in pieces is a finished project for this printer: one painted piece per plate" />
                             <ComboBox x:Name="PoseBox" Grid.Column="1" Header="Print direction" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
-                                      ToolTipService.ToolTip="How the hull stands on the plate" />
+                                      ToolTipService.ToolTip="How the hull stands on the plate. A cut piece turns over when it stands better on its flat cut" />
                         </Grid>
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>

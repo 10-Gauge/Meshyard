@@ -2985,8 +2985,8 @@ def _write_pieces(plan, pieces: list, stand: list[tuple], face_paint: dict, colo
         pieces.append(split.Piece("Stand", "stand", m, face_paint.get(name), np.eye(3)))
     bed = (opts.bed_w_mm, opts.bed_d_mm, opts.bed_h_mm)
     plates = split.lay_out(pieces, bed, tower, log)
-    report = {"pieces": len({p.name for p in pieces if p.kind == "item"}) + len({p.group for p in pieces if p.kind == "hull"}),
-              "plates": [p["name"] for p in plates], "pins": split.pin_list(plan),
+    report = {"pieces": len({p.group or p.name for p in pieces if p.kind in ("hull", "item")}),
+              "plates": [p["name"] for p in plates], "pins": split.pin_list(plan, pieces),
               "kept_on": [f"{label}: {why}" for label, why in plan.kept],
               "too_big": [p["name"] for p in plates if not p["fits"]],
               "bodies": len(pieces), "colors": colors,

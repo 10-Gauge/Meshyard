@@ -383,6 +383,85 @@ def test_a_tip_the_cut_leaves_alone_stays_with_its_piece(tmp_path):
     assert [p.name for p in pieces] == ["Hull 1 of 2", "Hull 2 of 2"]      # no "part 2"
 
 
+def make_engine_ship(path, reach=-1, probes=False):
+    """A 20 m ship, Y-up with its nose along -z, that ends in two thin engines and has a pod
+    under each wing. The pods hang on the rear half and end that far past the middle (-1: 1 m
+    before it). Its probes hang on the nose and reach back to 1.5 m before the middle."""
+    s = trimesh.Scene()
+
+    def box(size, at, rgb, name):
+        m = trimesh.creation.box(size)
+        m.apply_translation(at)
+        s.add_geometry(_colored(m, rgb, f"{rgb}"), node_name=name, parent_node_name="body" if name != "body" else None)
+    red, blue, dark = (200, 30, 30), (40, 40, 200), (20, 20, 20)
+    box([4, 3, 16], [0, 0, -2], red, "body")
+    box([2, 0.5, 15], [0, -1.5, -2], blue, "belly")
+    box([12, 0.6, 3], [0, 0, 3], blue, "wings")
+    for x in (-1, 1):
+        box([0.8, 0.8, 6], [x * 1.2, 0, 7], dark, f"engine{x}")
+        box([1, 1, 4 + reach], [x * 5, -0.5, (4 - reach) / 2], red, f"pod{x}")
+        if probes:
+            box([3, 0.8, 0.8], [x * 3, 0.5, -9], blue, f"arm{x}")
+            box([0.8, 0.8, 8], [x * 4, 0.5, -5.5], blue, f"probe{x}")
+    s.export(str(path))
+    return path
+
+
+def _cut_ship(path, pose, high=180):
+    """(parts, grid, plan) of a ship 300 mm long that is cut for a printer that high."""
+    o = _opts(size_mm=300, voxel_mm=1.0, fit_printer=True, print_pose=pose, bed_w_mm=230, bed_d_mm=230, bed_h_mm=high, format="stl")
+    parts = printprep.load_parts(path, [])
+    printprep._orient_and_scale(parts, 300)
+    g = printprep.voxelize(parts, o, 0.0, QUIET)
+    plan = split.Plan(o, np.eye(3))
+    split.add_cuts(plan, g, [], 0.0, QUIET)
+    return parts, g, plan
+
+
+def _on(m, n, at) -> np.ndarray:
+    """Which triangles lie flat on a plane."""
+    return (np.abs(m.triangles @ n - at) < 1e-3).all(axis=1)
+
+
+@pytest.mark.parametrize("pose,turned", [("nose_up", {0}), ("nose_down", {1}), ("nose_up_45", {0}), ("nose_down_45", {0}), ("flat", set())])
+def test_both_halves_stand_on_the_cut(tmp_path, pose, turned):
+    parts, g, plan = _cut_ship(make_engine_ship(tmp_path / "s.glb"), pose)
+    cuts = plan.cuts
+    assert len(cuts.slabs) == 2 and cuts.turned == turned
+    plates = split.lay_out(_cut(plan, g, None), (230, 230, 180), 0.0, QUIET)
+    assert [p["name"] for p in plates] == ["Hull 1 of 2", "Hull 2 of 2"] and all(p["fits"] for p in plates)
+    for piece, m in (i for p in plates for i in p["items"] if pose != "flat"):
+        face = piece.mesh.area_faces[_on(piece.mesh, cuts.axes[:, 0], cuts.slabs[0].hi)].sum()
+        assert face > (100 if "part" in piece.name else 2000) and abs(m.bounds[0][2]) < 1e-6
+        assert m.area_faces[_on(m, np.array([0, 0, 1.0]), 0.0)].sum() > 0.999 * face
+
+
+@pytest.mark.parametrize("high,reach,probes,name,plate", [
+    (180, 1.5, False, "Hull 2 of 2 part ", "Hull 2 of 2"),
+    (120, 0, True, "Hull 2 of 3 part ", "Items and pins")])         # the middle piece stands on its other end
+def test_what_a_cut_takes_off_stands_on_its_flat_side(tmp_path, high, reach, probes, name, plate):
+    parts, g, plan = _cut_ship(make_engine_ship(tmp_path / "s.glb", reach, probes), "nose_up", high)
+    pieces = _cut(plan, g, None)
+    ends = [p for p in pieces if p.name.startswith(name)]
+    assert len(ends) == 2 and len(pieces) == len(plan.cuts.slabs) + 2
+    plates = split.lay_out(pieces + split.pin_pieces(plan), (230, 230, high), 0.0, QUIET)
+    there = {p.name: m for p, m in next(q for q in plates if q["name"] == plate)["items"]}
+    assert any("2 small end" in line for line in split.pin_list(plan, pieces)) == (plate != "Hull 2 of 2")
+    for p in ends:
+        assert there[p.name].area_faces[_on(there[p.name], np.array([0, 0, 1.0]), 0.0)].sum() > 150
+
+
+def test_a_loose_part_does_not_end_up_inside_another():
+    low, high = trimesh.creation.box([40, 40, 10]), trimesh.creation.box([20, 20, 8])
+    high.apply_translation([0, 0, 40])
+    aside = trimesh.creation.box([20, 20, 8])
+    aside.apply_translation([50, 0, 40])
+    pieces = [split.Piece(f"Hull part {i}", "hull", m, None, np.eye(3), group=1) for i, m in enumerate((low, high, aside))]
+    plates = split.lay_out(pieces, (256, 256, 256), 0.0, QUIET)
+    assert [[p.name for p, _ in plate["items"]] for plate in plates] == [["Hull part 0", "Hull part 2"], ["Hull part 1"]]
+    assert all(abs(m.bounds[0][2]) < 1e-9 for plate in plates for _, m in plate["items"])
+
+
 def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
     src = make_turret_ship(tmp_path / "s.glb")
     s = trimesh.load(src)
