@@ -73,7 +73,7 @@ def test_a_livery_moves_materials_to_other_paint_entries_and_lays_its_stencil(tm
     m = [x["pbrMetallicRoughness"] for x in doc["materials"]]
     assert n == 5
     assert m[1]["baseColorFactor"][:3] == new["secondary"]           # tertiary panels now secondary
-    assert m[2]["baseColorFactor"][:3] == new["spec"]["tertiary"]    # metallic red finish
+    assert max(abs(a - b) for a, b in zip(m[2]["baseColorFactor"], new["spec"]["tertiary"])) < 0.01   # metallic red finish
     assert m[2]["metallicFactor"] == 1.0
     assert m[3]["baseColorFactor"][:3] == [c * paints.GLASS_TINT for c in new["glass"]]  # tinted, dark pane
     assert m[4]["baseColorFactor"][:3] == new["primary"]             # gear keeps the palette swap
@@ -508,3 +508,21 @@ def test_ships_without_other_paints_get_their_default_painted(tmp_path, monkeypa
     assert name("scitem") == "painted.glb"
     found["default"] = ""
     assert name("spaceships") == "ship.glb"
+
+
+def test_a_dark_paint_shows_the_color_of_its_shine():
+    lin = lambda h: [paints._linear(int(h[i:i + 2], 16)) for i in (0, 2, 4)]  # noqa: E731
+    look = lambda tint, spec: paints._finish_color(lin(tint), lin(spec))  # noqa: E731
+    mint = look("5C5C5C", "7A9687")                          # Meteor Wikelo Sneak: gray and mint
+    shine = lin("7A9687")
+    assert all(a > b for a, b in zip(mint, shine)) and mint[1] / mint[0] < shine[1] / shine[0]    # paler, less green
+    blue = look("2F2F2F", "3F4A56")                          # Hornet Silver Bluesilver
+    assert blue[2] > 1.2 * blue[0] > 1.2 * lin("2F2F2F")[0]
+    black = look("000000", "51442C")                         # Wolf Wikelo War: a hint of bronze
+    assert black[0] > black[1] > black[2] and black[0] < 0.02
+    assert look("000000", "566375")[2] > 0.08                # RSI Blue Black Red
+    # plain paints, glossy black and bright paints under a gray gloss keep their color
+    for tint, spec in (("8C2010", "3B3B3B"), ("000000", "5A5A5A"), ("0F0F0F", "3C3C3C"), ("B28800", "989898"), ("FFFFFF", "FFFFFF")):
+        assert look(tint, spec) == lin(tint)
+    assert look("FFFFFF", "9F7D5B") == lin("9F7D5B")         # bronze over white: the bronze
+    assert max(look("5C5C5C", "FFFFFF")) == 1.0              # never brighter than white

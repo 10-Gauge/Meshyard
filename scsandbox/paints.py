@@ -28,6 +28,12 @@ PALETTE_DIR = "libs/foundry/records/tintpalettes"
 CHANNELS = ("primary", "secondary", "tertiary")
 # a paint whose spec color is this bright (linear) is a metallic finish: chrome, gold
 METAL_SPEC = 0.2
+# a tint this bright (linear) hides its shine; the darker it is, the more the two add up
+SHINE_TINT = 0.35
+# the spec color plain paint has anyway: a colored one is a finish of its own above the
+# first value (the Wolf Wikelo War, 0.08 over black, is black with a hint of bronze), a
+# gray one only gloss up to the second (paints named black go up to 0.13)
+PLAIN_SPEC = (0.065, 0.14)
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
@@ -398,6 +404,27 @@ def _metal_paint(color: list[float], spec: list[float]) -> bool:
     return colored or lum(spec) > 2.0 * lum(color)
 
 
+def _finish_color(color: list[float], spec: list[float]) -> list[float]:
+    """What a paint looks like, its tint and its shine together. Many finishes keep their
+    color in the shine: the Meteor Wikelo Sneak's silver is gray under a pale mint, the
+    blue of the RSI Blue Black Red is black under a blue. A bright tint covers its shine
+    (the Constellation Taurus stays yellow under its gray gloss), and a metallic finish
+    with a bright tint shows its spec alone."""
+    hi = max(spec)
+    dark = max(0.0, 1.0 - max(color) / SHINE_TINT)
+    if _metal_paint(color, spec):
+        out = [s + c * dark for c, s in zip(color, spec)]
+    elif hi > 0.0:
+        colored = min(1.0, (hi - min(spec)) / (0.4 * hi))
+        plain = PLAIN_SPEC[1] + (PLAIN_SPEC[0] - PLAIN_SPEC[1]) * colored
+        share = max(0.0, 1.0 - plain / hi) * dark
+        out = [c + s * share for c, s in zip(color, spec)]
+    else:
+        return list(color)
+    top = max(1.0, *out)
+    return [v / top for v in out]
+
+
 def _layer_spec(sm: dict | None) -> list[float] | None:
     """The main layer's spec color (linear rgb): what bare metal shows."""
     layers = (sm or {}).get("layer_manifest") or []
@@ -546,14 +573,14 @@ def _stencil_colors(sm: dict, pal: dict, borrowed: bool = False) -> list[list[fl
     White is what a decal color nobody set holds. A palette with three of them gets its
     paints instead, and so does one with any when the stencil is `borrowed`: the ship's
     stock camo under a paint made without it (the gear doors of the F7A Mk II's paints).
-    A paint's own stencil keeps its white. A metallic paint shows its spec color, as on
-    the panels: its own is black (the Tiburon's grey white silver)."""
+    A paint's own stencil keeps its white. A paint shows its shine, as on the panels: a
+    metallic one's tint is black (the Tiburon's grey white silver)."""
     decal = pal.get("decal") or []
     is_set = [min(c) < 1.0 for c in decal]
     if _param(sm, "StencilTintOverride", 1) >= 2 and (all(is_set) if borrowed else any(is_set)) and decal:
         return [list(c) for c in decal]
     spec = pal.get("spec") or {}
-    return [list(spec[ch] if ch in spec and _metal_paint(pal[ch], spec[ch]) else pal[ch]) for ch in CHANNELS]
+    return [_finish_color(pal[ch], spec[ch]) if ch in spec else list(pal[ch]) for ch in CHANNELS]
 
 
 def _stencil_paints(sm: dict | None) -> list[list[float]] | None:
@@ -731,11 +758,12 @@ def stencil_flecks(mask_png: Path, base: list[float], colors: list[list[float]],
 def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: bool = False) -> None:
     base = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
     alpha = base[3] if len(base) > 3 else 1.0
-    if spec and (metal or _metal_paint(color, spec)):
-        pbr["baseColorFactor"] = [*spec, alpha]   # metallic finish: its color is its spec
-        pbr["metallicFactor"] = 1.0
+    if spec and metal:
+        pbr["baseColorFactor"] = [*spec, alpha]   # bare metal: its color is its spec
     else:
-        pbr["baseColorFactor"] = [*color, alpha]
+        pbr["baseColorFactor"] = [*(_finish_color(color, spec) if spec else color), alpha]
+    if spec and (metal or _metal_paint(color, spec)):
+        pbr["metallicFactor"] = 1.0
 
 
 # a base color texture darker than this (mean linear luminance) has a dark tint baked in
