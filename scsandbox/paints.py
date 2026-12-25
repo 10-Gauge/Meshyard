@@ -535,15 +535,20 @@ def _stencil_specs(sm: dict):
     return [c1, c2 or c1], max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))
 
 
-def _stencil_colors(sm: dict, pal: dict) -> list[list[float]]:
+def _stencil_colors(sm: dict, pal: dict, borrowed: bool = False) -> list[list[float]]:
     """The colors a tint-override stencil paints in its red, green and blue areas.
     StencilTintOverride 1 takes the palette's three paints, 2 its three decal colors: the
     Meteor PYAM Exec's camo is black, olive and dark green, its tertiary paint the yellow
     of the trims. Either way they replace the material's StencilDiffuseColors, which are
-    leftovers there (the Hornet's desert camo carries three near blacks)."""
+    leftovers there (the Hornet's desert camo carries three near blacks).
+
+    White is what a decal color nobody set holds. A palette with three of them gets its
+    paints instead, and so does one with any when the stencil is `borrowed`: the ship's
+    stock camo under a paint made without it (the gear doors of the F7A Mk II's paints).
+    A paint's own stencil keeps its white."""
     decal = pal.get("decal") or []
-    # three whites are decal colors nobody set (most palettes): the paints then
-    if _param(sm, "StencilTintOverride", 1) >= 2 and any(min(c) < 1.0 for c in decal):
+    is_set = [min(c) < 1.0 for c in decal]
+    if _param(sm, "StencilTintOverride", 1) >= 2 and (all(is_set) if borrowed else any(is_set)) and decal:
         return [list(c) for c in decal]
     return [list(pal[ch]) for ch in CHANNELS]
 
@@ -807,6 +812,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         # railgun and torpedo rack) take its colors on their plain material, as the game
         # does; the rest (its hangar doors) wear the hull's livery
         sm = liv.get(sub) if liv is not None and mi not in mounted else b
+        borrowed = old is not new and (liv is None or mi in mounted)
         if sm is None:
             continue
         ch = _channel(sm)
@@ -876,7 +882,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                         pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 elif _param(sm, "StencilTintOverride", 0) > 0:
                     png, mr = stencil_palette(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
-                                              _stencil_colors(sm, new),
+                                              _stencil_colors(sm, new, borrowed),
                                               max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling), None
                     pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 else:
