@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import trimesh
 
-from . import finemesh, parallel
+from . import cutfaces, finemesh, parallel
 
 MODES = ("one", "turrets", "guns", "kit")
 # item kinds each mode takes off by itself
@@ -1357,8 +1357,9 @@ class Piece:
 def _solid(vertices, faces, ids: bool = False):
     from manifold3d import Error, Manifold, Mesh64
     kw = {}
-    if ids:
-        kw["face_id"] = np.arange(len(faces), dtype=np.uint64)
+    if ids:         # a number of its own, or what cuts it would count as part of it
+        kw = {"face_id": np.arange(len(faces), dtype=np.uint64), "run_index": np.array([0, 3 * len(faces)], np.uint64),
+              "run_original_id": np.array([Manifold.reserve_ids(1)], np.uint32)}
     m = Manifold(Mesh64(np.ascontiguousarray(vertices, np.float64), np.ascontiguousarray(faces, np.uint64), **kw))
     if m.status() != Error.NoError:
         raise ValueError(f"mesh is not closed ({m.status()})")
@@ -1390,9 +1391,9 @@ def _close(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return trimesh.Trimesh(np.asarray(mesh.vertices)[uniq % len(mesh.vertices)], inv.reshape(-1, 3), process=False)
 
 
-def _back(m, model_id: int, labels: np.ndarray | None):
-    """A cut solid as (mesh, filament per face). Cut faces take the piece's main color, so
-    they add no filament changes."""
+def _back(m, model_id: int, labels: np.ndarray | None, level: list[tuple] = []):
+    """A cut solid as (mesh, filament per face). level: the flat cuts that print level with
+    the plate, as (direction across it, how far along that it is)."""
     out = m.to_mesh64()
     mesh = trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], np.asarray(out.tri_verts, np.int64), process=False)
     if labels is None:
@@ -1402,10 +1403,9 @@ def _back(m, model_id: int, labels: np.ndarray | None):
     for a, b, i in zip(runs[:-1], runs[1:], ids):
         if i == model_id:
             paint[a:b] = labels[np.asarray(out.face_id[a:b], np.int64)]
-    area = np.bincount(paint, weights=mesh.area_faces, minlength=2)
-    area[0] = 0
-    paint[paint == 0] = int(np.argmax(area)) if area.any() else 1
-    return mesh, paint
+    for n, at in level:
+        mesh, paint = cutfaces.rim(mesh, paint, n, at)
+    return mesh, cutfaces.fill(mesh, paint)
 
 
 @dataclass
@@ -1854,7 +1854,8 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
         away.append(_place(j, inside, g.origin, g.pitch, _back(body, -1, None)[0]))
         if any(j is d for d in plan.dropped):
             continue
-        m, paint = _back(body - j.pin.hole(), mid, labels)
+        level = [(j.axis, float(j.offset))] if abs(j.axis @ j.down) > 0.99 else []
+        m, paint = _back(body - j.pin.hole(), mid, labels, level)
         pieces.append(Piece(j.item["label"], "item", m, paint, _face_down(j.down)))
     hull, mid = model_solid(meshes[0])
     if away:
@@ -1870,9 +1871,13 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
     hulls = [(k, c) for k, c in hulls if c]
     for n, (k, solids) in enumerate(hulls, start=1):
         name = "Hull" if len(hulls) == 1 else f"Hull {n} of {len(hulls)}"
-        turn = over @ bed if plan.cuts and k in plan.cuts.turned else bed
+        turn, level = bed, []
+        if plan.cuts:
+            level = [(plan.cuts.axes[:, plan.cuts.level], at) for at in plan.cuts.ends(k) if at is not None]
+            if k in plan.cuts.turned:
+                turn = over @ bed
         for i, s in enumerate(sorted(solids, key=lambda s: -s.volume())):
-            m, paint = _back(s, mid, labels)
+            m, paint = _back(s, mid, labels, level)
             piece = Piece(name if i == 0 else f"{name} part {i + 1}", "hull", m, paint, turn, group=n)
             side = _cut_from(s, k, plan.cuts) if i else ""
             if side == "top":                   # its flat side is the upper one

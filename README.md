@@ -101,7 +101,7 @@ Every piece gets a pin hole with a matching hole in the hull. Bigger joints use 
 
 **Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down.
 
-The pieces are cut after painting, so every one keeps its colors. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). It comes with supports switched on, because nearly every ship needs some. Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
+The pieces are cut after painting, so every one keeps its colors, right up to the edges of a cut. Inside those edges a cut face is all one color, which saves filament changes. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). It comes with supports switched on, because nearly every ship needs some. Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
 
 Some other options worth knowing:
 
@@ -235,7 +235,7 @@ The desktop app (`desktop/`, C# and WinUI 3) is a front end. The real work happe
 - `installs.py` finds games and works out which build each one is.
 - `catalog.py` builds the search index.
 - `models.py` exports models, and `gear.py` poses landing gear, weapons, folded wings, VTOL and flight mode.
-- `printprep.py` is the print pipeline. `split.py` cuts a print into pieces, and `bambu.py` writes Bambu Studio projects.
+- `printprep.py` is the print pipeline. `split.py` cuts a print into pieces, `cutfaces.py` paints the faces a cut leaves, and `bambu.py` writes Bambu Studio projects.
 - `characters.py` and `rig.py` build and pose figures.
 - `server.py` and `web/` are the API and the viewer.
 - `blender/` holds the sandbox add-on.

@@ -9,7 +9,7 @@ import pytest
 import trimesh
 from trimesh.visual.material import PBRMaterial
 
-from scsandbox import bambu, printprep, split
+from scsandbox import bambu, cutfaces, printprep, split
 
 QUIET = lambda *_: None  # noqa: E731
 
@@ -460,6 +460,76 @@ def test_a_loose_part_does_not_end_up_inside_another():
     plates = split.lay_out(pieces, (256, 256, 256), 0.0, QUIET)
     assert [[p.name for p, _ in plate["items"]] for plate in plates] == [["Hull part 0", "Hull part 2"], ["Hull part 1"]]
     assert all(abs(m.bounds[0][2]) < 1e-9 for plate in plates for _, m in plate["items"])
+
+
+def test_the_paint_goes_on_over_the_edge_of_a_cut(tmp_path):
+    o = _opts(size_mm=300, voxel_mm=1.0, fit_printer=True, print_pose="nose_up", bed_w_mm=230, bed_d_mm=230, bed_h_mm=180, paint_colors=3)
+    seen = []
+    keep, split.lay_out = split.lay_out, lambda *a, **k: seen.append(keep(*a, **k)) or seen[-1]
+    try:
+        rep = printprep.prepare(make_engine_ship(tmp_path / "s.glb"), tmp_path / "o", o, log=QUIET)
+    finally:
+        split.lay_out = keep
+    assert rep["watertight"]
+    for piece, m in (i for p in seen[0][:2] for i in p["items"]):
+        down = _on(m, np.array([0, 0, 1.0]), 0.0)
+        used = np.bincount(piece.paint[down], weights=m.area_faces[down])
+        assert (used > 20).sum() == 2                       # the hull's red, and blue along the belly
+        side, edge = m.face_adjacency, m.face_adjacency_edges
+        rim = down[side].sum(axis=1) == 1
+        long = np.linalg.norm(m.vertices[edge[rim, 0]] - m.vertices[edge[rim, 1]], axis=1)
+        same = piece.paint[side[rim, 0]] == piece.paint[side[rim, 1]]
+        assert long[same].sum() > 0.98 * long.sum()
+
+
+def test_a_cut_face_takes_the_color_around_it():
+    m = trimesh.creation.box([20, 20, 40]).subdivide().subdivide().subdivide()
+    paint = np.where(m.triangles_center[:, 2] > 5, 2, 3)
+    paint[0] = 1
+    solid, mid = split.model_solid(m)
+    low, high = [split._back(s, mid, paint) for s in (solid - split._cylinder([10, 0, 10], [1.0, 0, 0], -4, 1, 2.0)).split_by_plane([0, 0, 1.0], 0.0)][::-1]
+    for (mesh, colors), around in ((low, 3), (high, 3)):
+        assert set(colors[_on(mesh, np.array([0, 0, 1.0]), 0.0)]) == {around}
+    hole = np.linalg.norm(high[0].triangles_center[:, 1:] - [0, 10], axis=1) < 2.01
+    assert set(high[1][hole & (high[0].triangles_center[:, 0] < 9.9)]) == {2}
+
+
+def _with_rim(outline):
+    """A slab of that outline, painted 2 on the right and 1 on the left, before and after its
+    foot gets a rim: (mesh, its foot, mesh, paint)."""
+    from manifold3d import Manifold
+    out = Manifold.extrude(outline, 5).to_mesh64()
+    m = trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], np.asarray(out.tri_verts, np.int64), process=False)
+    foot, paint = _on(m, np.array([0, 0, 1.0]), 0.0), np.where(m.triangles_center[:, 0] > 5, 2, 1)
+    paint[foot] = 0
+    return m, foot, *cutfaces.rim(m, paint, np.array([0, 0, 1.0]), 0.0)
+
+
+@pytest.mark.parametrize("seed", range(16))
+def test_a_cut_face_of_any_outline_gets_its_rim(seed):
+    from manifold3d import CrossSection
+    rng, outline = np.random.default_rng(seed), CrossSection()
+    for k in range(60):
+        one = CrossSection.square(rng.uniform(1, 9, 2).tolist(), True) if k % 3 else CrossSection.circle(rng.uniform(0.5, 4), 40)
+        one = one.rotate(rng.uniform(0, 360)).translate(rng.uniform(-20, 20, 2).tolist())
+        outline = outline + one if rng.random() < 0.75 else outline - one
+    m, foot, new, paint = _with_rim(outline)
+    down = _on(new, np.array([0, 0, 1.0]), 0.0)
+    assert new.is_watertight and abs(new.volume - m.volume) < 1e-3 and set(paint[down]) == {0, 1, 2}
+    assert abs(new.area_faces[down].sum() - m.area_faces[foot].sum()) < 1e-3
+
+
+def test_the_rim_is_as_wide_as_the_walls():
+    from manifold3d import CrossSection
+    outline = CrossSection.square([30, 12], True) + CrossSection.circle(9, 40).translate([20, 0]) - CrossSection.circle(2, 24) \
+        - CrossSection.square([0.7, 6], True).translate([-12, 0]) + CrossSection.square([8, 0.9]).translate([-22, 1])
+    m, foot, new, paint = _with_rim(outline)
+    down = _on(new, np.array([0, 0, 1.0]), 0.0)
+    around = foot[m.face_adjacency].sum(axis=1) == 1
+    a, b = m.vertices[m.face_adjacency_edges[around]].transpose(1, 0, 2)
+    p, t = new.triangles_center[down], np.linspace(0, 1, 200)[:, None, None]
+    far = np.sqrt(((a + (b - a) * t).reshape(-1, 3)[:, None] - p) ** 2 @ [1, 1, 1]).min(axis=0)
+    assert far[paint[down] == 0].min() > 0.75 and far[paint[down] > 0].max() < 1.25
 
 
 def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
