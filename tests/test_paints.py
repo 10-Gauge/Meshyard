@@ -314,6 +314,10 @@ def test_a_tint_override_camo_takes_the_palettes_decal_colors(tmp_path):
     assert paints._stencil_colors(one, pal) == [pal[c] for c in paints.CHANNELS]
     unset = {**pal, "decal": [lin(255, 255, 255)] * 3}                            # the Hornet Simoom's
     assert paints._stencil_colors(two, unset) == [pal[c] for c in paints.CHANNELS]
+    partly = {**pal, "decal": [lin(48, 48, 48), lin(255, 255, 255), lin(49, 49, 49)]}
+    assert paints._stencil_colors(two, partly) == partly["decal"]                  # its own stencil
+    assert paints._stencil_colors(two, partly, borrowed=True) == [pal[c] for c in paints.CHANNELS]
+    assert paints._stencil_colors(two, pal, borrowed=True) == pal["decal"]
     _rgb_mask(tmp_path / "camo.png")
 
     def spots(base, colors):
