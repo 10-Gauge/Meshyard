@@ -436,6 +436,13 @@ def test_both_halves_stand_on_the_cut(tmp_path, pose, turned):
         assert m.area_faces[_on(m, np.array([0, 0, 1.0]), 0.0)].sum() > 0.999 * face
 
 
+def test_a_cut_moves_a_little_to_leave_a_pod_whole(tmp_path):
+    for reach, moved in ((0.0, (0, 4)), (0.6, (9, 15)), (4.0, (0, 4))):         # not for a pod that is cut in two anyway
+        parts, g, plan = _cut_ship(make_engine_ship(tmp_path / "s.glb", reach), "nose_up")
+        assert moved[0] <= abs(plan.cuts.slabs[0].hi) <= moved[1]
+        assert len(_cut(plan, g, None)) == (4 if reach > 1 else 2)
+
+
 @pytest.mark.parametrize("high,reach,probes,name,plate", [
     (180, 1.5, False, "Hull 2 of 2 part ", "Hull 2 of 2"),
     (120, 0, True, "Hull 2 of 3 part ", "Items and pins")])         # the middle piece stands on its other end

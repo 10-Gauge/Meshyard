@@ -1104,6 +1104,8 @@ def plan_cuts(g, opts, axes: np.ndarray, keep_out: list, tower: float, log=print
         j = int(back[j])
         marks.append(j)
     marks = marks[::-1]
+    if opts.print_pose != "flat":           # the pieces stand on these cuts
+        marks = _past_tips(g, A[:, 0], edges, marks, count, cost)
     slabs = []
     for i, j in zip(marks[:-1], marks[1:]):
         w, h = schemes[pick[i, j - 1]]
@@ -1115,6 +1117,92 @@ def plan_cuts(g, opts, axes: np.ndarray, keep_out: list, tower: float, log=print
         return None
     log(f"  cutting the hull into {pieces} pieces to fit {opts.bed_w_mm:g} x {opts.bed_d_mm:g} x {opts.bed_h_mm:g} mm")
     return Cuts(A, slabs, axes @ turn.T @ np.array([0, 0, 1.0]))
+
+
+SHIFT = 0.05                # how far a cut moves along the ship for a small part's sake, as a share of the length
+TIP_REACH = 25.0            # what goes on for more than this many mm is no tip but a part of its own
+
+
+def _past_tips(g, along: np.ndarray, edges: np.ndarray, marks: list[int], count: np.ndarray, cost: np.ndarray) -> list[int]:
+    """Move each cut to the nearest place where it takes no tip off anything, like the end
+    of a gun that reaches just past it. A piece can't stand flat on its cut with somebody
+    else's tip on it, so that would come out as a loose part. count: the pieces from one
+    edge to another (0: they don't fit), cost: what a cut costs at each edge."""
+    most = int(SHIFT * (len(edges) - 1))
+    marks = list(marks)
+    for m in range(1, len(marks) - 1):
+        before, now, after = marks[m - 1:m + 2]
+        places = [k for k in range(max(before + 1, now - most), min(after, now + most + 1))
+                  if cost[k] <= cost[now] + 1 and 0 < count[before, k - 1] <= count[before, now - 1]
+                  and 0 < count[k, after - 1] <= count[now, after - 1]]
+        tips = _tips(g, along, edges[places], edges[before], edges[after])
+        marks[m] = min(zip(tips, places), key=lambda t: (t[0], abs(t[1] - now), abs(2 * t[1] - before - after)))[1]
+    return marks
+
+
+def _tips(g, along: np.ndarray, places: np.ndarray, lo: float, hi: float) -> list[int]:
+    """How many tips a cut across the grid would take off at each of these places. lo, hi:
+    where the next cuts are."""
+    from scipy import ndimage
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    lo, hi = max(lo, places[0] - TIP_REACH), min(hi, places[-1] + TIP_REACH)
+    solid, where, size = _between(g, along, lo, hi)
+    # The parts between one place and the next, and which of them touch. Slices that aren't
+    # next to each other can be told apart in one go.
+    piece = np.searchsorted(places, where).astype(np.int8)
+    label, n = np.zeros(solid.shape, np.int32), 0
+    for odd in (0, 1):
+        some, k = ndimage.label(solid & (piece % 2 == odd))
+        label += np.where(some > 0, some + n, 0).astype(np.int32)
+        n += k
+    if not n:
+        return [0] * len(places)
+    ids = np.arange(1, n + 1)
+    first, last = ndimage.minimum(where, label, ids), ndimage.maximum(where, label, ids)
+    piece, cells = ndimage.maximum(piece, label, ids).astype(int), np.bincount(label.ravel(), minlength=n + 1)[1:]
+    links = []
+    for ax in range(3):
+        a, b = np.moveaxis(label, ax, 0)[:-1].ravel(), np.moveaxis(label, ax, 0)[1:].ravel()
+        on = (a > 0) & (b > 0) & (a != b)
+        links.append(np.unique(np.stack([a[on], b[on]], axis=1), axis=0) - 1)
+    links = np.concatenate(links)
+    out = []
+    for k, at in enumerate(places):
+        same = (piece[links[:, 0]] <= k) == (piece[links[:, 1]] <= k)       # not across the cut
+        a, b = links[same].T
+        parts, of = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)
+        found = 0
+        for side, near, far, end in ((piece <= k, at - last, at - first, at - lo), (piece > k, first - at, last - at, hi - at)):
+            close, deep, big = np.full(parts, np.inf), np.zeros(parts), np.zeros(parts)
+            np.minimum.at(close, of[side], near[side])
+            np.maximum.at(deep, of[side], far[side])
+            np.add.at(big, of[side], cells[side])
+            tip = (close < 1.5 * size) & (deep > 0.4 * size) & (deep < end - 1.5 * size) & (big * size ** 3 > 2)
+            tip[np.argmax(big)] = False
+            found += int(tip.sum())
+        out.append(found)
+    return out
+
+
+def _between(g, along: np.ndarray, lo: float, hi: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """The part of the grid between two places along a direction, in cells of about 0.8 mm:
+    (which are filled, how far along each one is, their size)."""
+    ends = [np.sort((g.origin[i] + np.array([0, g.shape[i]]) * g.pitch) * along[i]) for i in range(3)]
+    box = []
+    for i in range(3):          # no more of each axis than can be in there
+        line = (g.origin[i] + (np.arange(g.shape[i]) + 0.5) * g.pitch) * along[i]
+        rest = sum(ends[j] for j in range(3) if j != i)
+        on = np.nonzero((line + rest[1] >= lo) & (line + rest[0] <= hi))[0]
+        box.append(slice(on[0], on[-1] + 1) if len(on) else slice(0, 0))
+    v = g.v[tuple(box)]
+    q = max(1, round(0.8 / g.pitch), math.ceil((v.size / 2e7) ** (1 / 3)))
+    v = np.pad(v, [(0, -n % q) for n in v.shape])
+    n = [k // q for k in v.shape]
+    solid = v.reshape(n[0], q, n[1], q, n[2], q).any(axis=(1, 3, 5))
+    x, y, z = [((g.origin[i] + (box[i].start + (np.arange(n[i]) + 0.5) * q) * g.pitch) * along[i]).astype(np.float32) for i in range(3)]
+    where = x[:, None, None] + y[None, :, None] + z[None, None, :]
+    return solid & (where > lo) & (where < hi), where, g.pitch * q
 
 
 def _reach(pts: np.ndarray) -> np.ndarray:
