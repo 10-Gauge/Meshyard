@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import math
 import re
@@ -537,6 +538,21 @@ def test_the_rim_is_as_wide_as_the_walls():
     p, t = new.triangles_center[down], np.linspace(0, 1, 200)[:, None, None]
     far = np.sqrt(((a + (b - a) * t).reshape(-1, 3)[:, None] - p) ** 2 @ [1, 1, 1]).min(axis=0)
     assert far[paint[down] == 0].min() > 0.75 and far[paint[down] > 0].max() < 1.25
+
+
+@pytest.mark.parametrize("shape,posts,colors", [("round", 1, 1), ("round", 2, 4), ("rect", 1, 4), ("rect", 2, 1)])
+def test_the_stand_of_a_big_print_fits_the_plate(tmp_path, shape, posts, colors):
+    parts = printprep.load_parts(make_engine_ship(tmp_path / "s.glb"), [])
+    printprep._orient_and_scale(parts, 700)
+    o = _opts(size_mm=700, voxel_mm=4.0, fit_printer=True, stand="peg", stand_shape=shape, stand_posts=posts, stand_text="BIG SHIP", paint_colors=colors)
+    g = printprep.voxelize(parts, o, 0.0, QUIET)
+    for opts, fits in ((o, True), (dataclasses.replace(o, fit_printer=False), False)):
+        spec = printprep.plan_stand(g, opts, QUIET)
+        assert len(printprep.all_posts(spec)) == posts
+        m = printprep.make_stand_mesh(spec, 40, True)
+        paint = (m.metadata["stand_parts"] == 2) * 1 + 1 if colors > 1 else None
+        plate, = split.lay_out([split.Piece("Stand", "stand", m, paint, np.eye(3))], (256, 256, 256), 65.0 if colors > 1 else 0.0, QUIET)
+        assert plate["fits"] == fits
 
 
 def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):

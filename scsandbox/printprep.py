@@ -2077,6 +2077,15 @@ def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
     return [(s.x, s.y, s.top_z, s.mouth_z)] + [tuple(p) for p in s.posts]
 
 
+def _base_room(opts: PrintOptions) -> tuple[float, float]:
+    """How big the base of a stand can get by itself: no bigger than the plate, when the print
+    is laid out for a printer. Lettering in its own color needs the prime tower next to it."""
+    if opts.stand != "peg" or body_tag(opts) != "pieces":
+        return math.inf, math.inf
+    tower = bambu.TOWER_MM if opts.stand_shape == "rect" and opts.paint_colors > 1 else 0.0
+    return opts.bed_w_mm - 2 * split.BED_MARGIN - 1.0, opts.bed_d_mm - 2 * split.BED_MARGIN - 1.0 - tower
+
+
 def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     """Pick where the post meets the model: under the center of mass (moved by the
     stand_forward_mm / stand_side_mm offsets), where the model is thick enough to take the
@@ -2153,9 +2162,11 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
 
     xs_occ = np.nonzero(any_z.any(axis=1))[0]
     length = (xs_occ[-1] - xs_occ[0] + 1) * g.pitch if len(xs_occ) else 0.0
+    room = _base_room(opts)
     if opts.stand_posts >= 2 and length > 8 * post_r and not opts.figure:
         # fore and aft of the balance point (as moved), each its own pick
-        half = int(round(0.22 * length / g.pitch))
+        most = (room[0] if opts.stand_shape == "rect" else min(room)) / 2 - post_r - 12.0
+        half = int(round(min(0.22 * length, max(most, 2 * post_r)) / g.pitch))
         cells = [pick(int(np.clip(cx + k * half, 0, g.shape[0] - 1)), cy, max(2, rad // 2)) for k in (-1, 1)]
     else:
         cells = [pick(cx, cy, rad)]
@@ -2172,13 +2183,13 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     x, y, top_z, mouth_z = found[0]
     lo = g.origin
     hi = g.origin + np.array(g.shape) * g.pitch
-    base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, 150.0))
+    base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
     spec = StandSpec(x, y, top_z, post_r, peg_r, peg_depth, base_r, mouth_z=mouth_z,
                      posts=[list(p) for p in found[1:]])
     spread = max(p[0] for p in found) - min(p[0] for p in found)
     if opts.stand_shape == "rect":
         _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
-                   opts.stand_base_w_mm, opts.stand_base_d_mm, spread, nozzle_mm=opts.nozzle_mm)
+                   opts.stand_base_w_mm, opts.stand_base_d_mm, spread, nozzle_mm=opts.nozzle_mm, room=room)
     else:
         spec.base_r = max(spec.base_r, spread / 2 + post_r + 10.0)
         if opts.stand_base_w_mm > 0:
@@ -2199,19 +2210,20 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
 
 def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
                text2: str = "", logo: str = "", base_w: float = 0.0, base_d: float = 0.0,
-               spread: float = 0.0, nozzle_mm: float = 0.4) -> None:
-    """Rectangular plinth about half the model's footprint. With a plate (text, a second
-    line and/or a logo), its front edge is bevelled back at PLATE_ANGLE and the plate
-    stands out of that sloped face, so it reads when you look at the stand from the
-    front. The post stays behind the bevel.
+               spread: float = 0.0, nozzle_mm: float = 0.4,
+               room: tuple[float, float] = (math.inf, math.inf)) -> None:
+    """Rectangular plinth about half the model's footprint, but no bigger than the room for
+    it. With a plate (text, a second line and/or a logo), its front edge is bevelled back at
+    PLATE_ANGLE and the plate stands out of that sloped face, so it reads when you look at
+    the stand from the front. The post stays behind the bevel.
 
     The plate scales with the model, but never below what the nozzle prints: every
     letter stroke is at least min_stroke wide and the logo at least _logo_min_size, so a
     small ship gets a taller face (and a wider base if the text needs it) rather than
     lettering too fine to print."""
     s.shape = "rect"
-    s.base_w = float(np.clip(0.55 * model_w, 50.0, 400.0))
-    s.base_d = float(np.clip(0.4 * model_d, 35.0, 300.0))
+    s.base_w = float(np.clip(0.55 * model_w, 50.0, min(400.0, room[0])))
+    s.base_d = float(np.clip(0.4 * model_d, 35.0, min(300.0, room[1])))
     if base_w > 0:
         s.base_w = float(base_w)
     if base_d > 0:

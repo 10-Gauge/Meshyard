@@ -2112,7 +2112,11 @@ def lay_out(pieces: list[Piece], bed: tuple[float, float, float], tower: float, 
     for p in pieces:
         if p.kind == "stand":
             m = _turned(p)
-            rot, corner, fits = _turn_to_fit(m, W, D, tower)
+            if p.paint is None or len(np.unique(p.paint)) < 2:      # one color needs no prime tower
+                rot, _, fits = _turn_to_fit(m, W, D, 0.0)
+                corner = _corner(W, D, tower, 1, 1)
+            else:
+                rot, corner, fits = _turn_to_fit(m, W, D, tower)
             m.apply_transform(rot)
             plates.append({"name": "Stand", "items": [(p, m)], "tower": corner, "fits": fits})
     return plates
