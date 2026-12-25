@@ -541,8 +541,10 @@ def _stencil_colors(sm: dict, pal: dict) -> list[list[float]]:
     Meteor PYAM Exec's camo is black, olive and dark green, its tertiary paint the yellow
     of the trims. Either way they replace the material's StencilDiffuseColors, which are
     leftovers there (the Hornet's desert camo carries three near blacks)."""
-    if _param(sm, "StencilTintOverride", 1) >= 2 and pal.get("decal"):
-        return [list(c) for c in pal["decal"]]
+    decal = pal.get("decal") or []
+    # three whites are decal colors nobody set (most palettes): the paints then
+    if _param(sm, "StencilTintOverride", 1) >= 2 and any(min(c) < 1.0 for c in decal):
+        return [list(c) for c in decal]
     return [list(pal[ch]) for ch in CHANNELS]
 
 
