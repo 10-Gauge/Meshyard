@@ -33,6 +33,7 @@ STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
 LIVERY_VERSION = 33   # bump to repaint cached painted models
 DEFAULT = "default"
+VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
 
@@ -950,12 +951,13 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
 
 def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint: str, log=print) -> Path:
     """The model file in a paint (cached beside it). The default paint goes through the
-    same rebuild on ships that have paints (the export leaves bare metal panels black:
-    the Railen); anything else, or a failure there, keeps the file itself."""
+    same rebuild on ships and vehicles, also those without other paints (the export
+    shows bare metal panels black and no camo: the Railen, the Wikelo Apollo), and on
+    anything else that has paints; the rest, or a failure there, keeps the file itself."""
     rec = _record_json(install, asset)
     default, paints = _palettes_in(rec or {})
     if not paint or paint == DEFAULT:
-        if not paints or not default:
+        if not default or not (paints or asset.get("category") in VEHICLES):
             return glb
         try:
             ensure_palettes(install, settings, log)
