@@ -2179,7 +2179,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         top_z, mouth_z = mouth(i, j)
         found.append((g.origin[0] + (i + 0.5) * g.pitch, g.origin[1] + (j + 0.5) * g.pitch, top_z, mouth_z))
     # the first post is the one the base hangs from (the lowest underside: the shortest post)
-    found.sort(key=lambda p: -p[2])
+    found.sort(key=lambda p: p[2])
     x, y, top_z, mouth_z = found[0]
     lo = g.origin
     hi = g.origin + np.array(g.shape) * g.pitch

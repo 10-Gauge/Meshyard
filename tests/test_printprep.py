@@ -805,6 +805,17 @@ def test_two_posts_go_fore_and_aft_and_the_base_spans_them():
     assert x0 < xs[0] - s.post_r and x1 > xs[1] + s.post_r   # both stand on the base
 
 
+def test_two_posts_reach_a_high_tail_and_a_deep_nose():
+    g = printprep.Grid([0, 0, 0], [200, 40, 80], 0.5, pad=2)
+    g.v[20:200, 20:60, 110:150] = True
+    g.v[200:380, 20:60, 30:150] = True      # goes 40 mm further down than the tail, more than the stand is high
+    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg", stand_posts=2), log=lambda *_: None)
+    nose, tail = printprep.all_posts(s)
+    assert nose[0] > tail[0] and tail[2] - nose[2] > 35
+    stand = printprep.make_stand_mesh(s, 30, True)
+    assert stand.is_watertight and stand.extents[2] > 30 + 35
+
+
 def test_base_size_override_and_balance_check():
     g = _long_ship_grid()
     big = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg", stand_shape="rect",
