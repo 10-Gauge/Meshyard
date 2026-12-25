@@ -31,7 +31,7 @@ METAL_SPEC = 0.2
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 32   # bump to repaint cached painted models
+LIVERY_VERSION = 33   # bump to repaint cached painted models
 DEFAULT = "default"
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
@@ -741,6 +741,28 @@ def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: b
 DARK_TEXTURE = 0.2
 
 
+def _dark_by_itself(sm: dict | None, root: Path | None, cache: dict) -> bool:
+    """Whether a submaterial's own color map is dark before any tint: engine pipes, trims
+    and the structure behind the panels. The export multiplies the tint into the map, so a
+    light panel with a dark tint looks just as dark there; only the map itself can tell."""
+    import numpy as np
+    from PIL import Image
+    layer = ((sm or {}).get("layer_manifest") or [{}])[0]
+    rel = next((t["export_path"] for t in layer.get("texture_slots") or []
+                if t.get("role") == "base_color" and t.get("export_path")), None) or _texture(sm, "base_color", "TexSlot1")
+    if root is None or not rel:
+        return False
+    if rel not in cache:
+        try:
+            a = np.asarray(Image.open(root / rel).convert("RGB"), float) / 255.0
+        except (OSError, ValueError):
+            cache[rel] = False
+        else:
+            lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+            cache[rel] = float((lin @ np.array([0.2126, 0.7152, 0.0722])).mean()) < DARK_TEXTURE
+    return cache[rel]
+
+
 def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> bytes:
     """Point pbr at a neutral copy of its base color texture when that texture is dark
     (the panel detail kept, brightness lifted to about 0.85): the paint color then shows."""
@@ -790,6 +812,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
     prefix = f"{stem.lower()}_mtl_" if stem else None
     changed = 0
     neutral: dict = {}   # texture index -> its neutral copy
+    dark: dict = {}      # color map -> whether it is dark by itself
     drawn: dict[bytes, int] = {}   # stencil image -> its texture index
     worn: dict[int, int] = {}      # material wearing a pattern -> its uv set
     mounted = _split_mounted_materials(doc, prefix, own_paint or set()) if prefix and liv is not None else set()
@@ -820,9 +843,14 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         ch = _channel(sm)
         touched = False
         metal = models.bare_metal_color(sm) if ch is None else None
+        spec = metal or (_layer_spec(sm) if ch is None and _bare_metal(sm) else None)
+        if spec and not metal and min(spec) > 0.99:
+            spec = None     # plain white is a filler: the layer's color is in its map
+        # no paint color and a map that is dark by itself: that is its color
+        keep = ch is None and not spec and _dark_by_itself(b or sm, root, dark)
         if metal:
             pbr.pop("baseColorTexture", None)   # its diffuse map, which metal doesn't show
-        elif ch in CHANNELS or ch != "glass" and m.get("alphaMode") != "BLEND":
+        elif not keep and (ch in CHANNELS or ch != "glass" and m.get("alphaMode") != "BLEND"):
             # (dirt and other see-through layers no paint colors keep theirs)
             # the export bakes the panel's default tint into its texture: a dark one would
             # keep the panel dark whatever the paint, so swap in a neutral copy
@@ -843,18 +871,16 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             pbr["baseColorFactor"] = [*(c * GLASS_TINT for c in new["glass"]), cur[3] if len(cur) > 3 else 1.0]
             pbr["roughnessFactor"] = min(float(pbr.get("roughnessFactor", 1.0)), 0.1)
             touched = True
-        elif metal or _bare_metal(sm):
+        elif spec:
             # bare metal with no palette entry: its own spec color, as metal (its layer's
             # tint is often near black and would turn the engines black)
-            spec = metal or _layer_spec(sm)
-            if spec:
-                _set_paint(pbr, spec, spec, True)
-                touched = True
+            _set_paint(pbr, spec, spec, True)
+            touched = True
         else:
             # no palette entry: the main layer's own tint (a livery may recolor the panel
             # this way; the export sometimes takes a wear layer's palette color instead)
             tint = _layer_tint(sm)
-            if tint:
+            if tint and (not keep or ex.get("palette_tint") or tint != _layer_tint(b)):
                 cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
                 pbr["baseColorFactor"] = [*tint, cur[3] if len(cur) > 3 else 1.0]
                 pbr["metallicFactor"] = 0.0

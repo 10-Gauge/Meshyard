@@ -457,3 +457,36 @@ def test_a_see_through_layer_stays_see_through():
     at = view.get("byteOffset", 0)
     out = np.asarray(Image.open(io.BytesIO(bin_[at:at + view["byteLength"]])))
     assert out.shape[2] == 4 and (out[:16, :, 3] == 255).all() and (out[16:, :, 3] == 0).all()
+
+
+def test_dark_trims_keep_their_color_and_dark_tinted_panels_are_still_lifted(tmp_path):
+    """The Ironclad's deck trims, a dark map under a filler white spec, came out white."""
+    import numpy as np
+    from PIL import Image
+    ramp = np.tile(np.linspace(0, 1, 32)[None, :, None], (32, 1, 3))
+    Image.fromarray((ramp * 60).astype("uint8")).save(tmp_path / "trim.png")
+    Image.fromarray((200 + ramp * 55).astype("uint8")).save(tmp_path / "panel.png")
+
+    def sub(png, tint, **snap):
+        return {"layer_manifest": [{"layer_snapshot": {"diffuse": [1, 1, 1], **snap},
+                                    "authored_attributes": [{"name": "PaletteTint", "value": "0"},
+                                                            {"name": "TintColor", "value": tint}],
+                                    "texture_slots": [{"role": "base_color", "export_path": png}]}]}
+    base = {"Trim": sub("trim.png", "0.7,0.7,0.7", metallic=1.0, specular=[1, 1, 1]),
+            "Iron": sub("trim.png", "1,1,1", metallic=1.0, specular=[0.4, 0.4, 0.4]),
+            "Panel": sub("panel.png", "0.04,0.04,0.04", metallic=0.0, specular=[0.04] * 3)}
+    pal = _pal([124, 134, 112], [70, 74, 64], [161, 135, 83])
+
+    def painted(liv=None):
+        doc, bin_ = _png_doc(ramp * 60)       # what the export baked: dark for all three
+        doc["materials"] = [{"name": f"Ship_mtl_{n}", "extras": {"source_name": n}, "pbrMetallicRoughness": {
+            "baseColorFactor": [0.25, 0.25, 0.25, 1], "metallicFactor": 1.0, "baseColorTexture": {"index": 0}}} for n in base]
+        paints.repaint(doc, bin_, pal, pal, ("Ship", base, liv), tmp_path)
+        return [(m["pbrMetallicRoughness"]["baseColorFactor"][0], m["pbrMetallicRoughness"]["baseColorTexture"]["index"])
+                for m in doc["materials"]]
+    trim, iron, panel = painted()
+    assert trim == (0.25, 0)                                  # as exported
+    assert iron[0] == 0.4 and iron[1] != 0                    # a metal with a color of its own
+    assert panel[0] == 0.04 and panel[1] != 0                 # dark by its tint, not by its map
+    trim = painted({**base, "Trim": sub("trim.png", "0.3,0.3,0.3", metallic=1.0, specular=[1, 1, 1])})[0]
+    assert trim == (0.3, 0)                                   # a paint's own tint still counts
