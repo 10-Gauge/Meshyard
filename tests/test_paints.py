@@ -490,3 +490,21 @@ def test_dark_trims_keep_their_color_and_dark_tinted_panels_are_still_lifted(tmp
     assert panel[0] == 0.04 and panel[1] != 0                 # dark by its tint, not by its map
     trim = painted({**base, "Trim": sub("trim.png", "0.3,0.3,0.3", metallic=1.0, specular=[1, 1, 1])})[0]
     assert trim == (0.3, 0)                                   # a paint's own tint still counts
+
+
+def test_ships_without_other_paints_get_their_default_painted(tmp_path, monkeypatch):
+    """The Wikelo Apollo Triage has a palette and a camo but no paints to pick."""
+    found = {"paints": {}, "default": "red.json"}
+    monkeypatch.setattr(paints, "_record_json", lambda inst, asset: {})
+    monkeypatch.setattr(paints, "_palettes_in", lambda rec: (found["default"], found["paints"]))
+    monkeypatch.setattr(paints, "ensure_palettes", lambda *a: tmp_path)
+    monkeypatch.setattr(paints, "palette_lin", lambda inst, rel: {"primary": [1, 0, 0]})
+    monkeypatch.setattr(paints, "_repainted", lambda *a: tmp_path / "painted.glb")
+    glb = tmp_path / "ship.glb"
+    name = lambda category: paints.painted_glb(None, {}, {"record": "X", "category": category}, glb, "").name  # noqa: E731
+    assert name("spaceships") == name("groundvehicles") == "painted.glb"
+    assert name("scitem") == name("props") == name("characters") == "ship.glb"      # guns, props, armor
+    found["paints"] = {"Paint_X": "blue.json"}
+    assert name("scitem") == "painted.glb"
+    found["default"] = ""
+    assert name("spaceships") == "ship.glb"
