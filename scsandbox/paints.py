@@ -394,6 +394,17 @@ def _bare_metal(sm: dict | None) -> bool:
         return False
 
 
+def _filler_metal(sm: dict | None) -> bool:
+    """Whether a metallic main layer is a blank: plain white in both diffuse and spec, for
+    its map or its paint to fill in (the Ironclad's trims, every panel of the Idris)."""
+    snap = (((sm or {}).get("layer_manifest") or [{}])[0].get("layer_snapshot") or {})
+    try:
+        both = [float(v) for k in ("diffuse", "specular") for v in snap[k][:3]]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return _bare_metal(sm) and len(both) == 6 and min(both) > 0.99
+
+
 def _metal_paint(color: list[float], spec: list[float]) -> bool:
     """A metallic finish: a bright spec that is colored (gold, bronze, red metal) or far
     brighter than the paint under it (chrome over dark). A white paint with a white spec
@@ -888,10 +899,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         touched = False
         metal = models.bare_metal_color(sm) if ch is None else None
         spec = metal or (_layer_spec(sm) if ch is None and _bare_metal(sm) else None)
-        if spec and not metal and min(spec) > 0.99:
-            spec = None     # plain white is a filler: the layer's color is in its map
         # no paint color and a map that is dark by itself: that is its color
-        keep = ch is None and not spec and _dark_by_itself(b or sm, root, dark)
+        keep = ch is None and (not spec or not metal and _filler_metal(sm)) and _dark_by_itself(b or sm, root, dark)
+        if keep or not metal and _filler_metal(sm) and min(_layer_tint(sm) or [1.0]) < 0.99:
+            spec = None     # its color is in its map or its tint, the white is a blank
         if metal:
             pbr.pop("baseColorTexture", None)   # its diffuse map, which metal doesn't show
         elif not keep and (ch in CHANNELS or ch != "glass" and m.get("alphaMode") != "BLEND"):
@@ -903,8 +914,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             # the panel's own tint scales its palette color: the Sharktooth's "Mid" panels
             # are its beige at 0.58, darker than its "Light" ones
             k = _palette_layer_tint(sm)
-            _set_paint(pbr, [c * t for c, t in zip(new[ch], k)], new["spec"][ch], _bare_metal(sm))
-            if not _bare_metal(sm) and not _metal_paint(pbr["baseColorFactor"], new["spec"][ch]) \
+            bare = _bare_metal(sm) and not _filler_metal(sm)
+            _set_paint(pbr, [c * t for c, t in zip(new[ch], k)], new["spec"][ch], bare)
+            if not bare and not _metal_paint(pbr["baseColorFactor"], new["spec"][ch]) \
                     and "metallicRoughnessTexture" not in pbr:
                 pbr["metallicFactor"] = 0.0   # StarBreaker 0.4 marks plain paint as metal
             touched = True

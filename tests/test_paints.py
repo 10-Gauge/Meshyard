@@ -113,6 +113,17 @@ def test_bare_metal_panels_show_the_paints_spec_color():
     assert m[1]["baseColorFactor"][:3] == new["secondary"] and m[1]["metallicFactor"] == 0.0     # painted plastic
 
 
+def test_a_blank_metal_layer_takes_the_paint_not_its_plain_shine():
+    """The Hermes's yellow trim and the Idris's panels: metallic, but white all over."""
+    pal = _pal([60, 90, 110], [70, 74, 64], [182, 144, 49])
+    panel = _sub("tertiary")
+    panel["layer_manifest"] = [{"layer_snapshot": {"metallic": 1.0, "diffuse": [1, 1, 1], "specular": [1, 1, 1]}}]
+    doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {}}]}
+    paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": panel}, None))
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    assert pbr["baseColorFactor"][:3] == pal["tertiary"] and pbr["metallicFactor"] == 0.0
+
+
 def test_metal_paint_needs_a_colored_or_much_brighter_spec():
     assert paints._metal_paint([0.02] * 3, [0.39, 0.003, 0.01])      # red metal
     assert paints._metal_paint([0.01] * 3, [0.6, 0.6, 0.6])           # chrome over black
