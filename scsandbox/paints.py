@@ -545,12 +545,14 @@ def _stencil_colors(sm: dict, pal: dict, borrowed: bool = False) -> list[list[fl
     White is what a decal color nobody set holds. A palette with three of them gets its
     paints instead, and so does one with any when the stencil is `borrowed`: the ship's
     stock camo under a paint made without it (the gear doors of the F7A Mk II's paints).
-    A paint's own stencil keeps its white."""
+    A paint's own stencil keeps its white. A metallic paint shows its spec color, as on
+    the panels: its own is black (the Tiburon's grey white silver)."""
     decal = pal.get("decal") or []
     is_set = [min(c) < 1.0 for c in decal]
     if _param(sm, "StencilTintOverride", 1) >= 2 and (all(is_set) if borrowed else any(is_set)) and decal:
         return [list(c) for c in decal]
-    return [list(pal[ch]) for ch in CHANNELS]
+    spec = pal.get("spec") or {}
+    return [list(spec[ch] if ch in spec and _metal_paint(pal[ch], spec[ch]) else pal[ch]) for ch in CHANNELS]
 
 
 def _stencil_paints(sm: dict | None) -> list[list[float]] | None:
