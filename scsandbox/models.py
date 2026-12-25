@@ -38,9 +38,9 @@ VARIANTS = {
 FILE_TAG = {"print": "print-g",     # exported with material names
             "full": "full-g",
             "preview": "preview-h",  # LOD 1, eighth-size textures, no lights
-            "details": "details-a"}
+            "details": "details-b"}  # -b: with the average colors of the textures
 OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e", "full-f"),
-            "preview": ("preview-d", "preview-e", "preview-f", "preview-g")}
+            "preview": ("preview-d", "preview-e", "preview-f", "preview-g"), "details": ("details-a",)}
 # Past this the viewer model is exported again without its interior, which is over half of
 # a big ship's file (the Polaris: 475 MB with it, 181 MB without).
 PREVIEW_MAX_BYTES = 250 * 2**20
@@ -117,14 +117,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 fix_metal_color(out, log)
             return out
         errors = []
-        # this model's files under the old tags (with their paints and poses) are stale now
-        stem = _safe(asset["record"])
-        for old in models_dir(install).glob(f"{stem}.*"):
-            if old.name[len(stem) + 1:].split(".")[0] in OLD_TAGS.get(variant, ()):
-                try:
-                    old.unlink()
-                except OSError:
-                    pass  # open in the viewer; it goes next time
+        _drop_old(install, asset, variant)
         if asset["kind"] == "entity":
             command, lod = VARIANTS[variant]
             record = _record(install, asset)
@@ -183,6 +176,17 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
         raise tools.ToolError(f"Could not build a model for {asset['record']}:\n" + "\n---\n".join(errors[-3:]))
 
 
+def _drop_old(install: Install, asset: dict, variant: str) -> None:
+    """Remove a model's files under old tags (with their paints and poses): they are stale."""
+    stem = _safe(asset["record"])
+    for old in models_dir(install).glob(f"{stem}.*"):
+        if old.name[len(stem) + 1:].split(".")[0] in OLD_TAGS.get(variant, ()):
+            try:
+                old.unlink()
+            except OSError:
+                pass  # open in the viewer; it goes next time
+
+
 def _with_details(install: Install, settings: dict, asset: dict, out: Path, log=print) -> Path:
     """The print model with the decal sheets its panel details come from (see relief.py).
     Those are only in a textured export, which is thrown away once they are copied."""
@@ -193,6 +197,7 @@ def _with_details(install: Install, settings: dict, asset: dict, out: Path, log=
     with _lock(str(out)):
         if out.exists() and out.stat().st_size > 0 and out.stat().st_mtime >= plain.stat().st_mtime:
             return out
+        _drop_old(install, asset, "details")
         log("exporting the decal layer for the panel details")
         textured = out.with_name(out.name + ".tmp.glb")
         part = out.with_name(out.name + ".part")
@@ -210,6 +215,7 @@ def _with_details(install: Install, settings: dict, asset: dict, out: Path, log=
             shutil.copyfile(plain, part)
             n = relief.add_sheets(part, source, log)
             log(f"{n} decal sheet(s) with panel details" if n else "this model has no decals with height maps")
+            add_texture_tones(part, source, log)
             replace_file(part, out)
             return out
         except (tools.ToolError, OSError, ValueError, KeyError) as e:
@@ -672,6 +678,144 @@ def fix_metal_color(glb: Path, log=print) -> int:
     if fixed:
         log(f"gave {fixed} bare metal material(s) their own color")
     return fixed
+
+
+# A material's own color, for the prints: the average of its texture where each mesh shows it
+# ({mesh name: linear rgb}, "" all of them). One sheet of trims has light and dark ones.
+TONE = "texture_tone"
+TONE_SAMPLES = 20_000       # spots looked at per part
+# A grille prints closed, so its color is that of its bars: the lightest LIT of what shows.
+# The rest is the shade in and around its holes.
+LIT = 0.25
+
+
+def _plain_white(mat: dict) -> bool:
+    f = (mat.get("pbrMetallicRoughness") or {}).get("baseColorFactor") or [1.0, 1.0, 1.0]
+    return min(f[:3]) > 0.99
+
+
+def true_colors(glb: Path) -> dict[str, dict[str, list[float]]]:
+    """{material: {mesh: linear rgb, "": the others}} for a print of a model, where the base color isn't what the
+    game shows. A layered material that is bare metal has the tint of its layer there: on
+    metal that only scales the spec color (the Colossus's fin frames came out white, brighter
+    than its white hull). And a textured one is plain white, see add_texture_tones."""
+    out: dict[str, dict[str, list[float]]] = {}
+
+    def look(doc) -> bool:
+        for m in doc.get("materials", []):
+            ex, pbr = m.get("extras") or {}, m.get("pbrMetallicRoughness") or {}
+            name, white = m.get("name") or "", _plain_white(m)
+            if (str(ex.get("shader") or "").lower() == "layerblend_v2" and not ex.get("palette_tint")
+                    and pbr.get("metallicFactor") != 1.0 and "baseColorTexture" not in pbr):
+                spec = bare_metal_color(ex.get("semantic"))     # (metallic: has its own color already)
+                if spec is not None:
+                    tint = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0]
+                    out[name] = {"": [float(s) * float(t) for s, t in zip(spec, tint)]}
+                    continue
+            if white and ex.get(TONE):
+                out[name] = ex[TONE]
+        return False    # nothing to change
+    _edit_glb_json(Path(glb), look)
+    return out
+
+
+def color_on(colors: dict[str, list[float]] | None, part: str) -> list[float] | None:
+    """The color of true_colors for a part, which a loader names after its mesh, with a number
+    behind it where the mesh has several materials."""
+    if not colors:
+        return None
+    return colors.get(part) or colors.get(re.sub(r"_\d+$", "", part)) or colors.get("")
+
+
+def add_texture_tones(glb: Path, textured: Path, log=print) -> int:
+    """Note on the plain white materials of `glb` what color their texture shows on the model,
+    measured on `textured`, the same model exported with its textures. Prints used a neutral
+    grey for all of them. What glows with its own texture, as many trims do, is as much
+    lighter. Returns the materials noted."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    doc, bin_, version = _read_glb(Path(glb))
+    src, src_bin, _ = _read_glb(Path(textured))
+    here = {m.get("name"): m for m in doc.get("materials", []) if _plain_white(m)}
+    wanted = {i: m for i, m in enumerate(src.get("materials", []))
+              if m.get("name") in here and m.get("alphaMode") != "BLEND" and _plain_white(m)
+              and "baseColorTexture" in (m.get("pbrMetallicRoughness") or {})
+              and bare_metal_color((m.get("extras") or {}).get("semantic")) is None}
+
+    def pixels(ref: dict, mode: str, size=None):
+        view = src["bufferViews"][src["images"][src["textures"][ref["index"]]["source"]]["bufferView"]]
+        o = view.get("byteOffset", 0)
+        img = Image.open(io.BytesIO(bytes(src_bin[o:o + view["byteLength"]]))).convert(mode)
+        return np.asarray(img if size is None or img.size == size else img.resize(size), float) / 255.0
+
+    def linear(a):
+        return np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+
+    def shown(m: dict):
+        """(H x W x 3 linear colors, H x W whether it is there)"""
+        img = pixels(m["pbrMetallicRoughness"]["baseColorTexture"], "RGBA")
+        # a paint layer scales its texture, which the export leaves out (carbon fiber came white)
+        layers = ((m.get("extras") or {}).get("semantic") or {}).get("layer_manifest") or [{}]
+        scale = (layers[0].get("layer_snapshot") or {}).get("diffuse") or [1.0, 1.0, 1.0]
+        color, there = linear(img[..., :3]) * [float(v) for v in scale[:3]], np.ones(img.shape[:2], bool)
+        if m.get("alphaMode") == "MASK":
+            there = img[..., 3] >= float(m.get("alphaCutoff", 0.5))
+        glow = [float(v) for v in m.get("emissiveFactor") or (0.0, 0.0, 0.0)]
+        if max(glow) > 0 and "emissiveTexture" in m:
+            color = color + linear(pixels(m["emissiveTexture"], "RGB", img.shape[1::-1])) * glow
+        return np.clip(color, 0.0, 1.0), there
+
+    maps: dict[int, tuple] = {}
+    seen: dict[int, dict[str, list]] = {}
+    rng = np.random.default_rng(0)
+    for mesh in src.get("meshes", []):
+        for p in mesh.get("primitives", []):
+            mi, at = p.get("material"), p.get("attributes") or {}
+            if mi not in wanted or "TEXCOORD_0" not in at or p.get("mode", 4) != 4:
+                continue
+            try:
+                if mi not in maps:
+                    maps[mi] = shown(wanted[mi])
+                pos = np.asarray(_accessor(src, src_bin, at["POSITION"]), float)
+                uv = np.asarray(_accessor(src, src_bin, at["TEXCOORD_0"]), float)
+                f = (np.asarray(_accessor(src, src_bin, p["indices"])).reshape(-1, 3).astype(np.int64)
+                     if "indices" in p else np.arange(len(pos)).reshape(-1, 3))
+            except (KeyError, IndexError, OSError, ValueError):
+                continue
+            t = pos[f]
+            area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+            if not area.sum() > 0:
+                continue
+            color, there = maps[mi]
+            pick = rng.choice(len(f), TONE_SAMPLES, p=area / area.sum())
+            spot = (uv[f[pick]] * rng.dirichlet([1.0, 1.0, 1.0], TONE_SAMPLES)[..., None]).sum(axis=1) % 1.0
+            h, w = there.shape
+            y, x = np.minimum((spot[:, 1] * h).astype(int), h - 1), np.minimum((spot[:, 0] * w).astype(int), w - 1)
+            ok = there[y, x]
+            if ok.any():
+                seen.setdefault(mi, {}).setdefault(mesh.get("name") or "", []).append((area.sum() * ok.mean(), color[y[ok], x[ok]]))
+
+    def average(found: list, grille: bool) -> list[float]:
+        c = np.concatenate([c for _, c in found])
+        weight = np.concatenate([np.full(len(c), a / len(c)) for a, c in found])
+        if grille:
+            order = np.argsort(-c.mean(axis=1), kind="stable")
+            c, weight = c[order], weight[order]
+            n = int(np.searchsorted(np.cumsum(weight), LIT * weight.sum())) + 1
+            c, weight = c[:n], weight[:n]
+        return [round(float(v), 4) for v in np.average(c, axis=0, weights=weight)]
+
+    for mi, found in seen.items():
+        m, grille = wanted[mi], wanted[mi].get("alphaMode") == "MASK"
+        tones = {name: average(some, grille) for name, some in found.items() if name}
+        tones[""] = average([x for some in found.values() for x in some], grille)
+        here[m.get("name")].setdefault("extras", {})[TONE] = tones
+    if seen:
+        _write_glb(Path(glb), doc, bin_, version)
+        log(f"{len(seen)} textured material(s) with their own color")
+    return len(seen)
 
 
 def drop_empty_meshes(glb: Path, log=print) -> int:

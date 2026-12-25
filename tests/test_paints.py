@@ -1,4 +1,9 @@
-from scsandbox import models, paints
+import io
+
+import numpy as np
+from PIL import Image
+
+from scsandbox import models, paints, printprep
 
 
 def _node(tags, palette, sub=()):
@@ -570,3 +575,68 @@ def test_only_a_colorful_gradient_makes_a_sheen(tmp_path):
         paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": sm}, None), tmp_path)
         return "KHR_materials_iridescence" in doc["materials"][0].get("extensions", {})
     assert sheen("bright") and not sheen("dull")
+
+
+def _layered(color, **ex):
+    return {"extras": {"shader": "LayerBlend_V2", "semantic": _metal(specular=[0.5] * 3), **ex},
+            "pbrMetallicRoughness": {"baseColorFactor": [*color, 1], "metallicFactor": 0.0}}
+
+
+def test_layered_metal_prints_in_its_spec_color_not_its_tint(tmp_path):
+    glb = tmp_path / "bomb.glb"
+    mats = {"frame": _layered([0.7] * 3), "painted": _layered([0.7] * 3, palette_tint=1), "worn": _layered([0.5] * 3),
+            "paint": {**_layered([0.6] * 3), "extras": {"shader": "LayerBlend_V2", "semantic": _metal(diffuse=[0.8] * 3)}}}
+    mats["worn"]["pbrMetallicRoughness"]["metallicFactor"] = 1.0     # has its own color already
+    models._write_glb(glb, {"asset": {"version": "2.0"}, "materials": [{"name": n, **m} for n, m in mats.items()]}, b"")
+    assert models.true_colors(glb) == {"frame": {"": [0.35] * 3}}
+
+
+def _trim_file(path, texture=None, **mat):
+    """Two parts with one material each, on the left and right half of the same texture."""
+    doc, bin_ = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}], "nodes": [], "meshes": []}, b""
+    pbr = {"baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0.0}
+    if texture is not None:
+        buf = io.BytesIO()
+        Image.fromarray(texture, "RGBA").save(buf, "PNG")
+        bin_, ti = paints._add_texture(doc, bin_, buf.getvalue())
+        pbr["baseColorTexture"] = {"index": ti}
+        if "emissiveFactor" in mat:
+            mat["emissiveTexture"] = {"index": ti}
+    for k, name in enumerate(("fin", "vent")):
+        uv = np.array([[0, 0], [0.5, 0], [0.5, 1], [0, 1]], np.float32) * [0.999, 0.999] + [k / 2, 0]
+        pos = np.array([[0, 0, k], [1, 0, k], [1, 1, k], [0, 1, k]], np.float32)
+        at = {}
+        for key, a in (("POSITION", pos), ("TEXCOORD_0", uv.astype(np.float32))):
+            bin_, at[key] = paints._add_array(doc, bin_, a, False)
+        if texture is None:
+            del at["TEXCOORD_0"]
+        bin_, ix = paints._add_array(doc, bin_, np.array([0, 1, 2, 0, 2, 3], np.uint32), False, indices=True)
+        doc["meshes"].append({"name": name, "primitives": [{"attributes": at, "indices": ix, "material": 0}]})
+        doc["nodes"].append({"name": name, "mesh": k})
+    doc["materials"] = [{"name": "trim", "pbrMetallicRoughness": pbr, **mat}]
+    models._write_glb(path, doc, bin_)
+    return path
+
+
+def test_textured_parts_print_in_the_color_their_texture_shows_there(tmp_path):
+    img = np.zeros((64, 64, 4), np.uint8)
+    img[:, :32], img[:, 32:] = (200, 40, 40, 255), (30, 30, 30, 255)
+    glb, textured = _trim_file(tmp_path / "print.glb"), _trim_file(tmp_path / "textured.glb", img)
+    rgb = lambda: {n: m.metadata["rgb"] for n, m in printprep.load_parts(glb, [])}  # noqa: E731
+    assert rgb() == {"fin": printprep.NEUTRAL_RGB, "vent": printprep.NEUTRAL_RGB}
+    assert models.add_texture_tones(glb, textured, lambda *_: None) == 1
+    for name, want in (("fin", (200, 40, 40)), ("vent", (30, 30, 30))):
+        assert np.abs(np.subtract(rgb()[name], want)).max() <= 2
+
+
+def test_a_grille_prints_in_the_color_of_its_bars(tmp_path):
+    """Dark and light by turns with holes between: the holes don't count, nor does the shade."""
+    img = np.zeros((64, 64, 4), np.uint8)
+    img[::4], img[1::4], img[2::4] = (130, 130, 130, 255), (40, 40, 40, 255), (40, 40, 40, 255)
+    img[3::4] = (255, 0, 255, 0)
+    mask = {"alphaMode": "MASK", "alphaCutoff": 0.35}
+    for glow, want in (({}, 130), ({"emissiveFactor": [1, 1, 1]}, 180)):    # lit by its own texture: twice the light
+        glb = _trim_file(tmp_path / "print.glb", **mask)
+        models.add_texture_tones(glb, _trim_file(tmp_path / "textured.glb", img, **mask, **glow), lambda *_: None)
+        for _, m in printprep.load_parts(glb, []):
+            assert m.metadata["grille"] and np.abs(np.subtract(m.metadata["rgb"], want)).max() <= 3

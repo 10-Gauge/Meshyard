@@ -50,7 +50,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import bambu, finemesh, hoses, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
+from . import bambu, finemesh, hoses, models, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
 from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
@@ -212,7 +212,7 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
                 and not GLOW.search(p)]
     glow_nodes = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if GLOW.search(p)]
     painted = paints.painted_materials(glb)
-    see_through = _see_through_materials(Path(glb))
+    see_through, looks = _see_through_materials(Path(glb)), models.true_colors(Path(glb))
     parts = []
     for node in scene.graph.nodes_geometry:
         try:
@@ -237,8 +237,9 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
         if glowing and _is_flat(m):
             continue  # a light sheet; solid glowing trim (nozzle rims) stays
         m.apply_transform(transform)
-        m.metadata["rgb"] = _part_color(geom, mat)  # for painted 3MF exports
+        m.metadata["rgb"] = _part_color(geom, mat, models.color_on(looks.get(mat), geom_name))  # for painted 3MF exports
         m.metadata["material"] = mat
+        m.metadata["grille"] = getattr(getattr(geom.visual, "material", None), "alphaMode", None) == "MASK"
         m.metadata["kind"] = (panellines.GLASS if is_glass(mat, see_through)
                               else panellines.PAINTED if mat in painted or not mat else panellines.BARE)
         pattern = patterns.of_part(geom)
@@ -292,10 +293,11 @@ HIDDEN_SURFACE = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damag
 HIDDEN_GLASS = re.compile(r"(?i)internal|internals|interior|(^|[_\s])dmg|damage")
 
 
-def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
+def _part_color(geom, mat_name: str, look=None) -> tuple[int, int, int]:
     """A part's paint color in sRGB 0-255: its material's base color (stored linear by
-    glTF). Plain white is a textured material whose color is in its texture: neutral grey,
-    or the average of a camo Meshyard painted (what a pattern too fine to print shows)."""
+    glTF). Plain white is a textured material whose color is in its texture: the average of
+    a camo Meshyard painted (what a pattern too fine to print shows), or neutral grey if
+    nothing tells. look: the color from models.true_colors, where the base color isn't it."""
     mat = getattr(geom.visual, "material", None)
     f = getattr(mat, "baseColorFactor", None)
     if f is None:
@@ -306,6 +308,8 @@ def _part_color(geom, mat_name: str) -> tuple[int, int, int]:
     tone = (getattr(getattr(mat, "baseColorTexture", None), "info", None) or {}).get(paints.PATTERN_TONE)
     if tone:
         lin = lin * [float(v) for v in tone.split()]   # a camo: its average
+    elif look is not None:
+        lin = np.asarray(look, float)
     elif np.all(lin > 0.99) and "white" not in mat_name.lower():
         return NEUTRAL_RGB
     srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
@@ -1273,8 +1277,9 @@ def measure(glb: Path, exclude: list[str]) -> dict:
 
 
 def model_variant(opts: PrintOptions) -> str:
-    """The export of a model to print: with its decal sheets when their details are wanted."""
-    return "details" if opts.panel_details and opts.mode == "solid" else "print"
+    """The export of a model to print: with its decal sheets when their details are wanted, and
+    with the colors of its textures when it is painted."""
+    return "details" if opts.panel_details and opts.mode == "solid" or opts.paint_colors > 0 else "print"
 
 
 def file_tag(opts: PrintOptions) -> str:
@@ -2705,7 +2710,9 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
             lines = LINE_DEPTH * width, FLAT_LINE_DEPTH * width
             if resin:
                 depth, flat, lines = max(RESIN_LINE_DEPTH * width, RESIN_LINE_DEPTH_MM), 0.0, None
-            kind = np.array([m.metadata.get("kind", panellines.PAINTED) for _, m in parts])[part]
+            kind = [m.metadata.get("kind", panellines.PAINTED) for _, m in parts]
+            kind = np.array([panellines.GRILLE if k == panellines.BARE and m.metadata.get("grille") else k
+                             for k, (_, m) in zip(kind, parts)])[part]
             drawn = relief.details(*old, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat, lines, kind, model)
         thick, held = g.base.at(v)
         data = np.stack([thick, held.astype(float)], axis=1)
