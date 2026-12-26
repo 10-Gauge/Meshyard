@@ -25,8 +25,15 @@ NAMES = {
     "MISC": "MISC", "MRAI": "Mirai", "ORIG": "Origin Jumpworks", "RSI": "Roberts Space Industries",
     "TMBL": "Tumbril", "VNCL": "Vanduul", "XNAA": "Aopoa",
 }
-# logo stencils outside the Branding folder
-EXTRA = {"TMBL": "Data/Textures/vehicles/emblems/manufacturer/TMBL_logo_stencil.dds"}
+# makers whose Branding folder has no company logo (Crusader's only has a ship's name)
+EXTRA = {
+    "CRUS": "Data/Objects/buildingsets/human/brand/crusader/logo/crusader_logo_large_b_diff.dds",
+    "CNOU": "Data/Objects/buildingsets/human/brand/consolodated_outland/textures/logo/cnou_logo_atlas_a_stencil.dds",
+    "ESPR": "Data/Objects/buildingsets/human/brand/esperia/textures/logo/espr_logo_atlas_a_stencil.dds",
+    "TMBL": "Data/Textures/vehicles/emblems/manufacturer/TMBL_logo_stencil.dds",
+    "XNAA": "Data/Textures/vehicles/emblems/manufacturer/XANN_emblem_decal_stencil.dds",
+    "BANU": "Data/UI/SharedAssets/ManufacturerLogos/Banu_256.dds",
+}
 
 
 def _dir(install: Install) -> Path:
@@ -54,7 +61,7 @@ def available(install: Install, settings: dict) -> dict[str, str]:
     """Manufacturer code -> logo stencil path in Data.p4k (listed once per build)."""
     cache = _dir(install) / "catalog.json"
     if cache.exists():
-        return json.loads(cache.read_text(encoding="utf-8"))
+        return _with_extra(json.loads(cache.read_text(encoding="utf-8")))
     out = tools.run(settings, "list_files", install, filter="Data/Textures/Branding/**/*.dds")
     best: dict[str, tuple[int, str]] = {}
     for line in out.splitlines():
@@ -67,10 +74,13 @@ def available(install: Install, settings: dict) -> dict[str, str]:
         if r is not None and (code not in best or r < best[code][0]):
             best[code] = (r, path)
     found = {code: path for code, (_, path) in sorted(best.items())}
-    for code, path in EXTRA.items():
-        found.setdefault(code, path)
     cache.write_text(json.dumps(found, indent=1), encoding="utf-8")
-    return found
+    return _with_extra(found)
+
+
+def _with_extra(found: dict[str, str]) -> dict[str, str]:
+    """Added after the cache is read, so a list saved by an older version gets them too."""
+    return dict(sorted({**EXTRA, **found}.items()))
 
 
 def choices(install: Install, settings: dict) -> list[dict]:
@@ -88,14 +98,25 @@ def mask_for(install: Install, settings: dict, code: str) -> Path | None:
     if out.exists():
         return out
     raw = _dir(install) / f"{code}_raw.png"
-    tools.run(settings, "decode_dds", install, input=path.replace("/", "\\"), out=str(raw))
+    try:
+        tools.run(settings, "decode_dds", install, input=path.replace("/", "\\"), out=str(raw))
+    except tools.ToolError:
+        return None  # a game update moved the file: a plate without a logo beats no print
     from PIL import Image
-    img = np.asarray(Image.open(raw).convert("RGB")).max(axis=2)
-    cut = symbol(img > 96)
+    cut = symbol(ink(np.asarray(Image.open(raw).convert("RGBA"))) > 96)
     if cut is None:
         return None
     Image.fromarray((cut * 255).astype(np.uint8)).save(out)
     return out
+
+
+def ink(rgba: np.ndarray) -> np.ndarray:
+    """How much of the logo is at each pixel, 0..255. Stencils draw it in the color channels
+    and leave alpha flat (some all zero); pictures cut it out with alpha, over any color."""
+    img, alpha = rgba[..., :3].max(axis=2), rgba[..., 3]
+    if alpha.min() == alpha.max():
+        return img
+    return (img.astype(np.uint16) * alpha // 255).astype(np.uint8)
 
 
 def symbol(mask: np.ndarray) -> np.ndarray | None:

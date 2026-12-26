@@ -327,6 +327,40 @@ def test_logo_symbol_is_cut_above_the_wordmark():
     assert cut.shape == (55, 60) and cut.all()
 
 
+def test_makers_without_a_branding_logo_still_get_one(tmp_path, monkeypatch):
+    """Crusader's Branding folder only has a ship's name; its logo is elsewhere, also when
+    an older version saved the logo list. A picture's logo is cut out by its alpha."""
+    from PIL import Image
+
+    from scsandbox import catalog, logos
+    monkeypatch.setattr(catalog, "build_dir", lambda install: tmp_path)
+    (tmp_path / "logos").mkdir()
+    (tmp_path / "logos" / "catalog.json").write_text('{"AEGS": "Data/Textures/Branding/AEGS/a.dds"}')
+    flat_white = np.full((100, 100, 4), 255, np.uint8)
+    flat_white[..., 3] = 0
+    flat_white[20:70, 30:80, 3] = 255
+
+    def decode(settings, command, install, input, out):
+        assert "crusader" in input
+        Image.fromarray(flat_white).save(out)
+    monkeypatch.setattr(logos.tools, "run", decode)
+    assert {"AEGS", "CRUS", "ESPR", "XNAA"} <= {c["code"] for c in logos.choices(None, {})}
+    cut = np.asarray(Image.open(logos.mask_for(None, {}, "CRUS")))
+    assert cut.shape == (50, 50) and (cut == 255).all()
+
+    flat_white[..., :3] = 0          # a stencil: the logo in the colors, alpha empty
+    flat_white[10:40, 10:40, 1] = 200
+    flat_white[..., 3] = 0
+    assert (logos.ink(flat_white) > 96).sum() == 900
+
+
+def test_maker_code_of_a_record():
+    from scsandbox import catalog
+    assert catalog.maker_code("CRUS_Starfighter_Inferno") == "CRUS"
+    assert catalog.maker_code("RSI_Constellation_Andromeda") == "RSI"
+    assert catalog.maker_code("bed_bunk") == "" and catalog.maker_code("Door") == ""
+
+
 def test_socket_is_full_depth_on_a_tilted_model(tmp_path, monkeypatch):
     """A tilted display angle puts the socket into a sloped underside. Its depth used to
     be measured from the lowest point of the mouth, so at 45 degrees the far side was

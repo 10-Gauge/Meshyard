@@ -128,6 +128,12 @@ def humanize(record: str) -> str:
     return " ".join(p if p.isupper() else p.capitalize() for p in parts if p)
 
 
+def maker_code(record: str) -> str:
+    """The manufacturer code a record name starts with (AEGS_Gladius): four letters, or RSI."""
+    code = record.split("_", 1)[0].upper() if "_" in record else ""
+    return code if len(code) == 4 or code == "RSI" else ""
+
+
 def parse_record(path: Path, records_root: Path, loc: dict[str, str]) -> dict | None:
     try:
         doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
@@ -170,16 +176,13 @@ def parse_record(path: Path, records_root: Path, loc: dict[str, str]) -> dict | 
     if not name:
         name = _base_item_name(record, loc)
 
-    manufacturer = record.split("_", 1)[0].upper() if "_" in record else ""
-    if len(manufacturer) != 4:
-        manufacturer = ""
     return {
         "kind": "entity",
         "record": record,
         "name": name or humanize(record),
         "category": category,
         "subcategory": subcategory,
-        "manufacturer": manufacturer,
+        "manufacturer": maker_code(record),
         "description": desc.replace("\\n", "\n")[:2000],
         "record_path": rel,
         "geometry": json.dumps(geometry),

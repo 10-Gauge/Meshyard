@@ -229,7 +229,8 @@ class App:
         def getter(variant, log):
             glb = loadout.loadout_glb(inst, self.settings, asset, shaped(variant, log), variant, picks, log)
             return paints.painted_glb(inst, self.settings, asset, glb, paint, log)
-        return asset["name"], getter, False, asset.get("manufacturer") or ""
+        # from the record: indexes made before RSI's three letters were allowed have none for it
+        return asset["name"], getter, False, asset.get("manufacturer") or catalog.maker_code(asset["record"])
 
     def _mount_kinds(self, inst, b: dict) -> dict:
         """What the ship's records say is on each mount, so only real turrets come off as turrets."""
