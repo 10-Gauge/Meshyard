@@ -63,10 +63,14 @@ try:
     gear_end = {}       # "fragment:i:clip" -> mode that puts the gear down
     shut_end = {}       # "fragment:i:clip" -> mode that ends its action closed/retracted
     gear_clips = set()  # clips the game uses for the landing gear
+    item_root = {}      # a mounted item's own clip -> the name of that item's root part
     try:
         with open(os.path.join(os.path.dirname(bpy.data.filepath), "scene.json"), encoding="utf-8") as f:
             listed = (json.load(f).get("root_entity") or {}).get("animations") or []
         for a in listed:
+            if str(a.get("name") or "").startswith("item_") and a.get("sources"):
+                path = str(a["sources"][0].get("skeleton_path") or "")
+                item_root[a["name"]] = os.path.splitext(path.replace("\\", "/").rsplit("/", 1)[-1])[0]
             frags = [fr for fr in a.get("fragments") or []]
             kinds = [re.sub(r"[^a-z]", "", (fr.get("fragment") or "").lower()) for fr in frags]
             # door, ramp and canopy clips listed only here play by name too (the Railen's
@@ -353,7 +357,11 @@ try:
         if parts and not (parts & taken):
             po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
             taken |= parts
-            result["clips"].append({"name": n, "mode": mode, "objects": len(parts)})
+            clip = {"name": n, "mode": mode, "objects": len(parts)}
+            root_part = item_root.get(re.sub(r"^fragment:\d+:", "", n))
+            if kind == "closed" and root_part:
+                clip.update(root=root_part, parts=sorted(parts))  # see gear.keep_mounts
+            result["clips"].append(clip)
     if kind == "landed" and result.get("gear_down"):
         # Gear down on a ship exported gear up: the ship's own clip (the Stingray's wing
         # fold) and the gear items' extend clip overlap, but both end gear down. Lay the

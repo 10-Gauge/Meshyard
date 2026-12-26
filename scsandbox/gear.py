@@ -34,7 +34,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 22
+POSE_VERSION = 23
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -63,6 +63,42 @@ def shut_covers(objects: dict) -> dict:
     their posed place."""
     return {n: o for n, o in objects.items()
             if not (COVER.search(n) or COVER.search(str((o or {}).get("source") or "")))}
+
+
+def keep_mounts(result: dict) -> dict:
+    """The moved parts of a closed-doors pose with every item left on its mount.
+
+    A door, lift or fuel port is an item mounted on the ship, and its "door_close" clip can
+    also carry a place for the item's own root, which isn't how this ship mounts it: the
+    Centaurus's top fuel port stood upright on the hull, the M80's cargo lift tilted out of
+    its frame. Whatever move the root makes is taken back out of all the item's parts, so
+    only what the doors do relative to their item is left. Parts that then haven't moved
+    are dropped."""
+    objects = dict(result.get("objects") or {})
+    for clip in result.get("clips") or []:
+        root = str(clip.get("root") or "").lower()
+        parts = [n for n in clip.get("parts") or [] if n in objects]
+        if not root:
+            continue
+        # the root's own object, or Blender's "<part>_<n>_<root>" stand-in for it
+        named = [(n, re.sub(r"[._]\d{3}$", "", n).lower()) for n in parts]
+        roots = [n for n, low in named if low == root or low.endswith("_" + root)]
+        if not roots:
+            continue
+        mounts = []
+        for n in roots:
+            bind, posed = np.array(objects[n]["bind"], float), np.array(objects[n]["posed"], float)
+            mounts.append((bind[:3, 3], bind @ np.linalg.inv(posed)))
+        for n in parts:
+            bind, posed = np.array(objects[n]["bind"], float), np.array(objects[n]["posed"], float)
+            # the same item can be mounted more than once: go by the nearest one
+            _, back = min(mounts, key=lambda m: np.linalg.norm(m[0] - bind[:3, 3]))
+            fixed = back @ posed
+            if np.allclose(fixed, bind, atol=1e-3):
+                del objects[n]
+            else:
+                objects[n] = {**objects[n], "posed": fixed.tolist()}
+    return objects
 
 
 class NoPose(Exception):
@@ -136,6 +172,10 @@ def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str
         kept = shut_covers(result["objects"])
         result["covers_kept_shut"] = sorted(set(result["objects"]) - set(kept))
         result["objects"] = kept
+    if kind == "closed" and result.get("objects"):
+        result["objects"] = keep_mounts(result)
+        for clip in result.get("clips", []):
+            clip.pop("parts", None)
     data = {"version": POSE_VERSION, "clips": result.get("clips", []), "blender": result}
     if not result.get("objects"):
         data["reason"] = (f"this ship has no {what} animation" if not result.get("clips")

@@ -303,3 +303,47 @@ def test_gear_parts_on_bones_dont_stretch_when_the_gear_goes_up(tmp_path):
     assert abs(np.array(nd["LG_Piston"]["matrix"]).reshape(4, 4).T[1, 3]) < 1e-6   # folded up 1 m
     assert nd["Flap"]["skin"] == 1
     assert "JOINTS_0" in doc["meshes"][nd["Flap"]["mesh"]]["primitives"][0]["attributes"]
+
+
+def _port(place, tilt, clip="item_1__door_close", name="fuelport_top", door=None):
+    """A fuel port's root and door: at rest at `place`, and after its door clip, which
+    turns the whole port by `tilt` and moves the door by `door` on the port."""
+    T = trimesh.transformations
+    root = T.translation_matrix(place)
+    lid = root @ T.translation_matrix([0, 1, 0])
+    turned = root @ tilt @ np.linalg.inv(root)
+    objects = {f"lid_0_{name}": {"bind": root.tolist(), "posed": (turned @ root).tolist(), "source": ""},
+               "lid": {"bind": lid.tolist(), "posed": (turned @ lid @ (np.eye(4) if door is None else door)).tolist(), "source": ""}}
+    return {"objects": objects, "clips": [{"name": clip, "mode": "snap_last", "root": name, "parts": sorted(objects)}]}
+
+
+def test_closing_doors_leaves_the_item_on_its_mount():
+    T = trimesh.transformations
+    upright = T.rotation_matrix(np.radians(90), [1, 0, 0])
+    # the Centaurus's top fuel port: the clip only stands the whole port up, so nothing moves
+    assert gear.keep_mounts(_port([0, 28, 3], upright)) == {}
+    # a door that really closes still closes, on a port that stays put
+    shut = T.rotation_matrix(np.radians(-70), [1, 0, 0])
+    kept = gear.keep_mounts(_port([0, 28, 3], upright, door=shut))
+    assert list(kept) == ["lid"]
+    assert np.allclose(kept["lid"]["posed"], T.translation_matrix([0, 29, 3]) @ shut)
+
+
+def test_closing_doors_keeps_moves_of_items_whose_root_stays():
+    T = trimesh.transformations
+    pose = _port([0, 0, 0], np.eye(4), door=T.translation_matrix([0, 0, 2]))
+    del pose["objects"]["lid_0_fuelport_top"]     # only parts that moved are listed
+    assert gear.keep_mounts(pose) == pose["objects"]
+    # the ship's own door clips have no item root and are left alone
+    pose = _port([0, 0, 0], T.rotation_matrix(0.5, [1, 0, 0]))
+    del pose["clips"][0]["root"]
+    assert gear.keep_mounts(pose) == pose["objects"]
+
+
+def test_closing_doors_of_the_same_item_mounted_twice():
+    T = trimesh.transformations
+    a = _port([-5, 0, 0], T.rotation_matrix(0.3, [1, 0, 0]))
+    b = _port([5, 0, 0], T.rotation_matrix(-0.8, [0, 0, 1]))
+    objects = {**a["objects"], **{f"{n}.001": o for n, o in b["objects"].items()}}
+    clip = {**a["clips"][0], "parts": sorted(objects)}
+    assert gear.keep_mounts({"objects": objects, "clips": [clip]}) == {}
