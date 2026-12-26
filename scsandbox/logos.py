@@ -25,14 +25,20 @@ NAMES = {
     "MISC": "MISC", "MRAI": "Mirai", "ORIG": "Origin Jumpworks", "RSI": "Roberts Space Industries",
     "TMBL": "Tumbril", "VNCL": "Vanduul", "XNAA": "Aopoa",
 }
-# makers whose Branding folder has no company logo (Crusader's only has a ship's name)
+# Logos outside the Branding folder, best first, used before the ones in it: some makers
+# have none there (Crusader's only has a ship's name), and RSI's smears its thin stripes.
+_BRAND = "Data/Objects/buildingsets/human/brand/"
+_EMBLEMS = "Data/Textures/vehicles/emblems/manufacturer/"
+_ADVERTS = "Data/UI/Textures/Adverts/F_Ad_IAE2953_A/"
+_UI = "Data/UI/SharedAssets/ManufacturerLogos/"
 EXTRA = {
-    "CRUS": "Data/Objects/buildingsets/human/brand/crusader/logo/crusader_logo_large_b_diff.dds",
-    "CNOU": "Data/Objects/buildingsets/human/brand/consolodated_outland/textures/logo/cnou_logo_atlas_a_stencil.dds",
-    "ESPR": "Data/Objects/buildingsets/human/brand/esperia/textures/logo/espr_logo_atlas_a_stencil.dds",
-    "TMBL": "Data/Textures/vehicles/emblems/manufacturer/TMBL_logo_stencil.dds",
-    "XNAA": "Data/Textures/vehicles/emblems/manufacturer/XANN_emblem_decal_stencil.dds",
-    "BANU": "Data/UI/SharedAssets/ManufacturerLogos/Banu_256.dds",
+    "BANU": (_ADVERTS + "iae_2953_logo_banu_diff.dds", _UI + "Banu_256.dds"),
+    "CNOU": (_BRAND + "consolodated_outland/textures/logo/cnou_logo_atlas_a_stencil.dds",),
+    "CRUS": (_BRAND + "crusader/logo/crusader_logo_large_b_diff.dds",),
+    "ESPR": (_ADVERTS + "iae_2953_logo_esperia_diff.dds", _UI + "Esperia_256.dds"),
+    "RSI": (_BRAND + "rsi/textures/logos/rsi_logo_atlas_a_stencil.dds",),
+    "TMBL": (_EMBLEMS + "TMBL_logo_stencil.dds",),
+    "XNAA": (_EMBLEMS + "XANN_emblem_decal_stencil.dds",),
 }
 
 
@@ -57,11 +63,19 @@ def _rank(code: str, name: str) -> int | None:
     return 3
 
 
-def available(install: Install, settings: dict) -> dict[str, str]:
-    """Manufacturer code -> logo stencil path in Data.p4k (listed once per build)."""
+def available(install: Install, settings: dict) -> dict[str, list[str]]:
+    """Manufacturer code -> logo pictures in Data.p4k, best first."""
+    found = {code: [path] for code, path in _branding(install, settings).items()}
+    for code, paths in EXTRA.items():
+        found[code] = list(dict.fromkeys([*paths, *found.get(code, [])]))
+    return dict(sorted(found.items()))
+
+
+def _branding(install: Install, settings: dict) -> dict[str, str]:
+    """Manufacturer code -> logo stencil path in the Branding folder (listed once per build)."""
     cache = _dir(install) / "catalog.json"
     if cache.exists():
-        return _with_extra(json.loads(cache.read_text(encoding="utf-8")))
+        return json.loads(cache.read_text(encoding="utf-8"))
     out = tools.run(settings, "list_files", install, filter="Data/Textures/Branding/**/*.dds")
     best: dict[str, tuple[int, str]] = {}
     for line in out.splitlines():
@@ -75,12 +89,7 @@ def available(install: Install, settings: dict) -> dict[str, str]:
             best[code] = (r, path)
     found = {code: path for code, (_, path) in sorted(best.items())}
     cache.write_text(json.dumps(found, indent=1), encoding="utf-8")
-    return _with_extra(found)
-
-
-def _with_extra(found: dict[str, str]) -> dict[str, str]:
-    """Added after the cache is read, so a list saved by an older version gets them too."""
-    return dict(sorted({**EXTRA, **found}.items()))
+    return found
 
 
 def choices(install: Install, settings: dict) -> list[dict]:
@@ -89,25 +98,23 @@ def choices(install: Install, settings: dict) -> list[dict]:
 
 def mask_for(install: Install, settings: dict, code: str) -> Path | None:
     """The manufacturer's symbol as a white-on-black PNG mask, or None if the game has no
-    logo stencil for it."""
-    code = (code or "").upper()
-    path = available(install, settings).get(code)
-    if not path:
-        return None
-    out = _dir(install) / f"{code}.png"
-    if out.exists():
-        return out
-    raw = _dir(install) / f"{code}_raw.png"
-    try:
-        tools.run(settings, "decode_dds", install, input=path.replace("/", "\\"), out=str(raw))
-    except tools.ToolError:
-        return None  # a game update moved the file: a plate without a logo beats no print
+    logo for it."""
     from PIL import Image
-    cut = symbol(ink(np.asarray(Image.open(raw).convert("RGBA"))) > 96)
-    if cut is None:
-        return None
-    Image.fromarray((cut * 255).astype(np.uint8)).save(out)
-    return out
+    code = (code or "").upper()
+    for path in available(install, settings).get(code, []):
+        stem = f"{code}_{Path(path).stem}"  # named by its source, so a better one replaces it
+        out, raw = _dir(install) / f"{stem}.png", _dir(install) / f"{stem}_raw.png"
+        if out.exists():
+            return out
+        try:
+            tools.run(settings, "decode_dds", install, input=path.replace("/", "\\"), out=str(raw))
+        except tools.ToolError:
+            continue  # a game update moved or dropped this file
+        cut = symbol(ink(np.asarray(Image.open(raw).convert("RGBA"))) > 96)
+        if cut is not None:
+            Image.fromarray((cut * 255).astype(np.uint8)).save(out)
+            return out
+    return None
 
 
 def ink(rgba: np.ndarray) -> np.ndarray:
@@ -116,7 +123,7 @@ def ink(rgba: np.ndarray) -> np.ndarray:
     img, alpha = rgba[..., :3].max(axis=2), rgba[..., 3]
     if alpha.min() == alpha.max():
         return img
-    return (img.astype(np.uint16) * alpha // 255).astype(np.uint8)
+    return np.minimum(img, alpha)  # not multiplied: edges soft in both would come out thin
 
 
 def symbol(mask: np.ndarray) -> np.ndarray | None:

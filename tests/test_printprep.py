@@ -348,10 +348,22 @@ def test_makers_without_a_branding_logo_still_get_one(tmp_path, monkeypatch):
     cut = np.asarray(Image.open(logos.mask_for(None, {}, "CRUS")))
     assert cut.shape == (50, 50) and (cut == 255).all()
 
+    # the best file is gone after a game update: the next one is used
+    def moved(settings, command, install, input, out):
+        if "Adverts" in input:
+            raise logos.tools.ToolError("not found")
+        Image.fromarray(flat_white).save(out)
+    monkeypatch.setattr(logos.tools, "run", moved)
+    assert "Esperia_256" in logos.mask_for(None, {}, "ESPR").name
+    assert logos.mask_for(None, {}, "VNCL") is None
+
     flat_white[..., :3] = 0          # a stencil: the logo in the colors, alpha empty
     flat_white[10:40, 10:40, 1] = 200
     flat_white[..., 3] = 0
     assert (logos.ink(flat_white) > 96).sum() == 900
+    soft = np.full((2, 1, 4), 150, np.uint8)   # an edge soft in both keeps its width
+    soft[1] = 0
+    assert logos.ink(soft)[0, 0] == 150
 
 
 def test_maker_code_of_a_record():
