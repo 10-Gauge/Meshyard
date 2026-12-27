@@ -510,6 +510,8 @@ def _find_case_insensitive(root: Path, rel: str) -> Path | None:
 # at the ship's origin. The entity record lists each container's real placement
 # (SVehicleObjectContainerParams.Offset, ship space, angles in degrees), which
 # matches the ship's own animated_interior_* bones; apply it to those nodes.
+# StarBreaker 0.4.0 hangs them on the bone the record names instead, with two slips that
+# hang_interiors puts right.
 
 _IDENTITY = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
@@ -530,6 +532,95 @@ def _container_offsets(record: object) -> dict[str, list[float]]:
 
     walk(record)
     return found
+
+
+def _container_bones(record: object) -> dict[str, list[tuple[str, list[float]]]]:
+    """interior node name -> (bone, position on the ship) of every place it is used."""
+    found: dict[str, list[tuple[str, list[float]]]] = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("_Type_") == "SVehicleObjectContainerParams" and o.get("fileName") and o.get("boneName"):
+                name = o["fileName"].replace("\\", "/").split("/")[-1].rsplit(".", 1)[0].lower()
+                pos = (o.get("Offset") or {}).get("Position") or {}
+                found.setdefault(f"interior_{name}", []).append(
+                    (o["boneName"].lower(), [float(pos.get(k, 0.0)) for k in "xyz"]))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(record)
+    return found
+
+
+# a bone this close to an interior's position on the ship is the one it belongs to
+BONE_AT_M = 0.1
+
+
+def hang_interiors(doc: dict, containers: dict[str, list[tuple[str, list[float]]]]) -> int:
+    """Put interiors that hang on the wrong bone, or stand off it, in their place.
+
+    StarBreaker 0.4.0 looks an interior's bone up by name among all parts, mounted items
+    included. The Corsair's cabin belongs on the ship's "body", but its wing guns have a
+    "body" too, and the whole cabin hung on one of them. And where the bone is a few
+    centimeters off the listed position (the Galaxy's rear lifts), it adds that position
+    to the bone's, which puts the interior twice as far out. Returns interiors moved."""
+    import numpy as np
+    nodes = doc.get("nodes", [])
+    parent = {c: i for i, nd in enumerate(nodes) for c in nd.get("children", [])}
+
+    def above(i):
+        chain = []
+        while i in parent and parent[i] not in chain:
+            i = parent[i]
+            chain.append(i)
+        return chain
+
+    def on_ship(i):
+        """Position in ship space: everything but the Z-up root above it."""
+        m = np.eye(4)
+        for k in [i, *above(i)][:-1]:
+            m = _node_matrix(nodes[k]) @ m
+        return m[:3, 3]
+
+    by_name: dict[str, list[int]] = {}
+    for i, nd in enumerate(nodes):
+        by_name.setdefault(nd.get("name", "").lower(), []).append(i)
+    top = {r for scene in doc.get("scenes", []) for r in scene.get("nodes", [])}
+    moved = 0
+    for name, places in containers.items():
+        for i in by_name.get(name, []):
+            p = parent.get(i)
+            place = next((pl for pl in places if p is not None and pl[0] == nodes[p].get("name", "").lower()), None)
+            if place is None:
+                continue    # not hung on a bone: placed by its offset
+            bone, pos = place
+
+            def fit(k):
+                # the ship's own bone sits where the record says; failing that, it is the
+                # one closest to the ship's root, as items hang further out
+                return bool(np.abs(on_ship(k) - pos).max() > BONE_AT_M), len(above(k))
+
+            own = [k for k in by_name[bone] if above(k) and above(k)[-1] in top
+                   and not any(nodes[a].get("name", "").lower().startswith("interior_") for a in above(k))]
+            best = min(own, key=fit, default=p)
+            changed = False
+            if best != p and (p not in own or fit(best) < fit(p)):
+                nodes[p]["children"].remove(i)
+                nodes[best].setdefault("children", []).append(i)
+                parent[i] = best
+                changed = True
+            here = _node_matrix(nodes[i])
+            if (np.abs(here[:3, 3]).max() > BONE_AT_M and np.abs(here[:3, 3] - pos).max() < BONE_AT_M
+                    and not fit(parent[i])[0]):
+                for k in ("translation", "rotation", "scale"):
+                    nodes[i].pop(k, None)
+                nodes[i]["matrix"] = list(_IDENTITY)
+                changed = True
+            moved += changed
+    return moved
 
 
 def _quatt_matrix(offset: dict) -> list[float]:
@@ -560,18 +651,17 @@ def place_interiors(glb: Path, install: Install, asset: dict, log=print) -> int:
     if not asset.get("record_path") or not rec.is_file():
         return 0
     try:
-        offsets = _container_offsets(json.loads(rec.read_text(encoding="utf-8")))
+        record = json.loads(rec.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    if not offsets:
+    offsets, bones = _container_offsets(record), _container_bones(record)
+    if not offsets and not bones:
         return 0
-    with open(glb, "rb") as f:
-        magic, version, _ = struct.unpack("<4sII", f.read(12))
-        json_len, json_type = struct.unpack("<II", f.read(8))
-        if magic != b"glTF" or json_type != 0x4E4F534A:
-            return 0
-        doc = json.loads(f.read(json_len))
-        moved = 0
+    moved = 0
+
+    def edit(doc) -> bool:
+        nonlocal moved
+        moved = hang_interiors(doc, bones)
         nodes = doc.get("nodes", [])
         for scene in doc.get("scenes", []):
             for root in scene.get("nodes", []):
@@ -584,27 +674,17 @@ def place_interiors(glb: Path, install: Install, asset: dict, log=print) -> int:
                             node.pop(k, None)
                         node["matrix"] = m
                         moved += 1
-        if not moved:
-            return 0
-        body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-        body += b" " * (-len(body) % 4)
-        tmp = glb.with_name(glb.name + ".tmp")
-        with open(tmp, "wb") as w:
-            rest = glb.stat().st_size - 20 - json_len
-            w.write(struct.pack("<4sII", b"glTF", version, 12 + 8 + len(body) + rest))
-            w.write(struct.pack("<II", len(body), 0x4E4F534A))
-            w.write(body)
-            shutil.copyfileobj(f, w, 16 * 1024 * 1024)
-    tmp.replace(glb)
-    log(f"placed {moved} interior section(s) inside {asset['record']}")
+        return moved > 0
+
+    try:
+        _edit_glb_json(glb, edit)
+    except OSError:     # open elsewhere; placed on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    if moved:
+        log(f"placed {moved} interior section(s) inside {asset['record']}")
     return moved
 
-
-# ---------- loadout item mesh repair ----------
-# StarBreaker sometimes binds the wrong mesh to one part of one copy of a repeated
-# loadout item: on the F7C-M Mk II one of four KLWE repeaters had its barrel_01 node
-# pointing at the gun's whole body mesh, which printed as a second gun. Copies of
-# the same item must use the same mesh for the same part, so take the majority.
 
 def _edit_glb_json(glb: Path, edit) -> bool:
     """Run edit(doc) on the GLB's JSON chunk; rewrite the file if it returns True."""

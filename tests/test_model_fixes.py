@@ -248,3 +248,39 @@ def test_a_far_off_piece_of_a_part_goes_and_the_part_stays(tmp_path):
     assert models.fix_floating_parts(glb, log=lambda *_: None) == 1
     assert [p["attributes"]["POSITION"] for p in models._read_glb(glb)[0]["meshes"][1]["primitives"]] == [0, 3]
     assert models.fix_floating_parts(glb, log=lambda *_: None) == 0
+
+
+def _cabin_ship(interior_on, interior, body_at=(0.0, 0.0, 0.0)):
+    nodes = [
+        {"name": "Z_up", "children": [1]},
+        {"name": "Ship", "children": [2]},
+        {"name": "Body", "translation": list(body_at), "children": [3]},
+        {"name": "hardpoint_wing", "translation": [-11.0, -9.6, 10.1], "children": [4]},
+        {"name": "Cannon", "children": [5]},
+        {"name": "body"},
+        {"name": "interior_cabin", **interior},
+    ]
+    nodes[interior_on].setdefault("children", []).append(6)
+    return {"scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes}
+
+
+def test_cabin_hung_on_a_guns_body_goes_back_to_the_ships():
+    doc = _cabin_ship(5, {})
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", [0.0, 0.0, 0.0])]}) == 1
+    assert np.allclose(_world(doc, 6)[:3, 3], 0.0)
+    assert 6 in doc["nodes"][2]["children"] and 6 not in doc["nodes"][5]["children"]
+    # in place now, so the next load leaves it
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", [0.0, 0.0, 0.0])]}) == 0
+
+
+def test_interior_whose_position_was_added_twice_comes_back():
+    at = [11.6, -33.4, -2.7]
+    doc = _cabin_ship(2, {"translation": at}, body_at=(11.63, -33.39, -2.7))
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", at)]}) == 1
+    assert np.allclose(_world(doc, 6)[:3, 3], at, atol=0.05)
+
+
+def test_interior_on_its_own_bone_stays():
+    # the bone sits a little off the listed spot, as on the X1
+    doc = _cabin_ship(2, {}, body_at=(0.0, 0.4, 0.0))
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", [0.0, 0.0, 0.0])]}) == 0
