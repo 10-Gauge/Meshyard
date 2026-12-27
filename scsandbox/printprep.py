@@ -739,6 +739,8 @@ class SurfacePaint:
             beside[:] = True
         # (clear glass is plain white in the files and says nothing)
         own = self.glass & (np.abs(self.colors - NEUTRAL_RGB).max(axis=1) > 1) & (weight > 0)
+        # (a missile's seeker or a lamp doesn't set the color of a whole ship's clear windows)
+        own &= weight[own].sum() >= GLASS_OWN_SHARE * weight[self.glass].sum()
         own = [np.average(self.colors[own], axis=0, weights=weight[own])] if own.any() else []
         tones = np.array([*own, *GLASS_COLORS], float)
         apart = np.linalg.norm(_lab(tones)[:, None] - hull[None, beside], axis=2).min(axis=1)
@@ -849,6 +851,7 @@ SPLIT_DE = 11.0          # two colors sharing a filament get one each from this 
 SLOT_DE = 8.0            # a color given a filament of its own is at least this far from the others
 SPECK_SHARE = 0.01       # a filament for less than this can go to a color the hull shows more of
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
+GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up
 GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
 
@@ -953,17 +956,16 @@ BAMBU_PLA_BASIC = {
 
 
 def closest_filament(hex_color: str) -> str:
-    """The Bambu PLA Basic color nearest to hex_color (weighted RGB distance)."""
+    """The Bambu PLA Basic color that looks nearest to hex_color (CIEDE2000: by plain RGB
+    distance near-black and dark green came out as Indigo Purple)."""
+    from skimage.color import deltaE_ciede2000
+
     def rgb(h):
         h = h.lstrip("#")
-        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-    r, g, b = rgb(hex_color)
-
-    def dist(h):
-        r2, g2, b2 = rgb(h)
-        rm = (r + r2) / 2
-        return (2 + rm / 256) * (r - r2) ** 2 + 4 * (g - g2) ** 2 + (2 + (255 - rm) / 256) * (b - b2) ** 2
-    return min(BAMBU_PLA_BASIC, key=lambda n: dist(BAMBU_PLA_BASIC[n]))
+        return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    spools = _lab([rgb(h) for h in BAMBU_PLA_BASIC.values()])
+    lab = np.broadcast_to(_lab(rgb(hex_color)), spools.shape)
+    return list(BAMBU_PLA_BASIC)[int(np.argmin(deltaE_ciede2000(lab, spools)))]
 
 
 def write_bambu_3mf(out: Path, bodies: list[tuple[str, trimesh.Trimesh]], faces: dict[str, np.ndarray],

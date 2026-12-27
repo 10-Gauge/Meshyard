@@ -812,6 +812,28 @@ def test_closest_filament_names_a_bambu_color():
     assert printprep.closest_filament("#FEFEFE") == "Jade White"
     assert printprep.closest_filament("#8a8c8e") == "Gray"
     assert printprep.closest_filament("#c02a20") == "Red"
+    for near_black in ("#101010", "#1c2026", "#2a2a2a", "#1f2e1f"):
+        assert printprep.closest_filament(near_black) == "Black", near_black
+    for dark in ("#333333", "#26331f", "#2d3b28"):
+        assert printprep.closest_filament(dark) == "Dark Gray", dark
+    assert printprep.closest_filament("#482960") == "Indigo Purple"
+
+
+def test_a_bit_of_tinted_glass_does_not_color_the_clear_windows():
+    import numpy as np
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    white, teal = printprep.NEUTRAL_RGB, (20, 130, 130)
+    paint.colors = np.array([(138, 140, 142), white, teal], float)
+    paint.glass = np.array([False, True, True])
+    paint.pattern_colors = []
+    points = np.array([[0, 0, 0], [0, 1, 0], [50, 0, 0]], float)
+
+    def glass_color(clear, tinted):
+        paint.choose_filaments(np.arange(3), np.array([5000.0, clear, tinted]), 4, points)
+        h = paint.hexes[paint.glass_filament]
+        return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+    assert glass_color(200, 0.3) == printprep.GLASS_COLORS[0]     # a missile's glass
+    assert glass_color(20, 200) == teal                           # windows that are teal
 
 
 def test_ships_face_nose_right_and_incline_and_tilt_about_the_stand():

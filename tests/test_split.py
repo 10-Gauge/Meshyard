@@ -571,3 +571,11 @@ def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
     v = hull.vertices
     near = np.linalg.norm(np.cross(v - middle, j.axis), axis=1) < 7
     assert near.any() and float((v[near] @ j.axis).max()) - j.offset < 0.3     # a flat seat, no spikes
+
+
+def test_a_hollow_hull_stays_hollow_when_it_comes_in_pieces(ship, tmp_path):
+    o = _opts(pieces="turrets", format="stl", hollow_mm=2.0, panel_details=False)
+    files = printprep.prepare(ship, tmp_path / "hollow", o, log=QUIET)["files"]
+    hull = trimesh.load(next(f for f in files if "Hull" in f), force="mesh")
+    out, cavity = sorted(hull.split(only_watertight=False), key=lambda b: -abs(b.volume))
+    assert hull.is_watertight and out.volume > 0 > cavity.volume      # the cavity's wall faces inward
