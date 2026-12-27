@@ -907,7 +907,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
 
 
 def cut_pattern(mesh: trimesh.Trimesh, labels: np.ndarray, region: int, color_at, k: int,
-                edge_mm: float = LINE_EDGE_MM, detail_mm: float = 0.0, log=print):
+                edge_mm: float = LINE_EDGE_MM, detail_mm: float = 0.0, log=print, min_island: float = MIN_ISLAND_MM2):
     """Cut the faces labeled `region` along the lines of the pattern they wear.
     color_at(points, normals) gives the pattern's color (0..k-1). The lines are cut where
     they are found, not smoothed: the source is a clean image, and a digital camo's square
@@ -963,7 +963,7 @@ def cut_pattern(mesh: trimesh.Trimesh, labels: np.ndarray, region: int, color_at
     first = np.where(corner.any(axis=1), first, whole[parent, 0])
     face_lab = np.where(face_lab[parent] == region, lab[first], face_lab[parent])
     out = trimesh.Trimesh(V, F, process=False)
-    face_lab = _drop_islands(out, face_lab, max(MIN_ISLAND_MM2, float(detail_mm or 0.0) ** 2))
+    face_lab = _drop_islands(out, face_lab, max(min_island, float(detail_mm or 0.0) ** 2))
     log(f"  cut {len(crossing):,} pattern edges ({start:,} -> {len(F):,} triangles)")
     return out, face_lab
 

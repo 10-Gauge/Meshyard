@@ -50,7 +50,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import bambu, finemesh, hoses, models, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
+from . import bambu, figureprint, finemesh, hoses, models, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
 from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
@@ -206,6 +206,11 @@ class PrintOptions:
 
 # --- loading, per-part fixes, pose --------------------------------------------
 
+# the material file of something worn: its name says nothing about its materials (all of a
+# flight jacket's are in a file named ..._decal, and the jacket was missing from prints)
+WORN_FILE = re.compile(r"(?i)^[mf]_\w+?_mtl_")
+
+
 def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -> list[tuple[str, trimesh.Trimesh]]:
     scene = load_scene(glb)
     soft = [re.compile(p) for p in exclude if HELPER_PATTERN.search(p)]
@@ -230,7 +235,7 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
         if any(p.search(node) or p.search(geom_name) for p in soft) and (not mat or NOT_A_SURFACE.search(mat)):
             continue
         glowing = any(p.search(node) or p.search(geom_name) for p in glow_nodes) or bool(mat and GLOW.search(mat))
-        if mat and OVERLAY_MATERIAL.search(mat) and not GLOW.search(mat):
+        if mat and OVERLAY_MATERIAL.search(WORN_FILE.sub("", mat)) and not GLOW.search(mat):
             continue  # decal / parallax layer inside an otherwise normal part
         if mat in effects:
             continue
@@ -868,6 +873,7 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
     if thin:
         paint.choose_filaments(paint.color_of[np.concatenate(seen)], area, colors, points)
         log(f"  {thin} hose(s) too thin for a color of their own take the one they lie on")
+    figure = figureprint.keep_features(paint, colors, lambda n: paint.choose_filaments(paint.color_of[np.concatenate(seen)], area, n, points), log)
     k = len(paint.hexes)
     out, labels = [], []
     for sp, (mesh, _) in zip(looks, meshes):
@@ -876,7 +882,8 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
             # the panels in a camo count as one color first, so that their outlines come out
             # as smooth as any other paint line; then the camo is cut inside them
             m, faces = cut_paint_lines(mesh, sp.region, k + 1, detail_mm=detail_mm, log=log, nozzle_mm=nozzle_mm, middle=middle)
-            m, faces = cut_pattern(m, faces, k, sp.pattern_filament, k, detail_mm=detail_mm, log=log)
+            m, faces = cut_pattern(m, faces, k, sp.pattern_filament, k, log=log,
+                                   **(figureprint.FINE if figure else {"detail_mm": detail_mm}))
         else:
             m, faces = cut_paint_lines(mesh, sp.filament, k, detail_mm=detail_mm, log=log, nozzle_mm=nozzle_mm, middle=middle)
         out.append(m)
@@ -3052,7 +3059,8 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         # before laying the bodies out: the model still sits where the original parts are
         if opts.paint_colors > 0 and fmt == "3mf":
             meshes, labels, hexes = paint_meshes([(m, None if len(shapes) == 1 else shape.takes) for m, shape in zip(meshes, shapes)],
-                                                 parts, opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle)
+                                                 figureprint.prepare(parts, opts.nozzle_mm, log, opts.paint_detail_mm) if opts.figure else parts,
+                                                 opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle)
         meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log)
         mesh = meshes[0]
         bodies[0] = ("model", mesh)

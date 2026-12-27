@@ -1,0 +1,151 @@
+import numpy as np
+import pytest
+import trimesh
+from PIL import Image, ImageDraw
+
+from scsandbox import figureprint, patterns, printprep
+
+SKIN = (205, 160, 140)
+
+
+def _part(mesh, material, rgb):
+    mesh.metadata.update(material=material, rgb=rgb, kind="bare")
+    return material, mesh
+
+
+def _head(size=150.0):
+    """A ball of a head with two eyes and eyebrows, as large as on a figure of that size."""
+    s = size / 150
+    ball = trimesh.creation.icosphere(4, 9 * s)
+    parts = [_part(ball, "head_skin_1", SKIN)]
+    for k, x in enumerate((-2.9, 2.9)):
+        iris = trimesh.creation.cylinder(0.45 * s, 0.02 * s, sections=24)
+        iris.update_faces(iris.face_normals[:, 2] > 0.9)
+        turn = trimesh.geometry.align_vectors([0, 0, 1], [x, -8.5, 0])
+        iris.apply_transform(turn)
+        iris.apply_translation(np.array([x, -8.5, 0]) * s * 9.02 / np.hypot(x, 8.5))
+        parts.append(_part(iris, f"eyes_iris_{k + 2}", (60, 40, 30)))
+        brow = trimesh.creation.box([3.7 * s, 0.3 * s, 0.7 * s])
+        brow.apply_translation([x * s, -8.4 * s, 2.0 * s])
+        parts.append(_part(brow, f"eyebrows_{k + 6}", (5, 5, 5)))
+    return parts
+
+
+def _eyes(parts):
+    return [m for n, m in parts if n == "eyes"]
+
+
+def test_an_eye_is_drawn_as_large_as_the_nozzle_needs():
+    parts = figureprint.prepare(_head(150), 0.4)
+    eyes = _eyes(parts)
+    assert len(eyes) == 2 and not any(m.metadata["material"].startswith("eyes_white") for _, m in parts)
+    for eye in eyes:
+        p = eye.metadata["pattern"]
+        assert {tuple(c) for c in p.colors.astype(int)} == {SKIN, figureprint.WHITE_RGB, (5, 5, 5)}
+        white = p.labels == int(np.argmax(p.colors.sum(1)))
+        dark = p.labels == int(np.argmin(p.colors.sum(1)))
+        if np.flatnonzero(white.any(1)).mean() > len(white) / 2:             # upside down
+            white, dark = white[::-1], dark[::-1]
+        rows = np.flatnonzero(white.any(1))
+        iris = dark[rows[0]:rows[-1] + 1]
+        assert iris.any(0).sum() * figureprint.FINE_PX == pytest.approx(1.0, abs=0.1)   # one printable line
+        brow = dark[rows[-1] + 1:]
+        assert np.median(brow.sum(0)[brow.any(0)]) * figureprint.FINE_PX > 0.7
+        assert not dark[rows[-1] + 1:rows[-1] + 15].any()                   # skin between the two
+        assert np.linalg.norm(eye.vertices, axis=1).max() < 9.6             # lies on the face
+
+
+def test_features_too_small_for_the_nozzle_take_the_skin_color():
+    small = figureprint.prepare(_head(75), 0.4)
+    assert [n for n, _ in small] == ["head_skin_1"]
+    fine = figureprint.prepare(_head(75), 0.2)                              # a finer nozzle can
+    assert len(_eyes(fine)) == 2 and all(len(m.metadata["pattern"].colors) == 3 for m in _eyes(fine))
+    simple = figureprint.prepare(_head(150), 0.4, detail_mm=2.0)            # simpler paint asked for
+    assert [n for n, _ in simple] == ["head_skin_1"]
+
+
+@pytest.mark.parametrize("colors", [3, 4])
+def test_eyes_and_eyebrows_get_a_dark_filament_whatever_the_outfit(colors):
+    parts = _head(150)
+    for k, rgb in enumerate([(200, 30, 30), (30, 60, 200), (240, 240, 240), (240, 200, 20)]):
+        box = trimesh.creation.box([40, 20, 25])
+        box.apply_translation([0, 0, -30 - 25 * k])
+        parts.append(_part(box, f"coat_{k}", rgb))
+    parts = figureprint.prepare(parts, 0.4)
+    paint = printprep.SurfacePaint(parts, 200_000)
+    area = np.bincount(paint.color_of, minlength=len(paint.colors)).astype(float)
+    seen = np.arange(len(paint.colors))
+    choose = lambda n: paint.choose_filaments(seen, area, n)
+    choose(colors)
+    assert figureprint.keep_features(paint, colors, choose)
+    assert len(paint.hexes) <= colors
+    slot = paint.slot[np.flatnonzero((paint.colors == (5, 5, 5)).all(1))[0]]
+    assert sum(int(paint.hexes[slot][i:i + 2], 16) for i in (1, 3, 5)) < 150
+    assert slot != paint.slot[np.flatnonzero((paint.colors == SKIN).all(1))[0]]
+
+
+def test_a_ship_is_no_figure():
+    box = _part(trimesh.creation.box([40, 20, 25]), "hull", (90, 90, 90))
+    assert figureprint.prepare([box], 0.4) == [box]
+    paint = printprep.SurfacePaint([box], 1000)
+    paint.choose_filaments(np.zeros(1, int), np.ones(1), 2)
+    assert not figureprint.keep_features(paint, 2, None)
+
+
+def _cloth(draw, wide=40.0, pixels=800, x=0.0, ink=(230, 230, 230)):
+    """A flat piece of cloth with a picture on it."""
+    img = Image.new("RGB", (pixels, pixels), (40, 40, 40))
+    draw(ImageDraw.Draw(img), pixels / wide, ink)
+    m = trimesh.Trimesh([[x, 0, 0], [x + wide, 0, 0], [x + wide, 0, wide], [x, 0, wide]], [[0, 1, 2], [0, 2, 3]], process=False)
+    m.vertex_attributes[patterns.UV] = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32)
+    name, m = _part(m, "coat_0", (50, 50, 50))
+    m.metadata["pattern"] = patterns.Pattern(img, np.ones(3), 1.0)
+    return name, m
+
+
+def _letters(stroke, at=10.0, high=8.0, gap=2.5):
+    """An H and an I with strokes that wide (mm)."""
+    def draw(d, px, ink):
+        def bar(x0, y0, x1, y1):
+            d.rectangle([round(v * px) for v in (x0, y0, x1, y1)], fill=ink)
+        bar(at, 10, at + stroke, 10 + high)
+        bar(at + stroke + gap, 10, at + 2 * stroke + gap, 10 + high)
+        bar(at, 10 + high / 2, at + 2 * stroke + gap, 10 + high / 2 + stroke)
+        bar(at + 2 * stroke + 2 * gap, 10, at + 3 * stroke + 2 * gap, 10 + high)
+    return draw
+
+
+def _ink(m):
+    p = m.metadata.get("pattern")
+    return 0.0 if p is None else float((p.labels != np.bincount(p.labels.ravel()).argmax()).mean()) * 1600
+
+
+def test_marks_are_kept_thickened_or_left_out_whole():
+    def printed(stroke, **k):
+        part = _cloth(_letters(stroke, **k))
+        return _ink(part[1]), figureprint.bolder_marks([part], 0.4)[0][1]
+    before, bold = printed(1.2)
+    assert _ink(bold) == pytest.approx(before, rel=0.02)            # large ones stay as they are
+    before, bold = printed(0.31, gap=0.8)
+    assert _ink(bold) > 1.3 * before
+    assert figureprint._shape(bold.metadata["pattern"].labels != 0) == (2, 0)
+    _, bold = printed(0.15)
+    assert "pattern" not in bold.metadata and bold.metadata["rgb"] == (40, 40, 40)
+    _, bold = printed(0.31, gap=0.35)                               # would run together
+    assert "pattern" not in bold.metadata
+
+
+def test_a_logo_across_a_seam_is_judged_as_one():
+    thick = _cloth(lambda d, px, ink: d.rectangle([30 * px, 10 * px, 40 * px, 12 * px], fill=ink))
+    thin = _cloth(lambda d, px, ink: d.rectangle([0, 11 * px, 1.5 * px, 11.25 * px], fill=ink), x=40.0)
+    alone = figureprint.bolder_marks([thin], 0.4)[0][1]
+    both = figureprint.bolder_marks([thick, thin], 0.4)
+    assert _ink(alone) == 0 and _ink(both[1][1]) == pytest.approx(_ink(thin[1]), rel=0.1)
+
+
+def test_two_tones_in_a_thin_letter_become_one():
+    def draw(d, px, ink):
+        d.rectangle([10 * px, 10 * px, 10.8 * px, 15 * px], fill=(220, 200, 0))
+        d.rectangle([10 * px, 15 * px, 10.8 * px, 19 * px], fill=(110, 40, 150))
+    out = figureprint.bolder_marks([_cloth(draw, 20.0)], 0.4)[0][1]
+    assert len(out.metadata["pattern"].colors) == 2
