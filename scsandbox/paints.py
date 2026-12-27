@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 from pathlib import Path
 
 from . import catalog, models, tools
@@ -39,13 +40,16 @@ PLAIN_SPEC = (0.065, 0.14)
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 35   # bump to repaint cached painted models
+LIVERY_VERSION = 36   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
 # what the export gives the paintable parts of a ship whose record names no palette
 UNPAINTED = {ch: [1.0, 1.0, 1.0] for ch in CHANNELS}
+# the default look of a ship with no palette anywhere: its panels show their own tints and
+# its camo its own colors (the Nova)
+NO_PALETTE = {**UNPAINTED, "spec": {ch: [0.0, 0.0, 0.0] for ch in CHANNELS}, "glass": None, "decal": []}
 
 
 def _records(install: Install) -> Path:
@@ -307,6 +311,87 @@ def livery_sources(pkg: Path, record: str, paint: str) -> tuple[str, dict, dict 
     return stem, base, liv
 
 
+def _names_material(record: dict, tag: str) -> bool:
+    """Whether the record names a material file for a paint ("" is the ship as it comes)."""
+    found: list[bool] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("_Type_") == "SGeometryNodeParams":
+                geo = o.get("Geometry") or {}
+                tags = [t for t in re.split(r"[\s,]+", o.get("Tags") or "") if t]
+                if (tag in tags) if tag else not tags and ((geo.get("Geometry") or {}).get("path")):
+                    found.append(bool((geo.get("Material") or {}).get("path")))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(record)
+    return bool(found) and found[0]
+
+
+# the chunk of a geometry file that names its material
+MTL_NAME_CHUNK = 0x83353333
+
+
+def geometry_material(geometry: Path) -> str:
+    """The name of the material file a model was built with, as its geometry file stores it
+    ("" if it can't be read)."""
+    try:
+        data = geometry.read_bytes()
+        if data[:4] != b"#ivo":
+            return ""
+        count, table = struct.unpack_from("<II", data, 8)
+        for k in range(count):
+            kind, _, at = struct.unpack_from("<IIQ", data, table + 16 * k)
+            if kind == MTL_NAME_CHUNK:
+                name = data[at:at + 256].split(b"\0")[0].decode("ascii").replace("\\", "/").rsplit("/", 1)[-1]
+                return re.sub(r"(?i)\.mtl$", "", name)
+    except (OSError, struct.error, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def _stem(sidecar: Path) -> str:
+    return re.sub(r"(_tex\d+)?\.materials\.json$", "", sidecar.name.lower())
+
+
+def standard_material(install: Install, settings: dict, pkg: Path, record: str, log=print) -> Path | None:
+    """The sidecar of the hull model's own material, for a special edition that wears
+    another one (the Valkyrie CitizenCon, the pink Dragonfly); None for the other ships.
+    The model's geometry file knows its name, the package has its sidecar."""
+    side = _hull_sidecar(pkg, record)
+    path = str((_json(pkg / "scene.json").get("root_entity") or {}).get("geometry_path") or "").replace("\\", "/")
+    if side is None or not path:
+        return None
+    root = pkg.parent.parent
+    out = root / "hull"
+    with models._lock(str(out)):
+        find = lambda: next((p for p in out.rglob("*") if p.name.lower() == path.rsplit("/", 1)[-1].lower()), None)  # noqa: E731
+        geometry = find()
+        if geometry is None:
+            try:
+                tools.run(settings, "extract_files", install, out=str(out), filter=path)
+            except tools.ToolError as e:
+                log(f"standard hull material unknown: {str(e)[-200:]}")
+                return None
+            geometry = find()
+    name = geometry_material(geometry).lower() if geometry else ""
+    if not name or name == _stem(side):
+        return None
+    found = [p for p in sorted((root / "Data").rglob("*.materials.json")) if _stem(p) == name]
+    return next((p for p in found if p.parent == side.parent), found[0] if found else None)
+
+
+def _takes_paint(worn: list, plain: list) -> bool:
+    """Whether a special edition's own material has every paint entry the hull's standard
+    one has. The Ursa Medivac's does and keeps its panels in every paint, as in the game;
+    the skins of the Valkyrie CitizenCon or the pink Dragonfly would hide the paint."""
+    entries = lambda subs: {c for c in (_channel(sm) for _, sm in subs) if c in CHANNELS}  # noqa: E731
+    return entries(worn) >= entries(plain)
+
+
 def _match_livery(base: list, liv: list) -> dict:
     """The livery's submaterials keyed by the base material's names, from both sidecars'
     (name, submaterial) lists in slot order. Most match by name; a base submaterial the
@@ -401,6 +486,16 @@ def stencil_tone(mask_png: Path, override: float, tiling: float = 1.0) -> bytes 
     return _pattern_png(np.repeat(tone[..., None], 3, axis=2), tiling)
 
 
+def _diffuse(sm: dict | None) -> list[float] | None:
+    """A submaterial's own Diffuse color (linear rgb)."""
+    v = next((a.get("value") for a in (sm or {}).get("authored_attributes") or [] if a.get("name") == "Diffuse"), None)
+    try:
+        rgb = [float(x) for x in str(v).split(",")]
+    except ValueError:
+        return None
+    return rgb if len(rgb) == 3 else None
+
+
 def _bare_metal(sm: dict | None) -> bool:
     """Whether a submaterial's main layer is bare metal: the game shows its palette
     entry's spec color (the Railen's silver and bronze panels), not its tint."""
@@ -413,14 +508,15 @@ def _bare_metal(sm: dict | None) -> bool:
 
 
 def _filler_metal(sm: dict | None) -> bool:
-    """Whether a metallic main layer is a blank: plain white in both diffuse and spec, for
-    its map or its paint to fill in (the Ironclad's trims, every panel of the Idris)."""
+    """Whether a metallic main layer is a blank: white in both diffuse and spec, for its map
+    or its paint to fill in (the Ironclad's trims, every panel of the Idris, the dark wing
+    edge tiles of the Avenger at 0.91)."""
     snap = (((sm or {}).get("layer_manifest") or [{}])[0].get("layer_snapshot") or {})
     try:
         both = [float(v) for k in ("diffuse", "specular") for v in snap[k][:3]]
     except (KeyError, TypeError, ValueError):
         return False
-    return _bare_metal(sm) and len(both) == 6 and min(both) > 0.99
+    return _bare_metal(sm) and len(both) == 6 and min(both[:3]) > 0.99 and min(both[3:]) > 0.9
 
 
 def _metal_paint(color: list[float], spec: list[float]) -> bool:
@@ -656,7 +752,9 @@ def _shares_surface(w) -> bool:
 def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float,
                  tiling: float = 1.0) -> bytes | None:
     """Base color image for a stencil with its own colors: each channel's areas in its
-    color, the panel's paint where none is marked. A channel flat all over marks nothing."""
+    color, the panel's paint where none is marked. A channel flat all over marks nothing,
+    unless it is full: then its color is the ground the others lie on (the Nova's tan,
+    under its green and near black)."""
     import numpy as np
     try:
         a = _stencil_pixels(mask_png)
@@ -666,6 +764,14 @@ def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], o
     if not used:
         return None
     w = a[..., used]
+    ground = [c for c in range(len(colors)) if a[..., c].min() > 0.98]
+    if ground and not _shares_surface(w):
+        a = _crisp(a, max(1, min(4, 2048 // max(a.shape[:2]))))
+        col = np.ones(a.shape[:2] + (3,)) * np.asarray(base[:3])
+        for c in [ground[-1], *reversed(used)]:
+            m = (a[..., c] * opacity)[..., None]
+            col = col * (1 - m) + np.asarray(colors[c][:3]) * m
+        return _pattern_png(col, tiling)
     if _shares_surface(w):
         # a camo: each spot is one color, with sharp edges; the image alone is small and blurs into clouds up close
         w = _crisp_share(w, max(1, min(4, 2048 // max(w.shape[:2]))))
@@ -882,18 +988,60 @@ def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> byt
     return bin_
 
 
+def _off_skin(m: dict, b: dict | None, sm: dict, ch: str | None) -> dict | None:
+    """Take a special edition's skin off a material that gets the standard one: its own
+    texture where the standard panel is plain paint, and its color. Returns the
+    submaterial the panel's look now comes from, None for a decal only the special edition
+    has (the pink Dragonfly's cat)."""
+    pbr = m["pbrMetallicRoughness"]
+    if ch in CHANNELS:
+        m.setdefault("extras", {})["palette_tint"] = CHANNELS.index(ch) + 1   # the print tells paint by it
+    if (b or {}).get("shader_family") != sm.get("shader_family") and sm.get("shader_family") == "HardSurface":
+        pbr.pop("baseColorTexture", None)
+        return sm
+    if _texture(b, "base_color", "TexSlot1") and not _texture(sm, "base_color", "TexSlot1"):
+        if m.get("alphaMode") == "BLEND":
+            return None         # a decal over the hull that the standard ship leaves blank
+        pbr.pop("baseColorTexture", None)
+    was, now = _diffuse(b), _diffuse(sm)
+    cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+    if was and now and was != now and all(abs(x - y) <= MATCH for x, y in zip(cur, was)):
+        pbr["baseColorFactor"] = [*now, cur[3] if len(cur) > 3 else 1.0]
+    return b
+
+
+def _drop_material(doc: dict, gone: set[int]) -> None:
+    """Take the faces in these materials out of the model."""
+    empty = set()
+    for i, mesh in enumerate(doc.get("meshes", [])):
+        prims = mesh.get("primitives") or []
+        left = [p for p in prims if p.get("material") not in gone]
+        if left:
+            mesh["primitives"] = left
+        elif prims:
+            empty.add(i)        # a mesh can't be empty: the nodes let go of it instead
+    for node in doc.get("nodes", []):
+        if node.get("mesh") in empty:
+            for k in ("mesh", "skin", "weights"):
+                node.pop(k, None)
+
+
 def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Path | None = None,
-            own_paint: set[str] | None = None, stock: bool | None = None) -> tuple[bytes, int]:
+            own_paint: set[str] | None = None, stock: bool | None = None,
+            standard: bool = False, mounts: bool = False) -> tuple[bytes, int]:
     """Paint a glTF document: hull materials follow the livery's material (its palette
     routing, stencil and textures) when sources are known; other paintable materials
     (gear, attachments in the ship's palette) swap the default colors for the paint's.
     old holds the colors the export gave the ship, stock says this is its default paint
-    (taken from old being new when not given). Returns (binary, materials changed)."""
+    (taken from old being new when not given), standard that the livery is the hull's
+    standard material taking the place of a special edition's skin, mounts that only the
+    parts in this material are meant. Returns (binary, materials changed)."""
     if stock is None:
         stock = old is new
     stem, base, liv = sources if sources else (None, {}, None)
     prefix = f"{stem.lower()}_mtl_" if stem else None
     changed = 0
+    gone: set[int] = set()       # decals only a special edition's skin has
     neutral: dict = {}   # texture index -> its neutral copy
     dark: dict = {}      # color map -> whether it is dark by itself
     drawn: dict[bytes, int] = {}   # stencil image -> its texture index
@@ -905,6 +1053,8 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         sub = ex.get("source_name")
         hull = bool(prefix) and (m.get("name") or "").lower().startswith(prefix) \
             and (sub in base or (liv is not None and sub in liv))
+        if not hull and mounts:
+            continue
         if not hull:
             k = ex.get("palette_tint")
             if k not in (1, 2, 3) or old is new:   # already in these colors
@@ -925,6 +1075,17 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             continue
         ch = _channel(sm)
         touched = False
+        if mounts and m.get("alphaMode") == "BLEND":
+            continue        # decals keep their look
+        if mounts and liv is not None and (b or {}).get("shader_family") != sm.get("shader_family") != "HardSurface":
+            pbr.pop("baseColorTexture", None)       # a skin that is a plain texture, over a painted panel
+            pbr["baseColorFactor"], pbr["metallicFactor"] = [*(_diffuse(sm) or [1.0] * 3), 1.0], 0.0
+        if standard:
+            skin, b = b, _off_skin(m, b, sm, ch)
+            if skin is not None and b is None:
+                gone.add(mi)
+                changed += 1
+                continue
         metal = models.bare_metal_color(sm) if ch is None else None
         spec = metal or (_layer_spec(sm) if ch is None and _bare_metal(sm) else None)
         # no paint color and a map that is dark by itself: that is its color
@@ -947,12 +1108,11 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             bare = _bare_metal(sm) and (not blank or _dark_chrome(tint, new["spec"][ch]))
             _set_paint(pbr, tint, new["spec"][ch], bare)
             # (on a metal layer a chrome paint, the Ironclad Dauntless's, stays metal)
-            shown = tint if blank else pbr["baseColorFactor"]
-            if not bare and not _metal_paint(shown, new["spec"][ch]) \
+            if not bare and not _metal_paint(tint, new["spec"][ch]) \
                     and "metallicRoughnessTexture" not in pbr:
                 pbr["metallicFactor"] = 0.0   # StarBreaker 0.4 marks plain paint as metal
             touched = True
-        elif ch == "glass":
+        elif ch == "glass" and new["glass"]:
             # the palette's glass color tints what shows through; the pane itself is dark
             # and polished (taken whole, the Sharktooth's bridge windows were flat purple)
             cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
@@ -1039,6 +1199,8 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             m.pop("extensions", None)
         changed += touched
     _name_pattern_uvs(doc, worn)
+    if gone:
+        _drop_material(doc, gone)
     return bin_, changed
 
 
@@ -1059,7 +1221,7 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
             else:       # the export left the ship white: its material may name its colors
                 pkg = paint_package(install, settings, asset, log)
                 rel = material_palette(pkg, asset["record"]) if pkg else ""
-                pal, old = palette_lin(install, rel) if rel else None, UNPAINTED
+                pal, old = (palette_lin(install, rel) if rel else None) or NO_PALETTE, UNPAINTED
             return _repainted(install, settings, asset, glb, DEFAULT, old, pal, log) if pal else glb
         except Exception as e:  # noqa: BLE001  the plain export still shows the ship
             log(f"default paint skipped: {e}")
@@ -1250,10 +1412,29 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
         if sources:
             sharpen_stencils(install, settings, pkg.parent.parent, sources, log)
         doc, bin_, version = models._read_glb(glb)
-        own = own_paint_items(install, doc, paint) if sources and sources[2] is not None else set()
+        rec = _record_json(install, asset) or {}
+        kept, worn, plain, std = [], [], False, None
+        if sources and _names_material(rec, ""):
+            # a special edition: the hull model's own material, and what the ship wears
+            std = standard_material(install, settings, pkg, asset["record"], log)
+            if std:
+                kept, worn = _submaterial_list(std), _submaterial_list(_hull_sidecar(pkg, asset["record"]))
+            plain = bool(kept) and sources[2] is None and paint != DEFAULT and not _names_material(rec, paint) \
+                and not _takes_paint(worn, kept)
+        if plain:
+            sources = (*sources[:2], _match_livery(worn, kept))
+        own = own_paint_items(install, doc, paint) if sources and sources[2] is not None and not plain else set()
         bin_, n = repaint(doc, bin_, old, new, sources, pkg.parent.parent if pkg else None, own,
-                          stock=paint == DEFAULT)
-        if sources and sources[2] is not None:
+                          stock=paint == DEFAULT, standard=plain)
+        if kept and old is UNPAINTED:
+            # mounted parts in the hull's own material, on a ship without a palette to color
+            # them (the Nova's turret): they wear what the hull wears
+            skin = worn if paint == DEFAULT else list((sources[2] or {}).items())
+            skin = _match_livery(kept, skin) if skin and not plain else None
+            stem = re.sub(r"_TEX\d+\.materials$", "", std.stem)
+            bin_, k = repaint(doc, bin_, old, new, (stem, dict(kept), skin), pkg.parent.parent, stock=True, mounts=True)
+            n += k
+        if sources and sources[2] is not None and not plain:
             names = _activated(sources[1], sources[2])
             geo = _paint_geometry(_record_json(install, asset) or {}, paint) if names else ""
             parts = livery_faces(install, settings, asset, pkg, geo, names, log) if geo else []

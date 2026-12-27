@@ -684,8 +684,8 @@ def test_default_colors_come_from_the_material_when_the_record_names_none(tmp_pa
 
 
 def test_paints_work_on_a_ship_with_no_default_colors_anywhere(tmp_path, monkeypatch):
-    glb, look = _jump(tmp_path, monkeypatch, [])
-    assert look("")[0] == glb                                             # as exported
+    _, look = _jump(tmp_path, monkeypatch, [])
+    assert look("")[1] == [1.0, 1.0, 1.0, 0.02]                           # its panels' own tints
     assert look("Paint_Jump_Gold")[1][0] == round(paints._linear(10), 4)
 
 
@@ -704,3 +704,108 @@ def test_a_white_layer_tint_leaves_the_panel_its_own_color():
     assert shown("0.3,0.3,0.3") == 0.3
     assert shown("0.3,0.3,0.3", "1,1,1") == 1.0         # a livery that whitens the panel
     assert shown("1,1,1", palette_tint=2) == 1.0        # exported in a wear layer's paint
+
+
+def test_a_paint_without_a_material_goes_on_the_standard_hull(tmp_path, monkeypatch):
+    """The Valkyrie CitizenCon, Nox Kue and pink Dragonfly kept their special skin in every paint."""
+    import json
+    node = lambda tags, mtl, sub=(): {"_Type_": "SGeometryNodeParams", "Tags": tags, "SubGeometry": list(sub),  # noqa: E731
+                                      "Geometry": {"Geometry": {"path": "ship.cga"}, "Material": {"path": mtl}}}
+    rec = node("", "ship_pink.mtl", [node("Paint_Red", ""), node("Paint_Camo", "ship_camo.mtl")])
+    assert paints._names_material(rec, "") and paints._names_material(rec, "Paint_Camo")
+    assert not paints._names_material(rec, "Paint_Red")
+
+    def sub(name, family, channel=None, diffuse="1,1,1", tex=None):
+        return {"shader_family": family, "authored_attributes": [{"name": "Name", "value": name}, {"name": "Diffuse", "value": diffuse}],
+                "palette_routing": {"material_channel": {"name": channel}} if channel else None,
+                "texture_slots": [{"role": "base_color", "slot": "TexSlot1", "export_path": tex}] if tex else []}
+    root = tmp_path / "Ship.paints"
+    pkg, mats = root / "Packages" / "Ship", root / "Data" / "Ship"
+    pkg.mkdir(parents=True)
+    mats.mkdir(parents=True)
+    cat = lambda *a, **k: sub("star_kitten", "Illum", *a, **k)  # noqa: E731
+    named = lambda subs: [(s["authored_attributes"][0]["value"], s) for s in subs]  # noqa: E731
+    special = [sub("paint", "Illum", diffuse="0.4,0.05,0.1", tex="cat.png"), sub("pipes", "Illum", diffuse="0.03,0.03,0.03"), sub("seat", "Illum"), cat(tex="cat.png"),
+               sub("rubber", "Illum"), sub("lights", "Illum")]
+    plain = [sub("paint_primary", "HardSurface", "primary"), sub("pipes", "Illum", diffuse="0.2,0.2,0.2"), sub("seat", "Illum"),
+             sub("decal_nacelle", "Illum"), sub("rubber", "Illum"), sub("lights", "Illum")]
+    files = {"ship_pink": special, "ship": plain, "ship_camo": plain[:1], "ship_interior": [sub("floor", "Illum")]}
+    for name, subs in files.items():
+        (mats / f"{name}_TEX3.materials.json").write_text(json.dumps({"source_material_path": f"Data/Ship/{name}.mtl", "submaterials": subs}))
+    (pkg / "scene.json").write_text(json.dumps({"root_entity": {
+        "material_sidecar": "Data/Ship/ship_pink_TEX3.materials.json", "geometry_path": "Data/Ship/Ship.cga"}}))
+    (pkg / "paints.json").write_text(json.dumps({"paint_variants": [
+        {"subgeometry_tag": "Paint_Red", "exterior_material_sidecar": None},
+        {"subgeometry_tag": "Paint_Camo", "exterior_material_sidecar": "Data/Ship/ship_camo_TEX3.materials.json"}]}))
+    import struct
+    cga = lambda name: b"#ivo" + bytes(4) + struct.pack("<II", 2, 16) + struct.pack("<IIQ", 1, 0, 0) \
+        + struct.pack("<IIQ", paints.MTL_NAME_CHUNK, 0, 48) + name + bytes(9)  # noqa: E731
+
+    def extract(settings, command, install, out, filter):
+        (tmp_path / "Ship.paints" / "hull").mkdir()
+        (tmp_path / "Ship.paints" / "hull" / "ship.cga").write_bytes(cga(b"Ship"))
+    monkeypatch.setattr(paints.tools, "run", extract)
+    file = paints.standard_material(None, {}, pkg, "Ship")
+    assert file.name == "ship_TEX3.materials.json"
+    (root / "hull" / "ship.cga").write_bytes(cga(b"objects/ship/ship_pink.mtl"))
+    assert paints.standard_material(None, {}, pkg, "Ship") is None        # wears its own already
+    std = paints._submaterial_list(file)
+    assert not paints._takes_paint(named(special), std) and paints._takes_paint(std, named(special))
+    assert [n for n, _ in std] == ["paint_primary", "pipes", "seat", "decal_nacelle", "rubber", "lights"]
+
+    stem, base, liv = paints.livery_sources(pkg, "Ship", "Paint_Red")
+    assert liv is None
+    liv = paints._match_livery(paints._submaterial_list(paints._hull_sidecar(pkg, "Ship")), std)
+    mat = lambda n, c: {"name": f"Ship_Pink_mtl_{n}", "extras": {"source_name": n},  # noqa: E731
+                        "pbrMetallicRoughness": {"baseColorFactor": [*c, 1.0], "baseColorTexture": {"index": 0}}}
+    doc = {"materials": [mat("paint", [0.4, 0.05, 0.1]), mat("pipes", [0.03] * 3), {**mat("star_kitten", [0.7] * 3), "alphaMode": "BLEND"}],
+           "meshes": [{"primitives": [{"material": 0}, {"material": 2}]}, {"primitives": [{"material": 2}]}],
+           "nodes": [{"mesh": 0}, {"mesh": 1}]}
+    pal = _pal([200, 0, 0], [70, 74, 64], [161, 135, 83])
+    paints.repaint(doc, b"", paints.UNPAINTED, pal, (stem, base, liv), standard=True)
+    paint, pipes, _ = doc["materials"]
+    assert doc["meshes"][0]["primitives"] == [{"material": 0}] and doc["nodes"] == [{"mesh": 0}, {}]    # no cat
+    assert paint["pbrMetallicRoughness"]["baseColorFactor"][:3] == pal["primary"]
+    assert "baseColorTexture" not in paint["pbrMetallicRoughness"] and paint["extras"]["palette_tint"] == 1
+    assert pipes["pbrMetallicRoughness"]["baseColorFactor"][:3] == [0.2] * 3
+
+
+def test_gray_chrome_over_black_is_metal_on_painted_panels():
+    """The 890 Jump Steel came out as pale gray paint."""
+    pal = dict(_pal([0, 0, 0], [0, 0, 0], [0, 0, 0]), spec={c: [0.279] * 3 for c in paints.CHANNELS})
+    doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {"metallicFactor": 0.0}}]}
+    paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": _sub("primary")}, None))
+    assert doc["materials"][0]["pbrMetallicRoughness"]["metallicFactor"] == 1.0
+
+
+def test_a_full_camo_channel_is_the_ground_under_the_others(tmp_path):
+    """The Nova's hull came out green on white: its tan covers everything under the green."""
+    a = np.zeros((16, 16, 4), np.uint8)
+    a[..., 2:] = 255
+    a[:, :8, 1] = 255        # green on the left half
+    a[:4, :, 0] = 255        # near black across the top
+    Image.fromarray(a, "RGBA").save(tmp_path / "camo.png")
+    black, green, tan = [0.01, 0.014, 0.01], [0.026, 0.045, 0.023], [0.114, 0.1, 0.068]
+    png = paints.stencil_camo(tmp_path / "camo.png", [1, 1, 1], [black, green, tan], 1.0)
+    im = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"), int)
+    h, w = im.shape[:2]
+    srgb = lambda c: [round(255 * (12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055)) for v in c]  # noqa: E731
+    for (y, x), c in (((0.1, 0.2), black), ((0.1, 0.8), black), ((0.7, 0.2), green), ((0.7, 0.8), tan)):
+        assert np.abs(im[int(y * h), int(x * w)] - srgb(c)).max() <= 2
+
+
+def test_a_turret_in_the_hulls_own_material_wears_its_special_skin():
+    """The Nova's turret stayed white under the camo of its hull."""
+    sub = lambda family, diffuse="1,1,1", ch=None: {"shader_family": family,  # noqa: E731
+        "authored_attributes": [{"name": "Diffuse", "value": diffuse}], "palette_routing": {"material_channel": {"name": ch}} if ch else None}
+    doc = {"materials": [{"name": n, "extras": {"source_name": "panel"}, "pbrMetallicRoughness": {
+        "baseColorFactor": [1, 1, 1, 1], "baseColorTexture": {"index": 0}, "metallicFactor": 1.0}}
+        for n in ("tank_mtl_panel", "tank_camo_mtl_panel", "gun_mtl_panel")]}
+    pal = _pal([200, 0, 0], [70, 74, 64], [161, 135, 83])
+    own = {"panel": sub("HardSurface", ch="primary")}
+    paints.repaint(doc, b"", paints.UNPAINTED, pal, ("tank", own, {"panel": sub("Illum", "0.1,0.2,0.3")}), stock=True, mounts=True)
+    turret, *rest = (m["pbrMetallicRoughness"] for m in doc["materials"])
+    assert turret == {"baseColorFactor": [0.1, 0.2, 0.3, 1.0], "metallicFactor": 0.0}
+    assert all(p["baseColorFactor"] == [1, 1, 1, 1] for p in rest)
+    paints.repaint(doc, b"", paints.UNPAINTED, pal, ("tank", own, None), stock=True, mounts=True)     # in a paint
+    assert doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3] == pal["primary"]
