@@ -289,6 +289,13 @@ def test_the_new_item_keeps_the_offset_and_turn_of_its_port(tmp_path):
     assert np.allclose(barrel(), want, atol=1e-5)
 
 
+@pytest.mark.parametrize("turn, rows", [
+    ([0, -90, -27], [[0, 0, -1], [-0.454, 0.891, 0], [0.891, 0.454, 0]]),
+    ([-177.0, 9.11, -179.0], [[-0.987, 0.017, 0.158], [0.026, 0.998, 0.052], [-0.157, 0.055, -0.986]])])
+def test_port_angles_turn_the_way_the_export_does(turn, rows):
+    assert np.allclose(loadout._place(_step("pdc", "PDC", turn=turn))[:3, :3], rows, atol=2e-3)
+
+
 def test_an_entry_that_links_to_another_item_gets_the_linked_one(tmp_path):
     mount, gun = tmp_path / "mount.glb", tmp_path / "gun.glb"
     models._write_glb(mount, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("gimbal", ("hardpoint_class_2",)))), b"", 2)

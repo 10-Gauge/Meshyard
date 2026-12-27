@@ -471,8 +471,8 @@ def _place(step: dict) -> np.ndarray:
     m = np.eye(4)
     if step.get("turn"):
         (cx, cy, cz), (sx, sy, sz) = np.cos(np.radians(step["turn"])), np.sin(np.radians(step["turn"]))
-        m[:3, :3] = (np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-                     @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+        m[:3, :3] = (np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                     @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
     if step.get("at"):
         m[:3, 3] = step["at"]
     return m
