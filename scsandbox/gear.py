@@ -34,7 +34,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 23
+POSE_VERSION = 24
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -212,6 +212,18 @@ def _key(name: str) -> str:
     return n.lower()
 
 
+def _closest(cands: list, dists: list, names: list, wanted: tuple, taken) -> int:
+    """The model part a Blender part stands for: the nearest of the parts with a comparable
+    name. Parts can sit on the very same spot (the decal sheets on the Perseus's left and
+    right front foot covers, "dec_plate_064" and "dec_plate_065"): then the one with
+    exactly that name, and one no other part has claimed yet."""
+    best = min(dists)
+    own = {n.lower() for n in wanted if n}
+    own |= {re.sub(r"\.\d{3}$", "", n) for n in own}  # Blender's duplicate suffix
+    return min((c for c in zip(cands, dists, names) if c[1] <= best + 0.01),
+               key=lambda c: (c[2].lower() not in own, c[0] in taken, c[1]))[0]
+
+
 _SIDES = {"left": "right", "right": "left", "Left": "Right", "Right": "Left",
           "LEFT": "RIGHT", "RIGHT": "LEFT"}
 
@@ -292,7 +304,8 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 continue
             bind, posed = np.array(mv["bind"], float), np.array(mv["posed"], float)
             want = (A @ bind)[:3, 3]
-            k = min(cands, key=lambda c: np.linalg.norm(world[c][:3, 3] - want))
+            k = _closest(cands, [np.linalg.norm(world[c][:3, 3] - want) for c in cands],
+                         [nodes[c].get("name", "") for c in cands], (mv.get("source"), name), target)
             D = A @ posed @ np.linalg.inv(bind) @ Ainv      # the move, in GLB space
             target[k] = D @ world[k]
 

@@ -99,6 +99,35 @@ def test_gear_built_from_rigid_parts_folds_up_instead_of_hiding(tmp_path):
     assert abs(up.graph.get("geo_foot")[0][1, 3] - (-2 + 0.8)) < 1e-6     # its foot with it
 
 
+def test_parts_on_the_same_spot_keep_their_own_move(tmp_path):
+    """The Perseus's left and right foot covers each carry a decal sheet, "dec_plate_064"
+    and "dec_plate_065", with the same origin. Each follows its own cover: swapped, they
+    hung under the nose with the gear up."""
+    move = trimesh.transformations.translation_matrix
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    for name, p in {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6]}.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=move(p))
+    for n in ("065", "064"):
+        sc.add_geometry(box.copy(), node_name=f"dec_plate_{n}", geom_name=f"plate{n}", parent_node_name="Body",
+                        transform=move([0, -2, 0]))
+    glb = tmp_path / "ship.glb"
+    sc.export(glb)
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    anchors = {n: (C @ sc.graph.get(n)[0])[:3, 3].tolist() for n in ("Wing_L", "Wing_R", "Nose", "Tail")}
+    bind = C @ sc.graph.get("dec_plate_064")[0]
+    for order in (("064", "065"), ("065", "064")):
+        pose = {"blender": {"anchors": anchors, "objects": {
+            f"dec_plate_{n}": {"bind": bind.tolist(), "posed": (move([-1 if n == "064" else 1, 0, 0]) @ bind).tolist(),
+                               "source": ""} for n in order}}}
+        out = tmp_path / "up.glb"
+        assert gear.apply_pose(glb, out, pose, log=lambda *_: None) == 2
+        up = trimesh.load(out, force="scene")
+        assert abs(up.graph.get("dec_plate_064")[0][0, 3] + 1) < 1e-6
+        assert abs(up.graph.get("dec_plate_065")[0][0, 3] - 1) < 1e-6
+
+
 def _gun_ship(tmp_path):
     """A hull with a cannon on a hinged arm and a landing gear item."""
     sc = trimesh.Scene()
