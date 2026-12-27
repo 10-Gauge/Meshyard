@@ -67,6 +67,11 @@ def test_gear_up_closes_doors_and_hides_the_gear(tmp_path):
     assert "LG_Front_Strut_Skin_bn" not in up.graph.nodes_geometry
     assert "Body" in up.graph.nodes_geometry                                      # the hull stays
 
+    # gear that doesn't carry the ship (the Prowler's wing feathers) stays out in flight
+    pose["blender"]["stay_out"] = ["hardpoint_landing_gear_front"]
+    gear.apply_pose(glb, out, pose, log=lambda *_: None)
+    assert "Ship_LandingGear_Front_Anim" in trimesh.load(out, force="scene").graph.nodes_geometry
+
 
 def test_gear_built_from_rigid_parts_folds_up_instead_of_hiding(tmp_path):
     """When the clip moves every mesh of a gear leg (the Alpha Wolf's legs are rigid

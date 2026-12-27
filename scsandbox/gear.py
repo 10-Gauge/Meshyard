@@ -419,6 +419,16 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
         if hide_gear and not hidden and target and not any(gear_item(k) for k in target):
             # the clip only reached the doors (the F7A Mk I): every gear leg goes inside
             hidden = {k for k in order if gear_item(k) == k}
+        # Gear that doesn't carry the ship stays out in flight (the Prowler's wing feathers).
+        def stays_out(k):
+            while k is not None:
+                if any(nodes[k].get("name", "").lower().endswith(n) for n in stay):
+                    return True
+                k = parent.get(k)
+            return False
+
+        stay = [n.lower() for n in b.get("stay_out") or []]
+        hidden = {h for h in hidden if not stays_out(h)}
         # A leg the clip doesn't reach (the Mk I Hornets' right wing gear is one solid
         # mesh with no bones) goes with its mirror on the other side.
         for h in list(hidden):

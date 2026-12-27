@@ -14,6 +14,9 @@ SCRIPT = Path(__file__).parents[1] / "scsandbox" / "blender" / "gear_pose.py"
 class Vec(tuple):
     x, y, z = (property(lambda self, i=i: self[i]) for i in range(3))
 
+    def __sub__(self, other):
+        return Vec(a - b for a, b in zip(self, other))
+
 
 class Mat:
     """A move without rotation, with what the script reads from a Blender matrix."""
@@ -27,8 +30,12 @@ class Mat:
     def __getitem__(self, r):
         return [float(r == c) for c in range(3)] + [self.translation[r]] if r < 3 else [0.0, 0.0, 0.0, 1.0]
 
+    def inverted(self):
+        return Mat(-v for v in self.translation)
+
     def __matmul__(self, v):
-        return Vec(a + b for a, b in zip(self.translation, v))
+        moved = Vec(a + b for a, b in zip(self.translation, v.translation if isinstance(v, Mat) else v))
+        return Mat(moved) if isinstance(v, Mat) else moved
 
 
 class Obj(dict):
@@ -175,3 +182,31 @@ def test_a_clip_with_the_same_file_name_from_another_ship_is_not_played(tmp_path
     up = run(tmp_path, monkeypatch, "gear", objects, clips, listed)
     assert set(up["objects"]) == set(legs) and up["objects"][legs[0]]["posed"][2][3] == -2
     assert not run(tmp_path, monkeypatch, "landed", objects, clips, listed).get("gear_down")
+
+
+def test_legs_no_clip_bends_are_out_in_the_export(tmp_path, monkeypatch):
+    # the Prowler: landing lowers the wings its feet hang on, and the feet's own clips
+    # aren't in the export, so they stand out whatever the switch says
+    hull = Obj("body", 0, 5)
+    wing = Obj("wing", 0, 1, hull)
+    feet = [Obj(f"foot_{i}", -6, 1, Obj(f"wing_landing_gear_{i}", -4, 0, wing, "EMPTY")) for i in range(30)]
+    clip = "landing_mode_deploy"
+    down = {"wing": -1.4} | {f.name: -7.4 for f in feet} | {f.parent.name: -5.4 for f in feet}
+    objects = [hull, wing, *feet, *(f.parent for f in feet)]
+    listed = [action(clip, "Deploy", "Retract")]
+    landed = run(tmp_path, monkeypatch, "landed", objects, {clip: ({}, down)}, listed)
+    assert landed["gear_down"] and landed["legs_lift"]
+    # legs that unfold from their mounts were in
+    down = down | {f.name: -9 for f in feet}
+    landed = run(tmp_path, monkeypatch, "landed", objects, {clip: ({}, down)}, listed)
+    assert landed["gear_down"] and not landed["legs_lift"]
+
+
+def test_ship_exported_in_vtol_levels_its_thrusters_for_flight(tmp_path, monkeypatch):
+    clip = "animations/ships/ship_vtol_mode_deploy.caf"
+    objects = [Obj("body", 0, 5), Obj("pod", 0, 1), Obj("gun", 0, 1)]
+    listed = [{"name": clip, "fragments": [{"fragment": "VTOL", "frag_tags": []}]}]
+    flight = run(tmp_path, monkeypatch, "flight", objects, {clip: ({"pod": 6}, {"gun": -0.2})}, listed)
+    assert flight["objects"]["pod"]["posed"][2][3] == 6
+    # exported with them level: flight changes nothing
+    assert run(tmp_path, monkeypatch, "flight", objects, {clip: ({}, {"pod": -6})}, listed)["objects"] == {}

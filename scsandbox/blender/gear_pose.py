@@ -36,6 +36,8 @@ FLIGHT_WINGS = re.compile(r"krig_s65_wing_retract")
 LEG_CLIP = re.compile(r"(?i)/[^/]*(landing_?gears?|_lg)_([a-z0-9]+_)*?(deploy|retract|extend)(_[a-z0-9]+)?\.caf$")
 # a part of a landing gear, by its own name or one it hangs from
 GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
+# the ship's own mount for a leg, not a part of it
+GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
 args = sys.argv[sys.argv.index("--") + 1:]
 out_path = args[0]
@@ -74,7 +76,12 @@ try:
     item_root = {}      # a mounted item's own clip -> the name of that item's root part
     try:
         with open(os.path.join(os.path.dirname(bpy.data.filepath), "scene.json"), encoding="utf-8") as f:
-            listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+            entity = json.load(f).get("root_entity") or {}
+        listed = entity.get("animations") or []
+        # Landing gear the game gives no resting length doesn't hold the ship up: the
+        # Prowler's long wing feathers, which stay out in flight.
+        result["stay_out"] = [g["bone"] for g in (entity.get("landing") or {}).get("gears") or []
+                              if g.get("bone") and (g.get("spring") or {}).get("length_target") == 0]
         # Two clips can share a file name: the F7A Mk II's own "landing_gear_deploy" and the
         # old ".../hornet/f7a/landing_gear_deploy.caf" left in its folder. The game's actions
         # are matched by that name, so both look tagged, but the one listed by its bare name
@@ -102,6 +109,9 @@ try:
                 names.append(a["name"])
             elif a.get("name") and a["name"] not in names and not frags and LEG_CLIP.search(a["name"]):
                 leg_clips.append(a["name"])
+            # a clip the game plays for its VTOL action (the Prowler's)
+            if a.get("name") and a["name"] not in names and "vtol" in kinds:
+                names.append(a["name"])
             if not a.get("name") or "landinggear" not in kinds:
                 continue
             gear_clips.add(a["name"])
@@ -142,6 +152,24 @@ try:
                 out.append((n, "snap_last" if up else "snap_first"))
             elif "deploy" in low or "extend" in low:
                 out.append((n, "snap_first" if up else "snap_last"))
+        return out
+
+    def vtol_plan():
+        # thrusters that swing down for vertical flight: "nacelles_deploy" (Starlifter, Golem,
+        # RAFT), "vtol_deploy" (Paladin, Hull B, Asgard, Fury), "nacelles_open" (Starlancer),
+        # "vtol_mode_deploy" (Prowler Utility); not the gear's own VTOL variants ("lg_pl_vtol")
+        out = []
+        for n in names:
+            low = n.lower()
+            if re.search(r"(^|_|:)lg_|nozzle|flare|compress|idle", low) or is_gear_clip(n):
+                continue  # not the Fury's "VTOL_Deploy", which is its landing gear
+            # also the Constellation's "rsi_constellation_nacelle_bottom_deploy"; not the
+            # San'tok.yai's component hatches ("components_nacelle_left_open")
+            m = re.search(r"(vtol|nacelles?)(_mode|_bottom|_top|_left|_right|_front|_rear)?(_(deploy|open|extend|retract|close))?(\.caf)?$", low)
+            if not m or "component" in low:
+                continue
+            closing = (m.group(4) or "deploy") in ("retract", "close")
+            out.append((n, "snap_first" if closing else "snap_last"))
         return out
 
     if kind == "gear":
@@ -213,20 +241,7 @@ try:
                 plan.append((n, "snap_first"))
         # the guns stay as the Weapons switch has them (the Stingray's cannons too)
     elif kind == "vtol":
-        # thrusters that swing down for vertical flight: "nacelles_deploy" (Starlifter, Golem,
-        # RAFT), "vtol_deploy" (Paladin, Hull B, Asgard, Fury), "nacelles_open" (Starlancer),
-        # "vtol_mode_deploy" (Prowler Utility); not the gear's own VTOL variants ("lg_pl_vtol")
-        for n in names:
-            low = n.lower()
-            if re.search(r"(^|_|:)lg_|nozzle|flare|compress|idle", low) or is_gear_clip(n):
-                continue  # not the Fury's "VTOL_Deploy", which is its landing gear
-            # also the Constellation's "rsi_constellation_nacelle_bottom_deploy"; not the
-            # San'tok.yai's component hatches ("components_nacelle_left_open")
-            m = re.search(r"(vtol|nacelles?)(_mode|_bottom|_top|_left|_right|_front|_rear)?(_(deploy|open|extend|retract|close))?(\.caf)?$", low)
-            if not m or "component" in low:
-                continue
-            closing = (m.group(4) or "deploy") in ("retract", "close")
-            plan.append((n, "snap_first" if closing else "snap_last"))
+        plan = vtol_plan()
     elif kind == "fins":
         # A bomb or missile opens its stabilizers once dropped. The item has no other
         # moving parts, so its clips are plain: "deploy" (the Colossus and Stormburst
@@ -348,6 +363,62 @@ try:
         reset()
         return moves
 
+    def legs_bend(clips):
+        """Do any of these clips move a landing gear leg's parts against each other, or
+        against the ship part the leg is mounted on?"""
+        def places():
+            bpy.context.view_layer.update()
+            out = {}
+            for o in legs:
+                top, up = None, o
+                while up is not None:
+                    if GEAR_PART.search(up.name) and not GEAR_MOUNT.search(up.name):
+                        top = up
+                    up = up.parent
+                if top is not None:
+                    base = top
+                    while base.parent is not None and base.parent.parent is not None and GEAR_MOUNT.search(base.parent.name):
+                        base = base.parent
+                    out[o.name] = base.matrix_world.inverted() @ o.matrix_world
+            return out
+        reset()
+        rest, bends = places(), False
+        for n, mode in clips:
+            reset()
+            try:
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                bends = any(abs(m[r][c] - rest[k][r][c]) > 1e-3 for k, m in places().items()
+                            for r in range(4) for c in range(4))
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+            except Exception:
+                pass
+            if bends:
+                break
+        reset()
+        return bends
+
+    def farthest(clips):
+        """How far these clips move any part (meters)."""
+        far = 0.0
+        for n, mode in clips:
+            reset()
+            try:
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                for k in moved_now():
+                    far = max(far, max(abs(v) for v in bpy.data.objects[k].matrix_world.translation - bind[k].translation))
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+            except Exception:
+                pass
+        reset()
+        return far
+
+    if kind == "flight":
+        # A ship exported with its thrusters down (the Prowler: the VTOL end of its clip
+        # hardly moves a part) swings them back for flight.
+        level = [(n, "snap_first" if mode == "snap_last" else "snap_last") for n, mode in vtol_plan()]
+        if level and farthest(level) > max(1.0, 10 * farthest(vtol_plan())):
+            plan += [c for c in level if c not in plan]
+
     ground_clips = []   # the landing gear action's clips, when they move the ship but not its legs
     if kind in ("gear", "landed") and leg_clips:
         # The landing gear action can play a clip that leaves the legs alone (the Ironclad's
@@ -405,6 +476,10 @@ try:
             # lifts such legs well clear, and on a ship really exported gear up it doesn't.
             lifts = leg_moves(gear_plan(True))
             result["legs_lift"] = len(lifts) * 4 >= len(legs) > 0 and sum(lifts.values()) > 0.1 * len(lifts)
+            # Legs that no clip bends stay where the export has them. When their own clips
+            # aren't in the export (the Prowler's feet), the legs are out all along.
+            if legs and not result["legs_lift"] and not legs_bend(gear_plan(True) + gear_plan(False)):
+                result["legs_lift"] = True
             result["leg_check"] = [len(legs), len(lifts), round(sum(lifts.values()), 1)]
         else:
             # The legs are down already, but the action still shapes the ship for the
