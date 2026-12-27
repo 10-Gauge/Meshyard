@@ -510,6 +510,19 @@ def test_solid_glow_trim_prints_but_flat_glow_sheets_do_not(tmp_path):
     assert "glow_thruster_main" in names and "glow_strip" not in names
 
 
+def test_the_haze_around_a_thruster_does_not_print(tmp_path):
+    """The Nox Kue came out as a black lump: see-through shapes as long as the bike."""
+    sc = trimesh.Scene()
+    for name, size, mat in (("hull", (1, 1, 5), "bike_mtl_hull"), ("big_thruster_left", (1, 1.2, 3.8), "fx_transparent_material_mtl__00")):
+        box = trimesh.creation.box(size)
+        box.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(box.vertices), 2)),
+                                                   material=trimesh.visual.material.PBRMaterial(name=mat))
+        sc.add_geometry(box, node_name=name, geom_name=name)
+    glb = tmp_path / "bike.glb"
+    sc.export(glb)
+    assert [n for n, _ in printprep.load_parts(glb, [])] == ["hull"]
+
+
 def test_peg_preview_is_under_the_model_in_its_own_coordinates(tmp_path):
     # a 10 x 2 x 4 m slab (glTF: y up, so 2 m tall), centred 3 m off the origin in x
     slab = trimesh.creation.box(extents=[10, 2, 4])

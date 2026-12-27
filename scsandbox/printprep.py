@@ -114,8 +114,9 @@ OVERLAY_NODES = [r"(?i)^dec_", r"(?i)(^|_)poms?(_|$)", r"(?i)^(linked)?glow", r"
 HELPER_PATTERN = re.compile(r"(?i)helper")
 NOT_A_SURFACE = re.compile(r"(?i)helper|proxy|nodraw|no_draw|invisible|physics|collision")
 # The same overlays as material layers inside ordinary parts (needs material names in
-# the export, so the print export keeps them).
-OVERLAY_MATERIAL = re.compile(r"(?i)(pom|decal|glow|rtt_|emissive)")
+# the export, so the print export keeps them). fx_transparent* is the haze around a thruster,
+# which nobody sees in the viewer: as a solid it buried the Nox Kue in a black lump.
+OVERLAY_MATERIAL = re.compile(r"(?i)(pom|decal|glow|rtt_|emissive|^fx_transparent)")
 # Glow and emissive parts are usually flat light sheets, but some are solid trim: the
 # Alpha Wolf's thruster nozzle rims are "glow_thruster_main" / "Glow_Trim" parts. Those
 # are kept unless they are flat: thinner than this share of their length, or than
