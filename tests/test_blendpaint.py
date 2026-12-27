@@ -148,3 +148,14 @@ def test_painting_the_mounted_parts_leaves_the_hulls_pattern():
     assert all(p["attributes"].get(paints.PATTERN_UV) == 1 for p in doc["meshes"][0]["primitives"])
     paints._name_pattern_uvs(doc, {})
     assert not any(paints.PATTERN_UV in p["attributes"] for p in doc["meshes"][0]["primitives"])
+
+
+def test_a_large_part_is_measured_all_over(tmp_path):
+    """The Nox Kue's few large plates: the middle of a triangle says little about it."""
+    a = np.zeros((8, 8, 3), np.uint8)
+    a[:, 4:] = 255
+    Image.fromarray(a).save(tmp_path / "half.png")
+    doc, bin_ = _model(255)
+    uv = np.array([[0, 0], [1, 0], [0, 1]], np.float32).tobytes()
+    bin_ = bin_[:-len(uv)] + uv
+    assert abs(blendpaint.average_seen(doc, bin_, 0, tmp_path, "half.png")[0] - 0.25) < 0.02

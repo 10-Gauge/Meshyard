@@ -930,3 +930,26 @@ def test_a_chrome_paint_keeps_the_tints_of_the_panels():
     for m in doc["materials"]:
         assert m["pbrMetallicRoughness"]["baseColorFactor"][:3] == [0.072] * 3
         assert m["pbrMetallicRoughness"]["metallicFactor"] == 1.0
+
+
+def test_a_ship_without_a_palette_takes_the_stock_one(monkeypatch):
+    """The Nova's wheels were white; its skirts have a tint of their own and keep it."""
+    stock = {"primary": [1.0] * 3, "secondary": [0.162] * 3, "tertiary": [0.0075] * 3, "glass": [0.2] * 3, "spec": {}, "decal": []}
+    monkeypatch.setattr(paints, "palette_lin", lambda install, rel: stock if rel.endswith("/default.json") else None)
+    pal = paints._no_palette(None)
+    assert pal["glass"] is None
+
+    def sub(tint):
+        return {"shader_family": "HardSurface", "layer_manifest": [{"palette_channel": {"name": "secondary"}, "authored_attributes": [
+            {"name": "TintColor", "value": tint}, {"name": "PaletteTint", "value": "2"}]}]}
+    base = {"wheel": sub("1,1,1"), "skirt": sub("0.133,0.133,0.133")}
+    doc = {"materials": [{"name": f"tank_mtl_{k}", "extras": {"source_name": k, "palette_tint": 2}, "pbrMetallicRoughness": {
+        "baseColorFactor": [1.0, 1.0, 1.0, 1.0]}} for k in base]}
+    doc["materials"].append({"name": "component_master_01_mtl_rubber", "extras": {"source_name": "rubber", "palette_tint": 3},
+                             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}})
+    assert paints._channel(base["wheel"]) == "secondary"
+    paints.repaint(doc, b"", paints.UNPAINTED, pal, ("tank", base, None), stock=True)
+    wheel, skirt, rubber = (m["pbrMetallicRoughness"]["baseColorFactor"][0] for m in doc["materials"])
+    assert abs(wheel - 0.162) < 1e-6 and abs(skirt - 0.133) < 1e-6 and abs(rubber - 0.0075) < 1e-6
+    monkeypatch.setattr(paints, "palette_lin", lambda install, rel: None)
+    assert paints._no_palette(None) is paints.NO_PALETTE

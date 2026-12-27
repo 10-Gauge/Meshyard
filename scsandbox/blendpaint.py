@@ -17,6 +17,8 @@ NO_PICTURE = 0.502
 CLEAR = 24
 # a picture that varies more than this over a panel's parts (0-1) is an atlas
 ATLAS = 0.1
+# where a picture's average is measured on a part
+SPOTS = 20_000
 
 
 def _attrs(sm: dict) -> dict:
@@ -130,13 +132,11 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
         return None         # its shine is in a picture we don't have
     w = blend(sm, root, vertex_alpha(doc, bin_, material))
     two = _slot(sm, "TexSlot9")
-    # an atlas holds many small pictures: only the ones the parts show count (over the whole
-    # sheet, the Hawk's light gray landing gear printed near black)
-    atlas = varied(doc, bin_, material, sm, root) > ATLAS
-
+    # a sheet can hold many small pictures: only what the parts show of it counts (over the
+    # whole sheet, the Hawk's light gray landing gear printed near black)
     def mean(slot: str, missing: float = 1.0) -> list[float]:
         rel = _slot(sm, slot)
-        return average_seen(doc, bin_, material, root, rel) if atlas and rel else _mean(root, rel, missing)
+        return average_seen(doc, bin_, material, root, rel) if rel else [missing] * 3
 
     picture = mean("TexSlot9" if two else "TexSlot1")           # the export shows the second one's
     mix = lambda a, ta, b, tb: [(1 - w) * x * tx + w * y * ty for x, tx, y, ty in zip(a, ta, b, tb)]  # noqa: E731
@@ -159,10 +159,12 @@ def layer_picture(sm: dict, root: Path | None) -> str | None:
     return rel if a is not None and float(a.max() - a.min()) > 0.1 else None
 
 
-def _seen(doc: dict, bin_: bytes, material: int, a):
+def _seen(doc: dict, bin_: bytes, material: int, a, spots: int = 0):
     """The picture's pixel in the middle of each of a material's triangles (n x 3, as in
-    the picture), and the triangles' areas. None when no part has picture coordinates."""
+    the picture), and the triangles' areas; or at about this many spots all over a part's
+    triangles, and their share of the area. None when no part has picture coordinates."""
     import numpy as np
+    rng = np.random.default_rng(0)
     colors, areas = [], []
     for prim in _primitives(doc, material):
         ai = (prim.get("attributes") or {}).get("TEXCOORD_0")
@@ -172,7 +174,12 @@ def _seen(doc: dict, bin_: bytes, material: int, a):
         if uv.dtype.kind == "u":
             uv = uv / np.iinfo(uv.dtype).max
         tri, area = _corners(doc, bin_, prim)
-        mid = uv[tri].mean(axis=1) % 1.0
+        if not len(tri):
+            continue
+        n = min(max(spots // len(tri), 4), 1000) if spots else 1
+        at = rng.dirichlet([1.0, 1.0, 1.0], (len(tri), n)) if spots else np.full((len(tri), 1, 3), 1 / 3)
+        mid = np.einsum("tnc,tcd->tnd", at, uv[tri]).reshape(-1, uv.shape[1]) % 1.0
+        area = np.repeat(area / n, n)
         h, w = a.shape[:2]
         colors.append(a[(mid[:, 1] * h).astype(int) % h, (mid[:, 0] * w).astype(int) % w])
         areas.append(area)
@@ -185,7 +192,7 @@ def average_seen(doc: dict, bin_: bytes, material: int, root: Path, rel: str) ->
     """A picture's average color where a material's parts show it, linear."""
     import numpy as np
     a = _pixels(root, rel)
-    seen = _seen(doc, bin_, material, a) if a is not None else None
+    seen = _seen(doc, bin_, material, a, SPOTS) if a is not None else None
     if seen is None:
         return _mean(root, rel)
     c, area = seen

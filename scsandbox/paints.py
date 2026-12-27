@@ -66,6 +66,8 @@ UNPAINTED = {ch: [1.0, 1.0, 1.0] for ch in CHANNELS}
 # the default look of a ship with no palette anywhere: its panels show their own tints and
 # its camo its own colors (the Nova)
 NO_PALETTE = {**UNPAINTED, "spec": {ch: [0.0, 0.0, 0.0] for ch in CHANNELS}, "glass": None, "decal": []}
+# the game's stock palette: white panels, gray running gear, black rubber
+STOCK_PALETTE = PALETTE_DIR + "/default.json"
 
 
 def _records(install: Install) -> Path:
@@ -250,6 +252,18 @@ def palette_lin(install: Install, rel: str) -> dict | None:
     out["glass"] = [_linear(v) for v in p["glass"]]
     out["decal"] = [[_linear(v) for v in rgb] for rgb in p["decal"]]
     return out
+
+
+def _no_palette(install: Install) -> dict:
+    """NO_PALETTE, where parts without a tint of their own take the stock palette's color
+    (the Nova's wheels were white). Parts with one keep it as it is, and the glass its color."""
+    stock = palette_lin(install, STOCK_PALETTE)
+    return {**NO_PALETTE, "untinted": {ch: stock[ch] for ch in CHANNELS}} if stock else NO_PALETTE
+
+
+def _entry(pal: dict, ch: str, tint: list[float]) -> list[float]:
+    """The palette's color for a part whose own tint is this."""
+    return (pal.get("untinted") or pal)[ch] if min(tint) > 0.99 else pal[ch]
 
 
 def _linear(c: int) -> float:
@@ -1520,7 +1534,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                     k = _palette_layer_tint(own)
                     _set_paint(pbr, new[ch], [c * t for c, t in zip(new["spec"][ch], k)], True)
                 else:
-                    _set_paint(pbr, new[ch], new["spec"][ch])
+                    _set_paint(pbr, _entry(new, ch, _palette_layer_tint(own)), new["spec"][ch])
                 changed += 1
             continue
         if mi in mounted and not (m.get("name") or "").lower().startswith(prefix):
@@ -1579,7 +1593,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             # the panel's own tint scales its palette color: the Sharktooth's "Mid" panels
             # are its beige at 0.58, darker than its "Light" ones
             k = _palette_layer_tint(sm)
-            tint = [c * t for c, t in zip(new[ch], k)]
+            tint = [c * t for c, t in zip(_entry(new, ch, k), k)]
             blank = _filler_metal(sm)
             bare = _bare_metal(sm) and (not blank or _dark_chrome(tint, new["spec"][ch]))
             # (the panel's tint scales a chrome paint on such a blank as well: the Idris
@@ -1720,7 +1734,7 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
             else:       # the export left the ship white: its material may name its colors
                 pkg = paint_package(install, settings, asset, log)
                 rel = material_palette(pkg, asset["record"]) if pkg else ""
-                pal, old = (palette_lin(install, rel) if rel else None) or NO_PALETTE, UNPAINTED
+                pal, old = (palette_lin(install, rel) if rel else None) or _no_palette(install), UNPAINTED
             return _repainted(install, settings, asset, glb, DEFAULT, old, pal, log) if pal else glb
         except Exception as e:  # noqa: BLE001  the plain export still shows the ship
             log(f"default paint skipped: {e}")
@@ -1746,7 +1760,7 @@ def _swapped(install: Install, settings: dict, asset: dict, glb: Path, paint: st
         xml = shipmaterials.file_text(install, settings, mtl, log)
         named = _rel(shipmaterials.default_palette(xml)) if xml else ""
         rel = re.sub(r"(\.(json|xml))?$", ".json", named, count=1) if named else ""
-    new = palette_lin(install, rel) if rel else palette_lin(install, default) if default else NO_PALETTE
+    new = palette_lin(install, rel) if rel else palette_lin(install, default) if default else _no_palette(install)
     if not old or not new:
         raise ValueError(f"couldn't read the colors of {tag}")
     return _repainted(install, settings, asset, glb, paint, old, new, log, tag, swaps)
