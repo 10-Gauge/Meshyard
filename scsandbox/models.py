@@ -643,32 +643,112 @@ def bare_metal_color(semantic: dict | None) -> list[float] | None:
     return spec
 
 
+# the spec color every plain paint has; more than this over black is metal
+PLAIN_SPEC = 0.05
+# a base texture at least this light and this gray (mean of its pixels, 0-1) only adds detail
+DETAIL_TEXTURE = 0.8
+# marks a layered material whose color was looked at (its texture is only read once)
+OWN_COLOR = "own_color"
+
+
+def layered_color(semantic: dict | None) -> tuple[list[float], bool] | None:
+    """(linear rgb, whether it is metal) of a layered material (LayerBlend_V2: guns, ship
+    components) by its main layer: the layer's tint, on metal its spec color scaled by the
+    tint. A black tint on metal is one nobody set (the P4-AR's copper, polished aluminum).
+    None where the layer says nothing: a white paint."""
+    layers = (semantic or {}).get("layer_manifest") or []
+    if not layers:
+        return None
+    snap = layers[0].get("layer_snapshot") or {}
+    text = next((a.get("value") for a in layers[0].get("authored_attributes") or [] if a.get("name") == "TintColor"), None)
+    try:
+        tint = [float(v) for v in str(text or "1,1,1").split(",")[:3]]
+        diffuse = [float(v) for v in snap["diffuse"][:3]]
+        spec = [float(v) for v in snap["specular"][:3]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if min(len(tint), len(diffuse), len(spec)) < 3:
+        return None
+    if max(diffuse) <= 0.05 and max(spec) > PLAIN_SPEC:
+        return ([s * t for s, t in zip(spec, tint)] if max(tint) > 0 else spec), True
+    if min(diffuse) < 0.7:      # (lighter ones scale a detail map)
+        tint = [d * t for d, t in zip(diffuse, tint)]
+    return None if min(tint) > 0.99 else (tint, False)
+
+
 def fix_metal_color(glb: Path, log=print) -> int:
-    """Give bare metal its own color. The viewer's export multiplies a metal layer's diffuse
-    map and tint into the base color, though neither shows on metal: the Alpha Wolf's
-    engines came out black, with their grease texture as hard blotches. Parts in a palette
-    color are left to the paint step. Returns materials fixed."""
+    """Give bare metal and layered materials their own color. The viewer's export multiplies
+    a metal layer's diffuse map and tint into the base color, though neither shows on metal:
+    the Alpha Wolf's engines came out black, with their grease texture as hard blotches. On
+    layered materials it leaves the tint out (white guns on the Hornet F7A Mk II), counts it
+    twice, or adds another layer's map. Parts in a palette color are left to the paint step,
+    without such a map. Returns materials fixed."""
+    looks: dict[int, tuple[bool, bool]] = {}
+
+    def texture(doc: dict, ref: dict) -> tuple[bool, bool]:
+        """(only adds detail, is one flat color)"""
+        import io
+
+        import numpy as np
+        from PIL import Image
+        i = ref.get("index")
+        if i not in looks:
+            try:
+                view = doc["bufferViews"][doc["images"][doc["textures"][i]["source"]]["bufferView"]]
+                with open(glb, "rb") as f:      # (only this image: a ship's file can be huge)
+                    f.seek(12)
+                    f.seek(20 + struct.unpack("<I", f.read(4))[0] + 8 + view.get("byteOffset", 0))
+                    img = Image.open(io.BytesIO(f.read(view["byteLength"])))
+                a = np.asarray(img.convert("RGB").resize((64, 64)), float) / 255.0
+                mean = a.mean(axis=(0, 1))
+                looks[i] = bool(mean.min() >= DETAIL_TEXTURE and np.ptp(mean) < 0.03), bool(a.std(axis=(0, 1)).max() < 0.06)
+            except (KeyError, IndexError, TypeError, OSError, ValueError):
+                looks[i] = True, False
+        return looks[i]
     fixed = 0
 
     def edit(doc) -> bool:
         nonlocal fixed
+        looked = False
         for m in doc.get("materials", []):
             ex = m.get("extras") or {}
-            if str(ex.get("shader") or "").lower() != "hardsurface" or ex.get("palette_tint"):
-                continue
-            spec = bare_metal_color(ex.get("semantic"))
-            if spec is None:
-                continue
+            shader = str(ex.get("shader") or "").lower()
             pbr = m.setdefault("pbrMetallicRoughness", {})
-            cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
-            color = [*spec, cur[3] if len(cur) > 3 else 1.0]
-            same = all(abs(x - y) < 1e-4 for x, y in zip(cur, color))
-            if same and "baseColorTexture" not in pbr and pbr.get("metallicFactor", 1.0) == 1.0:
+            ref = pbr.get("baseColorTexture")
+            if shader == "layerblend_v2" and m.get("alphaMode", "OPAQUE") == "OPAQUE":
+                if ex.get(OWN_COLOR) or not ex.get("semantic"):
+                    continue
+                ex[OWN_COLOR] = True
+                looked = True
+                if ex.get("palette_tint"):
+                    if ref and texture(doc, ref) == (False, True):
+                        pbr.pop("baseColorTexture")
+                        fixed += 1
+                    continue
+                found = layered_color(ex.get("semantic"))
+                if found is None:
+                    continue
+                color, metal = found
+                drop = bool(ref) and (metal or not texture(doc, ref)[0])
+            elif shader == "hardsurface" and not ex.get("palette_tint"):
+                color, metal = bare_metal_color(ex.get("semantic")), True
+                if color is None:
+                    continue
+                drop = bool(ref)
+            else:
                 continue
-            pbr["baseColorFactor"], pbr["metallicFactor"] = color, 1.0
-            pbr.pop("baseColorTexture", None)
+            cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+            color = [*color, cur[3] if len(cur) > 3 else 1.0]
+            same = all(abs(x - y) < 1e-4 for x, y in zip(cur, color))
+            # (StarBreaker 0.4 marks plain paint as metal)
+            shine = 1.0 if metal else pbr.get("metallicFactor", 1.0) if "metallicRoughnessTexture" in pbr else 0.0
+            if same and not drop and pbr.get("metallicFactor", 1.0) == shine:
+                continue
+            pbr["baseColorFactor"], pbr["metallicFactor"] = color, shine
+            if drop:
+                pbr.pop("baseColorTexture")
             fixed += 1
-        return fixed > 0
+        return looked or fixed > 0
 
     try:
         _edit_glb_json(glb, edit)
@@ -676,7 +756,7 @@ def fix_metal_color(glb: Path, log=print) -> int:
         glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
         return 0
     if fixed:
-        log(f"gave {fixed} bare metal material(s) their own color")
+        log(f"gave {fixed} metal or layered material(s) their own color")
     return fixed
 
 

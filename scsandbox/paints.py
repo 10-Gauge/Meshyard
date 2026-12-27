@@ -31,12 +31,24 @@ CHANNELS = ("primary", "secondary", "tertiary")
 METAL_SPEC = 0.2
 # a tint this bright (linear) hides its shine; the darker it is, the more the two add up
 SHINE_TINT = 0.35
+# from the first of these tints up (linear) the tint starts to say what color a shiny paint
+# is, from the second on it alone does, but for this share of the shine
+TINT_RULES = (0.06, 0.1)
+TINT_SHINE = 0.02
+# the lightest a colored one gets (its strongest channel, linear)
+COLOR_LIGHT = 0.75
 # a sheen whose gradient image has less color than this (mean, 0-1) is hardly one
 SHEEN_COLOR = 0.07
 # the spec color plain paint has anyway: a colored one is a finish of its own above the
 # first value (the Wolf Wikelo War, 0.08 over black, is black with a hint of bronze), a
 # gray one only gloss up to the second (paints named black go up to 0.13)
 PLAIN_SPEC = (0.065, 0.14)
+# between these specs a gray one over black goes from only gloss to showing all of itself
+STEEL_SPEC = (0.131, 0.19)
+# the spec color every plain paint has, stencils too
+PLAIN_GLOSS = 0.05
+# the least a stencil with its own color shows on an iridescent paint
+SHEEN_STENCIL = 0.12
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 # how far past its mask's edge a paint goes, as a share of the mask: the picture under it
@@ -44,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 37   # bump to repaint cached painted models
+LIVERY_VERSION = 38   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -598,12 +610,25 @@ def _dark_chrome(color: list[float], spec: list[float]) -> bool:
     return max(color) < 0.001 and hi > PLAIN_SPEC[1] and hi - min(spec) < 0.25 * hi
 
 
+def _saturation(c: list[float]) -> float:
+    """How strongly colored a linear rgb is: 0 gray, 1 pure."""
+    hi = max(c)
+    return (hi - min(c)) / hi if hi > 0 else 0.0
+
+
+def _ramp(v: float, start: float, end: float) -> float:
+    return max(0.0, min(1.0, (v - start) / (end - start)))
+
+
 def _finish_color(color: list[float], spec: list[float]) -> list[float]:
     """What a paint looks like, its tint and its shine together. Many finishes keep their
-    color in the shine: the Meteor Wikelo Sneak's silver is gray under a pale mint, the
-    blue of the RSI Blue Black Red is black under a blue. A bright tint covers its shine
-    (the Constellation Taurus stays yellow under its gray gloss), and a metallic finish
-    with a bright tint shows its spec alone."""
+    color in the shine: gold is dark brown under gold, the blue of the RSI Blue Black Red
+    is black under a blue. A bright tint covers its shine (the Constellation Taurus stays
+    yellow under its gray gloss). In between, the tint says which color it is and the shine
+    how bright, unless the shine is much the stronger color of the two (the Syulen's
+    bronze over gray): the Sabre Firebird Wikelo's tan is a brown under white, and the
+    Meteor Wikelo Sneak's silver a gray under a pale mint."""
+    lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]  # noqa: E731
     hi = max(spec)
     dark = max(0.0, 1.0 - max(color) / SHINE_TINT)
     if _metal_paint(color, spec):
@@ -612,11 +637,28 @@ def _finish_color(color: list[float], spec: list[float]) -> list[float]:
         colored = min(1.0, (hi - min(spec)) / (0.4 * hi))
         plain = PLAIN_SPEC[1] + (PLAIN_SPEC[0] - PLAIN_SPEC[1]) * colored
         share = max(0.0, 1.0 - plain / hi) * dark
+        # over black there is nothing else to see: just past plain gloss it is bare steel
+        # (the gray hull of the Constellation Mk V Centaurus, 0.18)
+        share = max(share, _ramp(hi, *STEEL_SPEC) * (1.0 - _ramp(max(color), 0.003, 0.02)))
+        # a dark gray under a shine with a cast of its own shows all of that too (the blue
+        # gray patches of the Hornet's Silver Bluesilver camo); black stays black, and a
+        # black with a pure orange shine (the Polaris's) too
+        cast = colored * (1.0 - _ramp(_saturation(color), 0.1, 0.3)) * (1.0 - _ramp(_saturation(spec), 0.6, 0.9))
+        share = max(share, cast * _ramp(hi, 0.05, PLAIN_SPEC[0]) * _ramp(max(color), 0.01, 0.02) * dark)
         out = [c + s * share for c, s in zip(color, spec)]
     else:
         return list(color)
     top = max(1.0, *out)
-    return [v / top for v in out]
+    out = [v / top for v in out]
+    sat = _saturation(color)
+    own = _ramp(max(color), *TINT_RULES) * (1.0 - _ramp(_saturation(spec) - sat, 0.3, 0.6))
+    if own > 0.0 and out != list(color):
+        hue = [c + TINT_SHINE * s for c, s in zip(color, spec)]
+        # a strong color doesn't get as light as silver: past this it would wash out
+        most = 1.0 - (1.0 - COLOR_LIGHT) * _ramp(sat, 0.0, 0.3)
+        k = max(1.0, min(lum(out) / lum(hue), most / max(hue)))     # never darker than its tint
+        out = [min(1.0, o + (h * k - o) * own) for o, h in zip(out, hue)]
+    return out
 
 
 def _layer_spec(sm: dict | None) -> list[float] | None:
@@ -751,11 +793,16 @@ def _rgb_param(sm: dict, name: str) -> list[float] | None:
 def _stencil_specs(sm: dict):
     """(colors per stencil channel, opacity) when the stencil marks colored specular
     flecks rather than darker paint (StencilTintOverride 0 with spec colors: the Railen's
-    pink, teal or grey sparkle); None otherwise."""
+    pink, teal or grey sparkle); None otherwise. One that only repeats plain paint's gloss,
+    or is no brighter than the stencil's own color, marks paint in that color: the white
+    and blue of the Golem's stripes, the Hull B's black."""
     if _param(sm, "StencilTintOverride", 1) != 0:
         return None
     c1, c2 = _rgb_param(sm, "StencilSpecularColor"), _rgb_param(sm, "StencilSpecularColor2")
     if not c1:
+        return None
+    own = _rgb_param(sm, "StencilDiffuseColor")
+    if own and max(c1) <= max(PLAIN_GLOSS, *own):
         return None
     return [c1, c2 or c1], max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))
 
@@ -804,6 +851,14 @@ def camo_colors(colors: list[list[float]]) -> list[list[float]]:
     top = max((v for c in colors for v in c), default=0.0)
     k = (CAMO_LIGHT / top) ** 0.5 if 0.0 < top < CAMO_LIGHT else 1.0
     return [[v * k for v in c] for c in colors]
+
+
+def _stencil_opacity(sm: dict) -> float:
+    """How much of a stencil shows. Under an iridescent finish it shapes the sheen too, so
+    even one of 1 or 2% is easy to see in the game: the fine rings all over the Wikelo
+    Meteor and Wolf. Elsewhere so faint a stencil is as good as invisible (the Aurora's)."""
+    v = max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))
+    return max(v, SHEEN_STENCIL) if v > 0 and _param(sm, "IridescenceStrength", 0.0) > 0 else v
 
 
 def _shares_surface(w) -> bool:
@@ -1400,7 +1455,13 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             ch = CHANNELS[k - 1]
             cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
             if all(abs(cur[i] - old[ch][i]) <= MATCH for i in range(3)):
-                _set_paint(pbr, new[ch], new["spec"][ch])
+                # (chrome on a metal layer is metal here too: the Idris Ironcore's turrets)
+                own = ex.get("semantic")
+                if _bare_metal(own) and _dark_chrome(new[ch], new["spec"][ch]):
+                    k = _palette_layer_tint(own)
+                    _set_paint(pbr, new[ch], [c * t for c, t in zip(new["spec"][ch], k)], True)
+                else:
+                    _set_paint(pbr, new[ch], new["spec"][ch])
                 changed += 1
             continue
         if mi in mounted and not (m.get("name") or "").lower().startswith(prefix):
@@ -1457,7 +1518,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             tint = [c * t for c, t in zip(new[ch], k)]
             blank = _filler_metal(sm)
             bare = _bare_metal(sm) and (not blank or _dark_chrome(tint, new["spec"][ch]))
-            _set_paint(pbr, tint, new["spec"][ch], bare)
+            # (the panel's tint scales a chrome paint on such a blank as well: the Idris
+            # Ironcore's panels are different grays)
+            shine = [c * t for c, t in zip(new["spec"][ch], k)] if bare and blank else new["spec"][ch]
+            _set_paint(pbr, tint, shine, bare)
             # (on a metal layer a chrome paint, the Ironclad Dauntless's, stays metal)
             if not bare and not _metal_paint(tint, new["spec"][ch]) \
                     and "metallicRoughnessTexture" not in pbr:
@@ -1505,9 +1569,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                     png, mr = stencil_flecks(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1], *flecks)
                     pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 elif camo:
+                    # (one color has nothing to be told from: the Hull B's stripes stay black)
+                    several = any(c != camo[0] for c in camo)
                     png, mr = stencil_camo(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
-                                           camo_colors(camo),
-                                           max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling), None
+                                           camo_colors(camo) if several else camo, _stencil_opacity(sm), tiling), None
                     if png:
                         pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 elif _param(sm, "StencilTintOverride", 0) > 0:

@@ -809,3 +809,98 @@ def test_a_turret_in_the_hulls_own_material_wears_its_special_skin():
     assert all(p["baseColorFactor"] == [1, 1, 1, 1] for p in rest)
     paints.repaint(doc, b"", paints.UNPAINTED, pal, ("tank", own, None), stock=True, mounts=True)     # in a paint
     assert doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3] == pal["primary"]
+
+
+def test_the_tint_says_what_color_a_shiny_paint_is():
+    lin = lambda h: [paints._linear(int(h[i:i + 2], 16)) for i in (0, 2, 4)]  # noqa: E731
+    look = lambda tint, spec: paints._finish_color(lin(tint), lin(spec))  # noqa: E731
+    tan = look("856D55", "E6E6E6")                           # Sabre Firebird Wikelo: came out gray white
+    assert tan[0] > 1.25 * tan[1] > 1.4 * tan[2] and tan[0] > 2 * lin("856D55")[0]
+    mint = look("5C5C5C", "7A9687")                          # Meteor Wikelo Sneak: silver, no longer green
+    assert mint[1] < 1.12 * mint[0]
+    assert look("726883", "FFCCA3")[0] > lin("726883")[0]    # never darker than its tint
+    steel, gunmetal = look("000000", "757575")[0], look("000000", "717171")[0]
+    assert 0.1 < steel < 0.18 and 0.05 < gunmetal < steel    # Constellation Mk V Centaurus, X1 Force
+    assert look("000000", "656565") == [0.0] * 3             # paints named black
+    assert look("2F2F2F", "3F4A56")[2] > 0.1                 # Hornet Silver Bluesilver's patches
+    orange = look("212121", "532F03")                        # Zeus: black under an orange shine
+    assert max(orange) < 0.04
+
+
+def test_a_faint_stencil_shows_under_an_iridescent_finish():
+    """The fine rings on the Wikelo Meteor and Wolf have an opacity of 1 to 5%."""
+    faint = {"public_params": {"StencilOpacity": 0.02, "IridescenceStrength": 1.0}}
+    assert paints._stencil_opacity(faint) == paints.SHEEN_STENCIL
+    assert paints._stencil_opacity({"public_params": {"StencilOpacity": 0.02}}) == 0.02      # the Aurora's
+    assert paints._stencil_opacity({"public_params": {"StencilOpacity": 0.0, "IridescenceStrength": 1.0}}) == 0
+    assert paints._stencil_opacity({"public_params": {"StencilOpacity": 0.7, "IridescenceStrength": 1.0}}) == 0.7
+
+
+def test_a_stencil_with_only_plain_gloss_is_paint():
+    """The Golem's white and blue stripes, the Wikelo Intrepid's hexagons: 0.04 is no fleck."""
+    sm = _camo_material(StencilSpecularColor="0.04,0.04,0.04", StencilDiffuseColor="0.002,0.227,0.356")
+    assert paints._stencil_specs(sm) is None and paints._stencil_paints(sm)[0] == [0.002, 0.227, 0.356]
+    grey = _camo_material(StencilSpecularColor="0.122,0.122,0.122", StencilDiffuseColor="0.13,0.136,0.138")
+    assert paints._stencil_specs(grey) is None                                               # the Vanguard's
+    pink = _camo_material(StencilSpecularColor="0.855,0.112,0.407", StencilDiffuseColor="0.025,0.012,0.021")
+    assert paints._stencil_specs(pink)[0][0] == [0.855, 0.112, 0.407]                        # the Railen's
+
+
+def _layer_of(tint, diffuse, spec):
+    return {"layer_manifest": [{"layer_snapshot": {"diffuse": [diffuse] * 3, "specular": spec},
+                                "authored_attributes": [{"name": "TintColor", "value": tint}]}]}
+
+
+def test_layered_materials_get_their_layers_color(tmp_path):
+    import io
+
+    from PIL import Image
+
+    def image(v):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (v, v, v)).save(buf, "PNG")
+        return buf.getvalue()
+    dark, light = image(20), image(240)
+    doc = {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(dark) + len(light)}],
+           "bufferViews": [{"buffer": 0, "byteLength": len(dark)}, {"buffer": 0, "byteOffset": len(dark), "byteLength": len(light)}],
+           "images": [{"bufferView": 0, "mimeType": "image/png"}, {"bufferView": 1, "mimeType": "image/png"}],
+           "textures": [{"source": 0}, {"source": 1}], "materials": []}
+
+    def add(semantic, texture=None, **ex):
+        pbr = {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 1.0}
+        if texture is not None:
+            pbr["baseColorTexture"] = {"index": texture}
+        doc["materials"].append({"extras": {"shader": "LayerBlend_V2", "semantic": semantic, **ex}, "pbrMetallicRoughness": pbr})
+    bronze = [0.26, 0.19, 0.12]
+    add(_layer_of("0.0056,0.0056,0.0056", 1.0, [0.033] * 3))        # Hornet F7A Mk II wing guns: came out white
+    add(_layer_of("0,0,0", 0.007, bronze))                          # P4-AR copper: came out black
+    add(_layer_of("0.5,0.5,0.5", 0.0, bronze), 0)
+    add(_layer_of("0.4,0.4,0.4", 1.0, [0.033] * 3), 0)              # another layer's map
+    add(_layer_of("0.4,0.4,0.4", 1.0, [0.033] * 3), 1)              # only detail
+    add(_layer_of("1,1,1", 1.0, [0.033] * 3), 0)                    # its map is its color
+    add(_layer_of("1,1,1", 0.0, [1.0] * 3), 0, palette_tint=1)
+    glb = tmp_path / "gun.glb"
+    models._write_glb(glb, doc, dark + light)
+    assert models.fix_metal_color(glb, lambda *_: None) == 6
+    got = [m["pbrMetallicRoughness"] for m in models._read_glb(glb)[0]["materials"]]
+    assert [round(p["baseColorFactor"][0], 4) for p in got] == [0.0056, 0.26, 0.13, 0.4, 0.4, 1.0, 1.0]
+    assert ["baseColorTexture" in p for p in got] == [False, False, False, False, True, True, False]
+    assert [p["metallicFactor"] for p in got[:5]] == [0.0, 1.0, 1.0, 0.0, 0.0]
+    before = glb.stat().st_mtime_ns
+    assert models.fix_metal_color(glb, lambda *_: None) == 0 and glb.stat().st_mtime_ns == before
+
+
+def test_a_chrome_paint_keeps_the_tints_of_the_panels():
+    """The Idris Ironcore: every panel was the same light gray, its turrets near black."""
+    blank = {"layer_manifest": [{"layer_snapshot": {"diffuse": [1.0] * 3, "specular": [1.0] * 3, "metallic": 1.0},
+                                 "authored_attributes": [{"name": "TintColor", "value": "0.5,0.5,0.5"}]}]}
+    old = _pal([124, 134, 112], [70, 74, 64], [161, 135, 83])
+    new = dict(_pal([0, 0, 0], [0, 0, 0], [0, 0, 0]), spec={c: [0.144] * 3 for c in paints.CHANNELS})
+    doc = {"materials": [
+        {"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {}},
+        {"name": "turret", "extras": {"palette_tint": 1, "semantic": blank},
+         "pbrMetallicRoughness": {"baseColorFactor": [*old["primary"], 1.0]}}]}
+    paints.repaint(doc, b"", old, new, ("Ship", {"Panel": {**_sub("primary"), **blank}}, None))
+    for m in doc["materials"]:
+        assert m["pbrMetallicRoughness"]["baseColorFactor"][:3] == [0.072] * 3
+        assert m["pbrMetallicRoughness"]["metallicFactor"] == 1.0
