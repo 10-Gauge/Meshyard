@@ -1203,6 +1203,35 @@ def test_freeing_a_filament_for_glass_spares_the_big_hull_colors():
     assert len({paint.slot[i] for i in (0, 1, 2)}) == 3
 
 
+def test_specks_give_their_filament_to_a_color_the_model_shows_more_of():
+    """The PTV: brown seats printed in the hull's green while a few light bolts had two
+    of the six filaments."""
+    import numpy as np
+    from scsandbox import printprep
+    seat, bumper, green, bolt, wheel, tyre, light, glass = range(8)
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[70, 58, 44], [53, 52, 52], [62, 68, 51], [95, 95, 87], [23, 23, 24],
+                             [42, 42, 42], [144, 144, 144], [255, 255, 255]], float)
+    paint.glass = np.arange(8) == glass
+    paint.pattern_colors = []
+    area = np.array([11.7, 34, 16.8, 0.4, 11.7, 14.9, 0.3, 10.3])
+    paint.choose_filaments(np.arange(8), area, 6)
+    assert len(paint.hexes) == 6
+    assert paint.slot[seat] not in (paint.slot[green], paint.slot[bumper])
+    assert paint.slot[glass] == paint.glass_filament and list(paint.slot).count(paint.glass_filament) == 1
+    # two dark grays aren't worth a filament each
+    assert paint.slot[bumper] == paint.slot[tyre]
+    # small details keep a filament where nothing bigger needs it
+    area[seat] = 0.5
+    paint.choose_filaments(np.arange(8), area, 6)
+    assert paint.slot[bolt] != paint.slot[light]
+    # and so does a pattern's color, however little there is of it
+    area[seat] = 11.7
+    paint.pattern_colors = [[green, bolt], [green, light]]
+    paint.choose_filaments(np.arange(8), area, 6)
+    assert len({paint.slot[i] for i in (green, bolt, light)}) == 3
+
+
 def test_filament_colors_do_not_hang_on_one_lucky_start():
     """The Asgard: its grey engines printed in the hull's beige while a few light bits
     kept a filament, or not, depending on how the surface happened to be sampled."""

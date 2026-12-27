@@ -618,6 +618,8 @@ class SurfacePaint:
             if slot is None:
                 centers, slot, k = np.vstack([centers, tone]), k, k + 1
             lab = np.where(self.glass, slot, lab)
+        centers, lab, slot = self._use_slots(centers, lab, hull if glass else weight, colors, slot if glass else None)
+        k = len(centers)
         order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
         rank = np.empty(k, int)
         rank[order] = np.arange(k)
@@ -657,6 +659,65 @@ class SurfacePaint:
             if off < least * (1 - 1e-9):
                 best, least = found, off
         return best
+
+    def _use_slots(self, centers, lab, weight, colors: int, glass_slot: int | None = None):
+        """Give two colors that share a filament one each when both cover HULL_SHARE of the
+        model and anyone could tell them apart: out of a free filament, else out of one that
+        covers next to nothing (SPECK_SHARE). A few light bolts kept a filament while the
+        PTV's brown seats were printed in its green. Returns (centers, labels, glass slot)."""
+        L, total = _lab(self.colors), weight.sum()
+        for _ in range(colors):
+            best = None
+            for f in range(len(centers)):
+                ids = np.nonzero((lab == f) & (weight > 0))[0]
+                if f == glass_slot or len(ids) < 2 or weight[ids].sum() < 2 * HULL_SHARE * total:
+                    continue
+                gap = _apart(L[ids][:, None], L[ids][None])
+                big = weight[ids] >= HULL_SHARE * total / 4      # (what a split starts from isn't a speck)
+                gap[~big] = gap[:, ~big] = 0.0
+                a, b = np.unravel_index(np.argmax(gap), gap.shape)
+                if gap[a, b] < SPLIT_DE:
+                    continue
+                second = _apart(L[ids], L[ids[b]]) < _apart(L[ids], L[ids[a]])
+                w = weight[ids]
+                sides = [w[~second].sum(), w[second].sum()]
+                if min(sides) < HULL_SHARE * total:
+                    continue
+                new = np.array([np.average(self.colors[ids[side]], axis=0, weights=w[side]) for side in (~second, second)])
+                rest = np.delete(centers, f, axis=0)
+                if len(rest) and _apart(_lab(new)[:, None], _lab(rest)[None]).min() < SLOT_DE:
+                    continue        # (it would only double a filament there is)
+                near = float(_apart(*_lab(new)))
+                if near >= SPLIT_DE and (best is None or min(sides) * near > best[0]):
+                    best = (min(sides) * near, f, ids[second], new)
+            if best is None:
+                break
+            _, f, moved, new = best
+            if len(centers) >= colors:
+                gone = self._speck(centers, lab, weight, (f, glass_slot))
+                if gone is None:
+                    break
+                lab, centers = lab.copy(), centers.copy()
+                d = np.linalg.norm(_lab(centers) - _lab(centers[gone]), axis=1)
+                d[[i for i in (gone, glass_slot) if i is not None]] = np.inf
+                lab[lab == gone] = int(np.argmin(d))
+                spare = gone
+            else:
+                lab, spare = lab.copy(), len(centers)
+                centers = np.vstack([centers, new[1:]])
+            centers[f], centers[spare] = new
+            lab[moved] = spare
+        return centers, lab, glass_slot
+
+    def _speck(self, centers, lab, weight, keep) -> int | None:
+        """The filament that covers least, if that is under SPECK_SHARE and no pattern needs it."""
+        w = np.bincount(lab, weights=weight, minlength=len(centers))
+        for a, b in self._pattern_pairs(weight):
+            if lab[a] != lab[b]:
+                w[[lab[a], lab[b]]] = np.inf
+        w[[i for i in keep if i is not None]] = np.inf
+        least = int(np.argmin(w))
+        return least if w[least] < SPECK_SHARE * weight.sum() else None
 
     def _around_glass(self, seen, area, points) -> np.ndarray:
         """The printed area of each source color within GLASS_AROUND_MM of glass."""
@@ -783,6 +844,10 @@ GLASS_AROUND_MM = 2.0
 GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
 HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
+SPLIT_DE = 11.0          # two colors sharing a filament get one each from this far apart (the PTV's
+                         # brown seats and green hull are 11.7, grays that pass for one color 10)
+SLOT_DE = 8.0            # a color given a filament of its own is at least this far from the others
+SPECK_SHARE = 0.01       # a filament for less than this can go to a color the hull shows more of
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
@@ -795,6 +860,14 @@ def _lab(rgb: np.ndarray) -> np.ndarray:
     xyz /= np.array([0.95047, 1.0, 1.08883])
     f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def _apart(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """How different two L*a*b* colors look: CIE76 or CIEDE2000, whichever says more. The
+    first makes little of a brown next to a dark green, the second of two dark grays."""
+    from skimage.color import deltaE_ciede2000
+    a, b = np.broadcast_arrays(a, b)
+    return np.maximum(np.linalg.norm(a - b, axis=-1), deltaE_ciede2000(a, b))
 
 
 def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray, k: int, apart=()):
