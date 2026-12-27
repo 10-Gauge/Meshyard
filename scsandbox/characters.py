@@ -13,12 +13,13 @@ import hashlib
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 import trimesh
 
-from . import catalog, models, tools, wearpaint
+from . import catalog, models, skinpaint, tools, wearpaint
 from .installs import Install
 
 BODIES = {
@@ -324,8 +325,10 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log):
     body_tree = None
     for label, skin, m in meshes:
         r = body_rig if label == "body" else export_rig(install, settings, skin, log)
-        if r is not None and r.count == len(m.vertices):
-            m.vertices = rig.skin(m.vertices, r.J, r.W, r.names, rig.expand(D, r, body_rig.parent))
+        copies = _copies(m.vertices, r.count) if r is not None else 0
+        if copies:
+            m.vertices = rig.skin(m.vertices, np.tile(r.J, (copies, 1)), np.tile(r.W, (copies, 1)), r.names,
+                                  rig.expand(D, r, body_rig.parent))
         else:  # weights from the nearest point of the body
             if body_tree is None:
                 body_tree = cKDTree(rest_body)
@@ -339,6 +342,27 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log):
     if pose == "relaxed" and weapon.kind != "pistol":
         _rest_on_back(w, np.vstack([m.vertices for _, _, m in meshes]))
     return w
+
+
+def _stacked(meshes, label: str) -> tuple[np.ndarray, np.ndarray]:
+    """The points and triangles of all the plain meshes of a label, as match_worn counts them."""
+    vs, fs, n = [], [], 0
+    for l, _, m in meshes:
+        if l == label:
+            vs.append(np.asarray(m.vertices))
+            fs.append(np.asarray(m.faces) + n)
+            n += len(m.vertices)
+    return np.vstack(vs), np.vstack(fs)
+
+
+def _copies(vertices, count: int) -> int:
+    """How many times a mesh repeats the skeleton export's points: once, or once for each of
+    its parts (the two eyes), or 0 when they are not the same points."""
+    k = len(vertices) // count if count else 0
+    if not k or k * count != len(vertices):
+        return 0
+    v = np.asarray(vertices).reshape(k, count, 3)
+    return k if k == 1 or np.allclose(v, v[:1], atol=1e-5) else 0
 
 
 def _rest_on_back(w, body_v, overlap=0.004):
@@ -412,6 +436,9 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     out.parent.mkdir(exist_ok=True)
     if out.exists() and out.stat().st_size > 0:
         return out, name
+    painter = skinpaint.Painter(install, settings, log)
+    if head:
+        pieces[2:2] = painter.extras(head, body)
     meshes = []
     for label, skin in pieces:
         try:
@@ -433,13 +460,18 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
             painted[label] = match
         elif glb:
             log(f"  {a['name']}: its painted model doesn't line up with the worn mesh, left unpainted")
+    for label, parts in _skin_parts(install, settings, painter, body, head, meshes, log).items():
+        painted[label] = parts
+    # their normals at rest: moving the points drops them, and the parts would show every triangle
+    rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
+    own_n = {id(part): np.array(part.vertex_normals) for parts in painted.values() for part, _ in parts}
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
         w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log)
         if w is not None:
             extra.append(("weapon", None, w))
-    for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head")]:
+    for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head") and l not in painted]:
         _plain_paint(m, SKIN_TONE)
     scene = trimesh.Scene()
     # glTF from StarBreaker faces -Z; turn the figure to face +Z, which the print
@@ -455,23 +487,62 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         scene.add_geometry(m, node_name=name_, geom_name=name_)
         added += 1
     for label, parts in painted.items():
-        now = np.vstack([m.vertices for l, _, m in meshes if l == label])   # posed, or at rest
+        now, faces = _stacked(meshes, label)   # posed, or at rest
+        now_n = skinpaint.smooth_normals(now, faces)
         for i, (part, nn) in enumerate(parts):
+            painter.looks.keep(part)
+            normals = skinpaint.turn_along(own_n[id(part)], rest_n[label][nn], now_n[nn])
             part.vertices = now[nn]
             part.apply_transform(turn)
+            skinpaint.set_normals(part, normals @ turn[:3, :3].T)
             scene.add_geometry(part, node_name=f"{label}_{i}", geom_name=f"{label}_{i}")
             added += 1
-    scene.export(str(out))
+    tmp = out.with_name(out.stem + ".part.glb")
+    scene.export(str(tmp))
+    painter.looks.write(tmp)
+    models.replace_file(tmp, out)
     log(f"figure assembled from {added} meshes" + (f": {', '.join(labels)}" if labels else "")
-        + (f"; {len(painted)} of {len(worn_items)} items painted" if worn_items else ""))
+        + (f"; {len(painted.keys() & worn_items.keys())} of {len(worn_items)} items painted" if worn_items else ""))
     return out, name
 
 
-PAINT_VERSION = 3   # bump when figure colors change, so cached figures are rebuilt
-WORN_VERSION = 3    # bump to export the items' painted models again
+PAINT_VERSION = 4   # bump when figure colors change, so cached figures are rebuilt
+WORN_VERSION = wearpaint.VERSION
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
-SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for the bare body and the head
+SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for a body or head whose own materials can't be read
+
+
+def _skin_parts(install, settings, painter, body: str, head: str | None, meshes: list, log) -> dict[str, list]:
+    """The body, head, eyes and eyebrows in their own colors, matched to the plain meshes
+    like the worn items. Default eyebrows are also moved onto the head they go on."""
+    out = {}
+    rest = {l: (skin, m) for l, skin, m in meshes}
+    for label in ("head", "eyes", "eyebrows", "body"):      # the head first: the body takes its tone
+        if label not in rest:
+            continue
+        skin, mesh = rest[label]
+        try:
+            parts = _worn_parts(export_skin(install, settings, skin, log))
+            parts = (painter.head(parts, skin) if label == "head" else painter.eyes(parts, head, body)
+                     if label == "eyes" else painter.eyebrows(parts, skin) if label == "eyebrows"
+                     else painter.body(parts, skin))
+            match = match_worn(parts or [], mesh.vertices, mesh.referenced_vertices, whole=label != "eyebrows")
+            if match:
+                out[label] = match
+            if label == "eyebrows" and skin == skinpaint.BROWS[body][0]:
+                made_on = trimesh.load(str(export_skin(install, settings, skinpaint.BROWS[body][1], log)), force="mesh")
+                face = rest["head"][1]
+                if len(made_on.vertices) != len(face.vertices):
+                    raise ValueError("the head is another mesh")
+                mesh.vertices = skinpaint.follow_shape(mesh.vertices, made_on.vertices, face.vertices)
+        except (tools.ToolError, OSError, ValueError, LookupError, ET.ParseError) as e:
+            log(f"  {label}: no colors of its own ({str(e)[-150:]})")
+            if label in ("eyes", "eyebrows"):       # left out rather than drawn in the wrong place or color
+                out.pop(label, None)
+        if label in ("eyes", "eyebrows") and label not in out:
+            meshes[:] = [x for x in meshes if x[0] != label]
+    return out
 
 
 def export_worn(install: Install, settings: dict, asset: dict, body: str, log=print) -> Path | None:
@@ -499,6 +570,7 @@ def export_worn(install: Install, settings: dict, asset: dict, body: str, log=pr
     if not (out.exists() and out.stat().st_size > 0):
         return None
     wearpaint.paint_worn(out, install, settings, log)
+    models.clean_wear(out, log)     # off the parts whose layers can't be told apart
     return out
 
 
@@ -513,15 +585,17 @@ def _worn_parts(glb: Path) -> list:
         T, g = sc.graph[node]
         m = sc.geometry.get(g)
         if isinstance(m, trimesh.Trimesh) and len(m.faces):
+            normals = np.asarray(m.vertex_normals)[np.unique(m.faces)] @ np.linalg.inv(T[:3, :3])
             m = m.copy()
             # every part can carry a copy of the whole item's points, most of them out of place
             m.remove_unreferenced_vertices()
             m.apply_transform(T)
+            skinpaint.set_normals(m, skinpaint._unit(normals))      # the file's own, which a copy forgets
             out.append(m)
     return out
 
 
-def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None) -> list[tuple] | None:
+def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None, whole: bool = True) -> list[tuple] | None:
     """[(part, index of the worn mesh point under each of its points)], or None when the
     painted model doesn't cover the worn mesh. used marks the worn points that belong to a
     face; the others can lie anywhere and don't count.
@@ -529,7 +603,8 @@ def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None) ->
     The painted export and the plain worn mesh come from the same game mesh in the same
     bind pose, so every painted point lies on a worn one. Posing moves the worn mesh,
     and the painted points follow the points they sit on. Parts that lie elsewhere (a
-    first-person visor, a stored prop) are left out."""
+    first-person visor, a stored prop) are left out. whole: False lets parts of the worn
+    mesh stay uncovered."""
     from scipy.spatial import cKDTree
     if not parts or not len(rest):
         return None
@@ -546,6 +621,8 @@ def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None) ->
             covered.append(np.asarray(p.vertices))
     if not kept:
         return None
+    if not whole:
+        return kept
     d, _ = cKDTree(np.vstack(covered)).query(rest, workers=-1)
     return kept if np.mean(d < MATCH_M) >= 0.95 else None
 

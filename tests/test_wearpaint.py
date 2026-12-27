@@ -93,7 +93,16 @@ def test_palette_tints_the_layer_by_its_mode():
     metal = _layer("BaseLayer2", 0, (.5, .5, .5), (0, 0, 0), (.5, .5, .5), pal=1, mode=0)
     assert wearpaint.layer_color(metal, pal) == (pytest.approx([.6, .3, .1]), True)
     metal["palette_tint"] = 0                             # takes no palette entry
-    assert wearpaint.layer_color(metal, pal) == (pytest.approx([.5, .5, .5]), True)
+    assert wearpaint.layer_color(metal, pal) == (pytest.approx([.25, .25, .25]), True)
+
+
+def test_a_tint_colors_metal_unless_it_is_for_the_diffuse_only():
+    gold = _layer("BaseLayer1", 0, (.8, .45, .18), (.01, .01, .01), (1, 1, 1), mode=2)
+    assert wearpaint.layer_color(gold, None) == (pytest.approx([.8, .45, .18]), True)
+    dark = _layer("BaseLayer1", 0, (.03, .03, .03), (.01, .01, .01), (1, 1, 1), mode=0)
+    assert wearpaint.layer_color(dark, None) == (pytest.approx([.03, .03, .03]), True)     # still metal
+    plain = _layer("BaseLayer1", 0, (.8, .45, .18), (.01, .01, .01), (.6, .6, .6), mode=1)
+    assert wearpaint.layer_color(plain, None) == (pytest.approx([.6, .6, .6]), True)
 
 
 def test_hair_color_from_melanin_and_dye():
@@ -148,3 +157,102 @@ def test_texture_colors_are_read_from_the_game_once(monkeypatch, tmp_path):
     for _ in range(2):
         assert wearpaint._means_loader(None, {}, print)(layer) == {"TexSlot1": [1.0, 0.0, 0.0]}
     assert runs == ["extract_xml", "decode_stencil"]
+
+
+def _packed(uv):
+    """Vertex colors that place points on a decal sheet, as the game packs them."""
+    import math
+    out = []
+    for u, v in uv:
+        a, b = (int(math.floor((x + 0.5) / 4 * 4095 + 0.5)) for x in (u, v))
+        n = (a << 12) | b
+        out.append([n >> 16, (n >> 8) & 255, n & 255, 255])
+    return np.array(out, np.uint8)
+
+
+def test_decal_places_are_read_from_vertex_colors():
+    uv = np.array([[2.25, .5], [0, 0], [2.9, .75]])
+    assert np.allclose(wearpaint.decal_uv(_packed(uv)), uv, atol=.001)
+    assert np.allclose(wearpaint.decal_uv(_packed(uv).astype(np.float32) / 255), uv, atol=.001)
+    assert np.isnan(wearpaint.decal_uv(np.full((1, 4), 255, np.uint8))).all()      # a mesh without any
+
+
+def _sheet(path):
+    """Clear, with a red square in the middle of its left half."""
+    s = np.zeros((64, 64, 4), np.float32)
+    s[16:48, 8:24] = [1, 0, 0, 1]
+    return s
+
+
+def _with_decals(doc, bin_, uv):
+    from scsandbox.paints import _add_array
+    bin_, ai = _add_array(doc, bin_, np.zeros((len(uv), 4), np.float32), False)
+    view = doc["bufferViews"][doc["accessors"][ai]["bufferView"]]
+    raw = bytearray(bin_)
+    raw[view["byteOffset"]:view["byteOffset"] + 16 * len(uv)] = (_packed(uv).astype(np.float32) / 255).tobytes()
+    for p in doc["meshes"][0]["primitives"]:
+        p["attributes"]["COLOR_0"] = ai
+    sem = doc["materials"][0]["extras"]["semantic"]
+    sem["texture_slots"].append({"slot": "TexSlot9", "role": "decal_sheet", "path": "Objects/x_decals.tif"})
+    sem["authored_attributes"] = [{"name": "StringGenMask", "value": "%NORMAL_MAP%BLEND_MAP%DECALS"}]
+    return bytes(raw)
+
+
+def test_a_logo_is_drawn_where_the_mesh_puts_it(tmp_path):
+    from scsandbox import patterns
+    glb, doc, bin_ = _doc(tmp_path, JACKET[1:2])
+    n = doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]["count"]
+    uv = np.full((n, 2), [2.9, .9])                                    # a clear spot of the sheet
+    uv[:4] = [[2, 0], [2.5, 0], [2.5, 1], [2, 1]]                      # the first square shows its left half
+    bin_ = _with_decals(doc, bin_, uv)
+    bin_, _ = wearpaint.paint_doc(doc, bin_, _mask, load_sheet=_sheet)
+    models._write_glb(glb, doc, bin_, 2)
+    sc = trimesh.load(str(glb), force="scene")
+    marked = [g for g in sc.geometry.values() if g.visual.material.baseColorTexture is not None]
+    assert len(marked) == 1 and len(marked[0].faces) == 2
+    pattern = patterns.of_part(marked[0])                              # painted prints find it too
+    at = pattern.colors[pattern.at(np.array([[.5, .5], [.02, .02]]))]
+    assert at[0][0] > 200 and at[0][1] < 60                            # red in the middle
+    assert max(at[1]) < 60                                             # the cloth beside it
+    # the same material without the flag has the image but doesn't draw it
+    _, doc, bin_ = _doc(tmp_path, JACKET[1:2])
+    bin_ = _with_decals(doc, bin_, uv)
+    doc["materials"][0]["extras"]["semantic"]["authored_attributes"][0]["value"] = "%NORMAL_MAP%BLEND_MAP"
+    wearpaint.paint_doc(doc, bin_, _mask, load_sheet=_sheet)
+    assert not doc.get("images")
+
+
+def test_a_triangle_with_two_layers_shows_the_blend_map(tmp_path):
+    def fine(path):         # stripes far narrower than the squares
+        m = np.zeros((64, 64, 3))
+        m[:, np.arange(64) % 16 < 8, 1] = 1
+        m[:, np.arange(64) % 16 >= 8, 2] = 1
+        return m
+    glb, doc, bin_ = _doc(tmp_path, JACKET)
+    bin_, _ = wearpaint.paint_doc(doc, bin_, fine)
+    used = {p["material"] for me in doc["meshes"] for p in me["primitives"]}
+    assert used and all("baseColorTexture" in doc["materials"][i]["pbrMetallicRoughness"] for i in used)
+    models._write_glb(glb, doc, bin_, 2)
+    g = next(iter(trimesh.load(str(glb), force="scene").geometry.values()))
+    seen = np.asarray(g.visual.material.baseColorTexture.convert("RGB"))
+    assert len(np.unique(seen.reshape(-1, 3), axis=0)) == 2
+    # parts all in one layer stay plain, with no image to load
+    _, doc, bin_ = _doc(tmp_path, JACKET)
+    wearpaint.paint_doc(doc, bin_, _mask)
+    assert not doc.get("images")
+
+
+def test_worn_models_with_older_colors_are_made_again(tmp_path, monkeypatch):
+    glb, doc, bin_ = _doc(tmp_path, JACKET)
+    models._write_glb(glb, doc, bin_, 2)
+    assert not wearpaint.is_current(glb)
+    item = {"subcategory": "characters/human/clothing/pu_clothing/clothing_torso0"}
+    monkeypatch.setattr(models, "_record", lambda install, asset: None)
+    monkeypatch.setattr(models, "item_geometry_tag", lambda record: "Male")
+    monkeypatch.setattr(models, "worn_geometry_tag", lambda record: "Male")
+    assert models._old_worn_colors(None, item, glb)
+    assert not models._old_worn_colors(None, {"subcategory": "entities/spaceships"}, glb)      # never a ship
+    monkeypatch.setattr(wearpaint, "_mask_loader", lambda *a: _mask)
+    monkeypatch.setattr(wearpaint, "_means_loader", lambda *a: lambda layer: None)
+    wearpaint.paint_worn(glb, None, {})
+    assert wearpaint.is_current(glb) and not models._old_worn_colors(None, item, glb)

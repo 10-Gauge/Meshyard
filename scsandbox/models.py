@@ -91,6 +91,17 @@ def _export_again(glb: Path) -> bool:
     return (failed is None or time.monotonic() - failed > RETRY_AFTER_S) and _is_stand_in(glb)
 
 
+def _old_worn_colors(install: Install, asset: dict, glb: Path) -> bool:
+    """Armor and clothing painted by an older version of wearpaint."""
+    if "characters/human/" not in (asset.get("subcategory") or ""):
+        return False
+    from . import wearpaint
+    if wearpaint.is_current(glb) or (time.monotonic() - _failed.get(str(glb), -RETRY_AFTER_S)) < RETRY_AFTER_S:
+        return False
+    record = _record(install, asset)
+    return bool(item_geometry_tag(record)) and item_geometry_tag(record) == worn_geometry_tag(record)
+
+
 def glb_for(install: Install, settings: dict, asset: dict, variant: str = "preview", log=print) -> Path:
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {list(VARIANTS)}")
@@ -99,7 +110,8 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
     if variant == "details":
         return _with_details(install, settings, asset, out, log)
     with _lock(str(out)):
-        if out.exists() and out.stat().st_size > 0 and not (asset["kind"] == "entity" and _export_again(out)):
+        if (out.exists() and out.stat().st_size > 0
+                and not (asset["kind"] == "entity" and (_export_again(out) or _old_worn_colors(install, asset, out)))):
             if asset["kind"] == "entity":
                 if "fps_weapons" in (asset.get("subcategory") or ""):
                     complete_weapon(out, install, settings, asset, log)

@@ -129,3 +129,136 @@ def test_alternate_meshes_of_an_item_are_not_worn_together():
     assert models.worn_main_skins(rec, "female") == ["Hair/sc/female/f_hair_91.skin"]
     assert models.worn_main_skins(rec, "male") == ["Hair/sc/male/m_hair_91.skin"]
     assert models.worn_main_skins(None, "male") == []
+
+
+def test_a_skin_texture_takes_on_the_heads_tone():
+    import numpy as np
+
+    from scsandbox import skinpaint
+    source, final = [.4, .15, .1], [.1, .04, .03]
+    skin = np.full((4, 4, 3), source, np.float32)
+    skin[0] *= 0.5                                          # a darker mole
+    mask = np.ones((4, 4, 3), np.float32)
+    mask[3, :, 1] = 0                                       # the neck: no detail
+    mask[2, 0] = 0                                          # not skin
+    out = skinpaint.tone_skin(skin, mask, source, final, 1.0)
+    assert np.allclose(out[1], final, atol=1e-4)            # the average becomes the tone
+    assert (out[0] < out[1]).all() and np.allclose(out[3], final, atol=1e-4)
+    assert np.allclose(out[2, 0], source)
+    skin[3] *= 0.7
+    assert np.allclose(skinpaint.tone_skin(skin, mask, source, final, 1.0)[3], final, atol=1e-4)
+    # head and body meet in the same color, whatever their textures are
+    other = skinpaint.tone_skin(np.full((4, 4, 3), .3, np.float32), mask, [.2, .2, .2], final, 1.5)
+    assert np.allclose(other[3], out[3], atol=1e-4)
+
+
+def test_eyes_keep_their_white_around_the_iris_color():
+    import numpy as np
+
+    from scsandbox import skinpaint
+    eye = np.full((1, 2, 4), .5, np.float32)
+    eye[0, :, 3] = [1, 0]                                   # iris, white
+    out = skinpaint.eye_color(eye, [.1, .5, .9])
+    assert np.allclose(out[0, 0], [.1, .5, .9]) and np.allclose(out[0, 1], .5)
+
+
+def test_materials_are_read_in_the_order_the_mesh_counts_them():
+    from scsandbox import skinpaint
+    skin = ('<Material Name="body" Shader="HumanSkin_V2" StringGenMask="%TONE_ADJUSTMENT" Diffuse="1,1,1"><Textures>'
+            '<Texture Map="TexSlot1" File="a_diff.tif"/></Textures><PublicParams FinalSkinTone="0.4,0.2,0.1"/></Material>')
+    cloth = ('<Material Name="shorts" Shader="LayerBlend_V2"><MatLayers><Layer Name="BaseLayer1" Path="x.mtl" '
+             'TintColor="1,0,0"/></MatLayers></Material>')
+    a, b = skinpaint.read_materials(f"<Material><SubMaterials>{skin}{cloth}</SubMaterials></Material>")
+    assert skinpaint.tone(a) == [.4, .2, .1] and a["textures"] == {"TexSlot1": "a_diff.tif"}
+    assert b["layers"][0]["TintColor"] == "1,0,0"
+    assert skinpaint.tone(skinpaint.read_materials(skin.replace("%TONE_ADJUSTMENT", ""))[0]) is None
+
+
+def test_lips_and_painted_brows_get_a_print_color_of_their_own():
+    import numpy as np
+
+    from scsandbox import skinpaint
+    face = np.full((200, 200, 3), [.5, .3, .22], np.float32)
+    face[115:124, 92:108] = [.45, .12, .12]                 # the mouth
+    face[54:60, 78:90] = [.03, .02, .02]                    # an eyebrow
+    face[10:14, 10:14] = [.6, .1, .1]                       # a red spot elsewhere is skin
+    uv = np.array([[.5, .597], [.42, .285], [.06, .06], [.2, .5]])
+    r = skinpaint.head_regions(face, np.vstack([uv, np.tile([[.3, .7]], (20, 1))]))
+    assert r["lips"][:4].tolist() == [True, False, False, False]
+    assert r["brows"][:4].tolist() == [False, True, False, False]
+    assert r["skin"][:4].tolist() == [False, False, True, True]
+
+
+def test_default_brows_move_with_the_shape_of_the_head():
+    import numpy as np
+
+    from scsandbox import skinpaint
+    rng = np.random.default_rng(1)
+    face = rng.random((300, 3))
+    wider = face * [1.2, 1, 1]
+    brow = face[:20] + [0, 0, .001]
+    assert np.allclose(skinpaint.follow_shape(brow, face, wider), brow * [1.2, 1, 1], atol=.02)
+
+
+def test_both_eyes_follow_a_skeleton_export_with_one_set_of_points():
+    import numpy as np
+    v = np.random.default_rng(0).random((10, 3))
+    assert characters._copies(v, 10) == 1
+    assert characters._copies(np.vstack([v, v]), 10) == 2
+    assert characters._copies(np.vstack([v, v + 1]), 10) == 0
+    assert characters._copies(v[:9], 10) == 0
+
+
+def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
+    """Textures, print colors and pattern notes are in the finished file, posed points or not."""
+    import numpy as np
+    import trimesh
+    from PIL import Image
+
+    from scsandbox import catalog, models, paints, patterns, skinpaint, wearpaint
+    body = trimesh.creation.icosphere(subdivisions=3, radius=.5)
+    arm = trimesh.creation.box(extents=[.1, .1, .1])
+    arm.apply_translation([0, 1, 0])
+
+    def save(mesh, name, material, uv=None):
+        m = mesh.copy()
+        m.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(m.vertices), 2)) if uv is None else uv, material=material)
+        if uv is not None:
+            m.vertex_attributes[paints.PATTERN_UV] = np.asarray(uv, np.float32)
+        p = tmp_path / name
+        trimesh.Scene(m).export(str(p))
+        return p
+
+    def export_skin(install, settings, skin, log=print):
+        mesh = arm if "arms" in skin else body
+        return save(mesh, skin.rsplit("/", 1)[-1] + ".glb", trimesh.visual.material.PBRMaterial(name="material_00"))
+
+    def export_worn(install, settings, asset, body_, log=print):
+        p = save(arm, "worn.glb", trimesh.visual.material.PBRMaterial(name="cloth", baseColorTexture=Image.new("RGB", (4, 4))),
+                 np.random.default_rng(0).random((len(arm.vertices), 2)))
+        doc, bin_, version = models._read_glb(p)
+        note = {paints.PATTERN_TONE: "0.1 0.2 0.3", paints.PATTERN_TILING: "1"}
+        bin_, t = paints._add_texture(doc, bin_, wearpaint.noted_png(Image.new("RGB", (4, 4), (255, 0, 0)), note))
+        doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": t}
+        models._write_glb(p, doc, bin_, version)
+        return p
+
+    skin = {"name": "body", "shader": "humanskin_v2", "flags": {"TONE_ADJUSTMENT"}, "diffuse": [1, 1, 1], "layers": [],
+            "specular": [0, 0, 0], "textures": {"TexSlot1": "a_diff.tif"},
+            "params": {"FinalSkinTone": "0.4,0.2,0.1", "SourceAverageColor": "0.4,0.2,0.1", "SourceDetail": "1"}}
+    monkeypatch.setattr(skinpaint.Painter, "materials", lambda self, path: [skin])
+    monkeypatch.setattr(skinpaint.Painter, "texture", lambda self, path: np.ones((8, 8, 4), np.float32) * .5)
+    monkeypatch.setattr(characters, "export_skin", export_skin)
+    monkeypatch.setattr(characters, "export_worn", export_worn)
+    item = {"id": 7, "name": "Arms", "record": "kap_arms", "geometry": json.dumps(["Objects/Characters/Human/male_v7/m_arms.skin"])}
+    monkeypatch.setattr(catalog, "get", lambda con, aid: item)
+    monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    monkeypatch.setattr(models, "_record", lambda install, asset: None)
+    out, _ = characters.build(None, {}, None, "male", {"arms": 7}, None, log=lambda *_: None)
+    parts = {g.visual.material.name.split("_")[0]: g for g in trimesh.load(str(out), force="scene").geometry.values()}
+    assert parts["body"].visual.material.baseColorTexture is not None
+    assert next(iter(models.true_colors(out).values()))[""] == pytest.approx([.4, .2, .1])     # what a print uses
+    assert patterns.of_part(parts["cloth"]) is not None
+    n = parts["body"].vertex_normals                        # smooth, not one per triangle
+    v = parts["body"].vertices
+    assert (np.abs((n * v / np.linalg.norm(v, axis=1, keepdims=True)).sum(axis=1)) > .99).all()
