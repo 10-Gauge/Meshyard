@@ -412,3 +412,28 @@ def test_rig_from_another_starbreaker_is_exported_again(tmp_path, monkeypatch):
     assert gear._rig_outdated(tmp_path)
     (tmp_path / "starbreaker.txt").write_text("v0.4.0")
     assert not gear._rig_outdated(tmp_path)
+
+
+def test_leg_the_clip_misses_is_hidden_when_its_twin_folds_up(tmp_path):
+    """The F7C Mk I: the left wing leg is built from parts that fold, the right one is a
+    single mesh no clip reaches, and it stayed out with the gear up."""
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    T = trimesh.transformations.translation_matrix
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    spots = {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6], "Fin": [0, 2, 5]}
+    for name, p in spots.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=T(p))
+    for side, x in (("left", -3), ("right", 3)):
+        sc.add_geometry(box.copy(), node_name=f"ship_{side}_wing_landinggear.cdf", geom_name=side, parent_node_name="Body",
+                        transform=T([x, -2, 0]))
+    glb, out = tmp_path / "ship.glb", tmp_path / "up.glb"
+    sc.export(glb)
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    left = "ship_left_wing_landinggear.cdf"
+    bind = C @ sc.graph.get(left)[0]
+    pose = {"blender": {"anchors": {n: (C @ sc.graph.get(n)[0])[:3, 3].tolist() for n in [*spots, left]},
+                        "objects": {left: {"bind": bind.tolist(), "posed": (T([0, 0, 1.5]) @ bind).tolist(), "source": ""}}}}
+    gear.apply_pose(glb, out, pose, log=lambda *_: None)
+    shown = trimesh.load(out, force="scene").graph.nodes_geometry
+    assert left in shown and "ship_right_wing_landinggear.cdf" not in shown

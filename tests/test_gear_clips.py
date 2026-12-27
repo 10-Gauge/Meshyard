@@ -210,3 +210,17 @@ def test_ship_exported_in_vtol_levels_its_thrusters_for_flight(tmp_path, monkeyp
     assert flight["objects"]["pod"]["posed"][2][3] == 6
     # exported with them level: flight changes nothing
     assert run(tmp_path, monkeypatch, "flight", objects, {clip: ({}, {"pod": -6})}, listed)["objects"] == {}
+
+
+def test_gear_down_opens_doors_the_export_left_shut(tmp_path, monkeypatch):
+    # the Hornets, Gladius, Centaurus and Perseus: the legs stood through shut doors. The
+    # clip's last frame opens them, and folds the wings, which stay as exported
+    objects, legs = ship(leg_z=-6)
+    door = "anim_landing_gear_door_front"
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {n: -6.1 for n in legs} | {door: -5.5, "belly_fin": -4})}
+    listed = [action("landing_gear_deploy", "Deploy")]
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
+    assert set(landed["objects"]) == {door} and landed["objects"][door]["posed"][2][3] == -5.5
+    # doors the export already has open stay as they are: going up moves them just as far
+    clips["landing_gear_deploy"][0][door] = -4.5
+    assert run(tmp_path, monkeypatch, "landed", objects, clips, listed)["objects"] == {}

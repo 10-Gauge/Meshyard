@@ -431,10 +431,12 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
         hidden = {h for h in hidden if not stays_out(h)}
         # A leg the clip doesn't reach (the Mk I Hornets' right wing gear is one solid
         # mesh with no bones) goes with its mirror on the other side.
-        for h in list(hidden):
+        # The same when the other side folds up instead (the F7C Mk I).
+        reached = {gear_item(k) for k in target} - {None}
+        for h in list(hidden | reached if hide_gear else hidden):
             twin = _mirror_name(nodes[h].get("name", ""))
             for k in by_key.get(_key(twin), []) if twin else []:
-                if gear_item(k) == k:
+                if gear_item(k) == k and (h in hidden or k not in reached):
                     hidden.add(k)
         # Parts hanging on bones (the Asgard's rear left leg): the clip moves the bones and
         # the parts apart, which stretched them into spikes under the ship. A part that

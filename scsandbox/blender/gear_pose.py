@@ -419,6 +419,58 @@ try:
         if level and farthest(level) > max(1.0, 10 * farthest(vtol_plan())):
             plan += [c for c in level if c not in plan]
 
+    def gear_doors():
+        """The topmost part of each landing gear door."""
+        out = {}
+        for o in objs:
+            chain, top = o, None
+            while chain is not None:
+                if "door" in chain.name.lower() and re.search(r"(?i)landing_?gear|(^|_)lg_", chain.name) \
+                        and not re.search(r"(?i)hardpoint_|helper_|anchor", chain.name):
+                    top = chain
+                chain = chain.parent
+            if top is not None:
+                out[o.name] = top.name
+        return out
+
+    def open_doors():
+        """{part: matrix} of gear doors that the export has shut and the gear-down end of
+        the ship's clips leaves open (the Hornets'), so the legs don't stand through them.
+        Only the doors: that end can fold the wings too. Each keeps its place on its
+        mount as exported."""
+        doors, best, shut = gear_doors(), {}, {}
+        for up in (True, False):
+            for n, mode in gear_plan(up):
+                reset()
+                try:
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                    bpy.context.view_layer.update()
+                    for top in set(doors.values()):
+                        o = bpy.data.objects[top]
+                        base = o.parent
+                        mount = bind[base.name] @ base.matrix_world.inverted() if base is not None and base.name in bind else None
+                        put = lambda x: mount @ x.matrix_world if mount is not None else x.matrix_world.copy()  # noqa: E731
+                        far = 0.0
+                        for x in objs:
+                            if doors.get(x.name) == top and x.type == "MESH":
+                                m = put(x)
+                                for c in x.bound_box:
+                                    far = max(far, *(abs(v) for v in m @ Vector(c) - bind[x.name] @ Vector(c)))
+                        if up:
+                            shut[top] = max(far, shut.get(top, 0.0))
+                        elif far > best.get(top, (0.0,))[0]:
+                            best[top] = (far, {x.name: put(x) for x in objs if doors.get(x.name) == top})
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+                except Exception:
+                    pass
+        reset()
+        out = {}
+        for top, (far, parts) in best.items():
+            if far > 0.05 and shut.get(top, 0.0) < 0.25 * far:
+                out.update(parts)
+        return out
+
+    doors_open = {}
     ground_clips = []   # the landing gear action's clips, when they move the ship but not its legs
     if kind in ("gear", "landed") and leg_clips:
         # The landing gear action can play a clip that leaves the legs alone (the Ironclad's
@@ -485,6 +537,7 @@ try:
             # The legs are down already, but the action still shapes the ship for the
             # ground: the Apollo folds its belly fins and antennas.
             plan += ground_clips
+            doors_open = open_doors()
 
     # Clips overlap (a retract, and extend fragments that also carry the doors), and
     # applying one after another lets a later clip undo an earlier one. Try each alone,
@@ -525,6 +578,14 @@ try:
         if any(abs(b[r][c] - p[r][c]) > 1e-5 for r in range(4) for c in range(4)):
             result["objects"][o.name] = {"bind": mat(b), "posed": mat(p),
                                          "source": str(o.get("starbreaker_source_node_name", "") or "")}
+    for name, m in doors_open.items():
+        if name not in result["objects"]:
+            o = bpy.data.objects[name]
+            result["objects"][name] = {"bind": mat(bind[name]), "posed": mat(m),
+                                       "source": str(o.get("starbreaker_source_node_name", "") or "")}
+    if doors_open:
+        result["doors_open"] = sorted(doors_open)
+        result["clips"] = result["clips"] or [{"name": "landing gear doors", "mode": "snap_last", "objects": len(doors_open)}]
     # every object's bind position, to align Blender's axes with the GLB's
     result["anchors"] = {o.name: [float(v) for v in bind[o.name].translation] for o in objs}
 except Exception as e:
