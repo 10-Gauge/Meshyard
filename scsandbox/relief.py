@@ -641,6 +641,15 @@ def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None
     return Together(*kinds) if kinds else None
 
 
+WINDSHIELD = re.compile(r"(?i)wind_?shield")
+
+
+def left_out(patterns, *names: str) -> bool:
+    """Whether any of the names is on the list of parts to leave out. A windshield isn't a shield."""
+    names = [WINDSHIELD.sub("windscreen", n) for n in names]
+    return any(p.search(n) for p in patterns for n in names)
+
+
 def load(glb: Path, exclude: list[str] | None = None) -> Relief | None:
     """The height-mapped sheets of a model file, in its own space, or None."""
     from . import models
@@ -658,7 +667,7 @@ def load(glb: Path, exclude: list[str] | None = None) -> Relief | None:
     for ni, M in models._world_matrices(doc).items():
         node = doc["nodes"][ni]
         mesh = doc["meshes"][node["mesh"]]
-        if ni not in shown or any(p.search(node.get("name") or "") or p.search(mesh.get("name") or "") for p in skip):
+        if ni not in shown or left_out(skip, node.get("name") or "", mesh.get("name") or ""):
             continue
         for p in mesh.get("primitives", []):
             mi = p.get("material")

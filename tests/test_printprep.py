@@ -1,5 +1,6 @@
 import functools
 import math
+import re
 import numpy as np
 import trimesh
 import pytest
@@ -1191,6 +1192,40 @@ def test_windows_share_a_filament_used_elsewhere_and_cost_the_least_different_co
     # red stripe, black hull, no filament to spare but the glass still gets its own
     rgb, window, body, _ = _painted_window(3, hull_rgb=black, glass_rgb=(22, 22, 22), stripe_rgb=red)
     assert len(rgb) == 3 and any(abs(rgb - red).max(axis=1) < 3)
+
+
+def test_a_windshield_is_not_a_shield():
+    """The F7A Mk II's canopy glass is called windshield_ext, and "shield" is on the list of
+    parts to leave out (the energy bubble), so it printed as an open frame."""
+    from scsandbox import config, relief
+    skip = [re.compile(p) for p in config.DEFAULTS["print"]["exclude_nodes"]]
+    assert relief.left_out(skip, "shield_bubble") and relief.left_out(skip, "hull", "Shield_01")
+    assert not relief.left_out(skip, "windshield_ext") and not relief.left_out(skip, "Wind_Shield")
+    assert relief.left_out(skip, "windshield_damaged") and relief.left_out(skip, "windshield_lod2")
+
+
+def test_headlights_do_not_cost_the_hull_one_of_its_greys():
+    """The F7A Mk II: 14 mm2 of headlights took a filament, and two dark greys that make up
+    three quarters of the ship were printed as one."""
+    import numpy as np
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[36, 37, 37], [66, 66, 67], [89, 89, 88], [195, 195, 194], printprep.NEUTRAL_RGB], float)
+    paint.glass = np.arange(5) == 4
+    paint.pattern_colors = [[1, 2]]
+    # the lamp touches all of them but the third
+    points = np.array([[0, 0, 0], [0, 2, 0], [50, 0, 0], [0, 0, 2], [0, 1, 1]], float)
+
+    def slots(glass):
+        area = np.array([12149.0, 10232, 4255, 2507, glass])
+        paint.choose_filaments(np.arange(5), area, 4, points)
+        assert len(paint.hexes) == 4
+        return paint.slot
+    slot = slots(13.6)
+    assert len(set(slot[:4])) == 4                          # every hull color stays
+    assert slot[4] in (slot[2], slot[3])                    # and the lamps still stand out
+    assert len(set(slots(300)[:4])) == 4                    # nor for a canopy
+    slot = slots(900)
+    assert slot[4] not in slot[:4]                          # this much glass gets its own
 
 
 def test_glass_is_told_by_its_material():

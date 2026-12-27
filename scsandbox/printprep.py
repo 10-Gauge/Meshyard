@@ -219,7 +219,7 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
             transform, geom_name = scene.graph[node]
         except ValueError:  # node not reachable from the scene root
             continue
-        if any(p.search(node) or p.search(geom_name) for p in skip):
+        if relief.left_out(skip, node, geom_name):
             continue
         geom = scene.geometry.get(geom_name)
         if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
@@ -605,8 +605,14 @@ class SurfacePaint:
                 # looks, any of its colors not near the glass will do for the glass
                 pairs = self._pattern_pairs(hull)
                 i, j, differ, lost = _least_missed(centers, lab, hull, pairs)
-                if colors <= 3 or (differ >= GLASS_DE and lost >= HULL_SHARE * hull.sum()):
+                # (a little glass isn't worth it either: for its headlights or canopy the F7A Mk II's
+                # two dark greys, three quarters of the ship, came out as one)
+                small = weight[self.glass].sum() < GLASS_WORTH * lost
+                if colors <= 3 or (lost >= HULL_SHARE * hull.sum() and (differ >= GLASS_DE or small)):
                     slot = self._glass_filament(centers, lab, weight, around, any_color=True)[1]
+                    if slot is None and small:      # nothing stands out: the one that does most
+                        share = np.bincount(lab, weights=around, minlength=k)
+                        slot = int(np.argmax(np.linalg.norm(_lab(centers) - _lab(centers[np.argmax(share)]), axis=1)))
                 if slot is None:
                     # colors picked anew fit better than two of them mixed (the Asgard's grey
                     # engines went into its beige hull), unless a pattern would lose one
@@ -852,6 +858,7 @@ SLOT_DE = 8.0            # a color given a filament of its own is at least this 
 SPECK_SHARE = 0.01       # a filament for less than this can go to a color the hull shows more of
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up
+GLASS_WORTH = 0.04       # glass covering less than this much of a hull color never costs the hull that color
 GLASS_MIN_MM2 = 4.0      # less glass than this (a lamp or two) isn't worth a filament
 
 
