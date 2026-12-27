@@ -54,6 +54,30 @@ def test_repaint_swaps_only_the_ships_own_paint_without_livery_data():
     assert m[2]["pbrMetallicRoughness"]["baseColorFactor"] == [0.02, 0.02, 0.02, 1.0]
 
 
+def test_a_swapped_in_gun_without_a_palette_wears_the_ships_paint(tmp_path):
+    from scsandbox import models
+    node = lambda pal: {"_Type_": "SGeometryNodeParams", "Tags": "", "Geometry": {"Palette": {"RootRecord": pal}}}  # noqa: E731
+    gun = lambda: {"asset": {"version": "2.0"}, "materials": [  # noqa: E731
+        {"name": "barrel", "extras": {"palette_tint": 2}, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}},
+        {"name": "grip", "extras": {}, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]}
+    glb = tmp_path / "gun.glb"
+    # one whose record names a palette is white because that is its color
+    models._write_glb(glb, gun(), b"")
+    own = "file://./../libs/foundry/records/tintpalettes/brand/behr/behr_white.json"
+    assert models.mark_ship_paint(glb, {"Geometry": node(own)}) == 0
+    assert models.mark_ship_paint(glb, {"Geometry": node(None)}) == 1
+    assert models.mark_ship_paint(glb, {"Geometry": node(None)}) == 0    # once
+    ship, livery = _pal([124, 134, 112], [70, 74, 64], [161, 135, 83]), _pal([23, 23, 23], [41, 41, 41], [255, 0, 0])
+    for old, new in ((ship, livery), (ship, ship)):     # a paint, and the stock look
+        doc = models._read_glb(glb)[0]
+        paints.repaint(doc, b"", old, new)
+        colors = [m["pbrMetallicRoughness"]["baseColorFactor"][:3] for m in doc["materials"]]
+        assert colors == [new["secondary"], [1.0, 1.0, 1.0]]
+    doc = gun()
+    paints.repaint(doc, b"", ship, livery)     # not marked: its own white stays
+    assert doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3] == [1.0, 1.0, 1.0]
+
+
 def test_a_livery_moves_materials_to_other_paint_entries_and_lays_its_stencil(tmp_path):
     import numpy as np
     from PIL import Image

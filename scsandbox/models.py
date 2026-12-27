@@ -115,6 +115,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 fix_item_meshes(out, log)
                 clean_wear(out, log)
                 fix_metal_color(out, log)
+                mark_ship_paint(out, _record(install, asset))
             return out
         errors = []
         _drop_old(install, asset, variant)
@@ -147,6 +148,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                         wearpaint.paint_worn(out, install, settings, log)
                     clean_wear(out, log)
                     fix_metal_color(out, log)
+                    mark_ship_paint(out, record)
                     _failed.pop(str(out), None)
                     return out
                 errors.append("StarBreaker finished but wrote no file")
@@ -758,6 +760,38 @@ def fix_metal_color(glb: Path, log=print) -> int:
     if fixed:
         log(f"gave {fixed} metal or layered material(s) their own color")
     return fixed
+
+
+# marks paint an item's record gives no color: it wears the paint of the ship it is mounted on
+SHIP_PAINT = "ship_paint"
+
+
+def mark_ship_paint(glb: Path, record: dict | None) -> int:
+    """Mark the blank white paint of an item whose record names no palette (the Behring
+    gatlings' barrels). On a ship's own export such a gun has the ship's colors; exported on
+    its own to be swapped in it has none, and paints.repaint fills them in by this mark.
+    Returns materials marked."""
+    from . import paints
+    if not record or paints._palettes_in(record)[0]:
+        return 0
+    marked = 0
+
+    def edit(doc) -> bool:
+        nonlocal marked
+        for m in doc.get("materials", []):
+            ex = m.get("extras") or {}
+            color = (m.get("pbrMetallicRoughness") or {}).get("baseColorFactor") or [1.0, 1.0, 1.0]
+            if ex.get("palette_tint") in (1, 2, 3) and not ex.get(SHIP_PAINT) and min(color[:3]) > 0.999:
+                ex[SHIP_PAINT] = True
+                marked += 1
+        return marked > 0
+
+    try:
+        _edit_glb_json(glb, edit)
+    except OSError:  # open elsewhere; marked on the next load
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        return 0
+    return marked
 
 
 # A material's own color, for the prints: the average of its texture where each mesh shows it

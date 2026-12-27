@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 38   # bump to repaint cached painted models
+LIVERY_VERSION = 39   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -1452,11 +1452,12 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             continue
         if not hull:
             k = ex.get("palette_tint")
-            if k not in (1, 2, 3) or old is new:   # already in these colors
+            blank = bool(ex.get(models.SHIP_PAINT))    # a swapped-in gun with no colors of its own
+            if k not in (1, 2, 3) or old is new and not blank:   # already in these colors
                 continue
             ch = CHANNELS[k - 1]
             cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
-            if all(abs(cur[i] - old[ch][i]) <= MATCH for i in range(3)):
+            if blank or all(abs(cur[i] - old[ch][i]) <= MATCH for i in range(3)):
                 # (chrome on a metal layer is metal here too: the Idris Ironcore's turrets)
                 own = ex.get("semantic")
                 if _bare_metal(own) and _dark_chrome(new[ch], new["spec"][ch]):
