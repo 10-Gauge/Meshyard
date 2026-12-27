@@ -190,3 +190,28 @@ def test_a_panel_exported_in_its_shine_color_takes_its_paint(tmp_path):
     pbr.update(baseColorTexture={"index": 0}, baseColorFactor=[0.9, 0.9, 0.9, 1.0])
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
     assert "baseColorTexture" in pbr and pbr["baseColorFactor"][0] < 0.3 and pbr["metallicFactor"] == 0.0
+
+
+def test_brushed_metal_that_lost_its_shine_is_silver(tmp_path):
+    """The Nox Kue's shells: the 300 series' brushed aluminum with a sixth of the shine."""
+    def shell(**params):
+        sm = _panel(tmp_path, BlendFactor=16, **{"BlendLayer2DiffuseColor": "0.117,0.127,0.136",
+                                                 "BlendLayer2SpecularColor": "0.047,0.047,0.047", **params})
+        sm["authored_attributes"][0]["value"] = "%NORMAL_MAP%BLENDLAYER%DETAIL_MAPPING%VERTCOLORS"
+        sm["texture_slots"].append({"slot": "TexSlot13", "source_path": "Data/textures/detail/BrushedMetal_udm.tif"})
+        return sm
+
+    def look(sm):
+        doc, bin_ = _model(139)
+        doc["materials"][0]["pbrMetallicRoughness"].update(baseColorFactor=[0.033, 0.028, 0.022, 1.0], metallicFactor=0.0)
+        paints.repaint(doc, bin_, {**paints.NO_PALETTE}, {**paints.NO_PALETTE}, ("ship", {"panel": sm}, None), tmp_path)
+        return doc["materials"][0]["pbrMetallicRoughness"]
+    Image.new("RGB", (8, 8), (102, 102, 102)).save(tmp_path / "over.png")
+    pbr = look(shell())
+    assert pbr["metallicFactor"] == 1.0 and min(pbr["baseColorFactor"][:3]) > 0.2
+    # dark on purpose: more shine (the F7C), a dark paint (the Cutlass's cabin), no brushed map
+    plain = shell()
+    plain["texture_slots"].pop()
+    for sm in (shell(BlendLayer2SpecularColor="0.091,0.091,0.091"), shell(BlendLayer2DiffuseColor="0,0,0"), plain):
+        pbr = look(sm)
+        assert pbr["metallicFactor"] == 0.0 and max(pbr["baseColorFactor"][:3]) < 0.1

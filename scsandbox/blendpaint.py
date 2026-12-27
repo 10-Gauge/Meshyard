@@ -19,6 +19,12 @@ CLEAR = 24
 ATLAS = 0.1
 # where a picture's average is measured on a part
 SPOTS = 20_000
+# brushed metal: the game's files have the same material twice, as the 300 series' brushed
+# aluminum with this shine and as the Nox Kue's shells with a sixth of it, a dull dark gray.
+# The Kue is silver in every picture of it, and the game describes it as brushed silver.
+BRUSHED_SHINE = 0.262
+DULL_SHINE = 0.06       # (the brushed panels that are dark on purpose have more than this)
+LIGHT_PAINT = 0.1
 
 
 def _attrs(sm: dict) -> dict:
@@ -123,6 +129,15 @@ def layered(sm: dict | None) -> bool:
     return (sm or {}).get("shader_family") == "Illum" and "%BLENDLAYER" in str(_attrs(sm).get("StringGenMask") or "")
 
 
+def _dulled_metal(sm: dict, paint: list[float], shine: list[float] | None) -> bool:
+    """Whether a panel's second layer is brushed metal that lost its shine: a light paint and
+    next to no shine under a brushed metal map."""
+    brushed = any(t.get("slot") == "TexSlot13" and "brushed" in str(t.get("source_path") or t.get("export_path") or "").lower()
+                  for t in sm.get("texture_slots") or [])
+    return brushed and "%DETAIL_MAPPING" in str(_attrs(sm).get("StringGenMask") or "") \
+        and max(paint) > LIGHT_PAINT and shine is not None and max(shine) < DULL_SHINE
+
+
 def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | None) -> tuple[list, list, list] | None:
     """(paint color, shine color, average of the exported picture), all linear, of a panel
     with two layers; None for other panels and those that look as exported."""
@@ -132,6 +147,8 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
     first = _rgb(attrs.get("Diffuse"))
     if root is None or not layered(sm) or first is None or second is None:
         return None
+    if _dulled_metal(sm, second, shine2):
+        shine2 = [BRUSHED_SHINE] * 3
     if any(t.get("slot") == "TexSlot10" and not t.get("export_path") for t in sm.get("texture_slots") or []):
         return None         # its shine is in a picture we don't have
     w = blend(sm, root, vertex_alpha(doc, bin_, material))
