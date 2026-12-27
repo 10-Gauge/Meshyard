@@ -86,9 +86,22 @@ try:
         # old ".../hornet/f7a/landing_gear_deploy.caf" left in its folder. The game's actions
         # are matched by that name, so both look tagged, but the one listed by its bare name
         # is the ship's. The other was made for different legs and scatters them.
-        own = {str(a.get("name") or "").lower() for a in listed if a.get("fragments")}
-        stray = {a["name"] for a in listed if "/" in str(a.get("name") or "") and a.get("fragments")
-                 and re.sub(r"\.caf$", "", a["name"].lower().rsplit("/", 1)[-1]) in own}
+        # A same-named clip for another skeleton is a second half, not a stray: the F7C-M
+        # Mk I's bare clip moves its legs, the one listed by path its hull and doors.
+        def rigs(a):
+            return {str(src.get("skeleton_path") or "").replace("\\", "/").lower() for src in a.get("sources") or []} - {""}
+
+        own = {}
+        for a in listed:
+            if a.get("fragments") and "/" not in str(a.get("name") or ""):
+                own.setdefault(str(a.get("name") or "").lower(), set()).update(rigs(a))
+        stray = set()
+        for a in listed:
+            stem = re.sub(r"\.caf$", "", str(a.get("name") or "").lower().rsplit("/", 1)[-1])
+            if "/" in str(a.get("name") or "") and a.get("fragments") and stem in own:
+                theirs = rigs(a)
+                if not theirs or not own[stem] or theirs & own[stem]:  # older exports don't say
+                    stray.add(a["name"])
         listed = [a for a in listed if a.get("name") not in stray]
         names = [n for n in names if re.sub(r"^fragment:\d+:", "", n) not in stray]
         for a in listed:

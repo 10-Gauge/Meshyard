@@ -224,3 +224,20 @@ def test_gear_down_opens_doors_the_export_left_shut(tmp_path, monkeypatch):
     # doors the export already has open stay as they are: going up moves them just as far
     clips["landing_gear_deploy"][0][door] = -4.5
     assert run(tmp_path, monkeypatch, "landed", objects, clips, listed)["objects"] == {}
+
+
+def test_a_clip_with_the_same_file_name_for_the_hull_is_played_too(tmp_path, monkeypatch):
+    # the F7C-M Mk I: one clip moves the legs, another with the same name the hull's gear doors
+    objects, legs = ship(leg_z=-6)
+    door, hull = "anim_landing_gear_door_front", "animations/ships/f7cm/landing_gear_deploy.caf"
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {n: -6.1 for n in legs}), hull: ({}, {door: -5.5})}
+
+    def listed(own, other):
+        return [action("landing_gear_deploy", "Deploy") | {"sources": [{"skeleton_path": p} for p in own]},
+                action(hull, "Deploy") | {"sources": [{"skeleton_path": other}]}]
+
+    apart = listed(["front_leg.chr", "wing_leg.chr"], "f7cm.cga")
+    assert set(run(tmp_path, monkeypatch, "landed", objects, clips, apart)["objects"]) == {door}
+    assert set(run(tmp_path, monkeypatch, "gear", objects, clips, apart)["objects"]) == set(legs)
+    same = listed(["front_leg.chr", "F7CM.cga"], "f7cm.cga")
+    assert run(tmp_path, monkeypatch, "landed", objects, clips, same)["objects"] == {}
