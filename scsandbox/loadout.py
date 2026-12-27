@@ -30,7 +30,7 @@ SWAPPABLE = {"WeaponGun", "WeaponMining", "MissileLauncher"}
 TYPE_LABELS = {"WeaponGun": "gun", "WeaponMining": "mining laser", "MissileLauncher": "missile rack"}
 # Records that aren't real items: distance models, stand-ins and test records.
 _JUNK = re.compile(r"(?i)(lowpoly|dummy|template|placeholder|(^|_)test(_|$))")
-LOADOUT_VERSION = 1   # bump to rebuild cached swapped models
+LOADOUT_VERSION = 2   # bump to rebuild cached swapped models
 CATALOG_VERSION = 1   # bump when what the item catalog stores changes
 _cat_lock = threading.Lock()
 
@@ -73,6 +73,37 @@ def _default_entries(record: dict) -> list:
         if isinstance(c, dict) and c.get("_Type_") == "SEntityComponentDefaultLoadoutParams":
             return ((c.get("loadout") or {}).get("entries")) or []
     return []
+
+
+def _is_vehicle(record: dict) -> bool:
+    return any(isinstance(c, dict) and c.get("_Type_") == "VehicleComponentParams" for c in _components(record))
+
+
+def _xyz(value) -> list[float] | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return [float(value.get(k) or 0) for k in "xyz"]
+    except (TypeError, ValueError):
+        return None
+
+
+def _ports(record: dict) -> dict[str, dict]:
+    """An item's ports by name in lower case: {bone, at, turn}. A port hangs what it carries
+    on a bone of the item's model, moved by `at` and turned by `turn` (degrees). The bone
+    often has another name than the port, and two ports can share one."""
+    out: dict[str, dict] = {}
+    for c in _components(record):
+        for p in (c.get("Ports") if isinstance(c, dict) else None) or []:
+            if not isinstance(p, dict) or not p.get("Name"):
+                continue
+            helper = (p.get("AttachmentImplementation") or {}).get("Helper") or {}
+            bone = helper.get("Helper") or {}
+            offset = helper.get("Offset") or {}
+            out.setdefault(str(p["Name"]).lower(), {
+                "bone": str(bone.get("Name") or "") if isinstance(bone, dict) else "",
+                "at": _xyz(offset.get("Position")), "turn": _xyz(offset.get("Rotation"))})
+    return out
 
 
 def _record_name(record: dict) -> str:
@@ -239,7 +270,8 @@ def mount_kinds(install: Install, asset: dict) -> dict[str, dict[str, str]]:
 def _slots(install: Install, asset: dict) -> list[dict]:
     """The ship's swappable slots in loadout order: {id, label, type, size, default
     {record, name}, options [{record, name}]}. The id is the chain of port names
-    from the ship down to the item ("hardpoint_gun_nose/hardpoint_class_2")."""
+    from the ship down to the item ("hardpoint_gun_nose/hardpoint_class_2"). "path" says
+    where each step hangs in the model (see locate)."""
     rec = _read(install, asset.get("record_path") or "")
     if not rec:
         return []
@@ -247,25 +279,34 @@ def _slots(install: Install, asset: dict) -> list[dict]:
     found: list[dict] = []
     cache: dict[str, dict | None] = {}
 
-    def walk(entries: list, path: tuple, depth: int):
+    def walk(entries: list, ports: dict, path: tuple, depth: int):
         if depth > 6:
             return
+        used: dict[str, int] = {}
         for e in entries or []:
             if not isinstance(e, dict) or not e.get("itemPortName"):
                 continue
             name, r = _lookup(install, con, cache, e)
-            if not name or r is None:
-                continue
-            here = path + (str(e["itemPortName"]),)
+            if not name or r is None or _is_vehicle(r):
+                continue   # a docked ship isn't part of this one's model
+            port = str(e["itemPortName"])
+            used[port.lower()] = used.get(port.lower(), 0) + 1
+            where = ports.get(port.lower()) or {"bone": "", "at": None, "turn": None}
+            # an entry can name one item and link to another: the game goes by the link, the
+            # export by the name
+            real = _record_name(r) or name
+            step = {"key": port if used[port.lower()] == 1 else f"{port}#{used[port.lower()]}", "port": port,
+                    "item": real, "named": name, **where}
+            here = path + (step,)
             info = item_info(r)
             if info["type"] in SWAPPABLE and info["size"] > 0:
-                found.append({"ports": here, "record": name, **info})
+                found.append({"path": here, "record": real, **info})
                 continue   # a weapon's own parts (barrels, missiles) go with it
             nested = ((e.get("loadout") or {}).get("entries")) or _default_entries(r)
-            walk(nested, here, depth + 1)
+            walk(nested, _ports(r), here, depth + 1)
 
     try:
-        walk(_default_entries(rec), (), 0)
+        walk(_default_entries(rec), _ports(rec), (), 0)
         names = {r: n for r, n in con.execute(
             "SELECT record, name FROM assets WHERE record IN (%s)" % ",".join("?" * len(found)),
             [f["record"] for f in found]).fetchall()} if found else {}
@@ -278,12 +319,12 @@ def _slots(install: Install, asset: dict) -> list[dict]:
     # several weapons under one top-level hardpoint (a turret's guns): number them
     per_top: dict[str, int] = {}
     for f in found:
-        per_top[f["ports"][0]] = per_top.get(f["ports"][0], 0) + 1
+        per_top[f["path"][0]["key"]] = per_top.get(f["path"][0]["key"], 0) + 1
     seen_top: dict[str, int] = {}
     out = []
     for f in found:
-        top = f["ports"][0]
-        label = _label(top)
+        top = f["path"][0]["key"]
+        label = _label(f["path"][0]["port"])
         if per_top[top] > 1:
             seen_top[top] = seen_top.get(top, 0) + 1
             label += f" {seen_top[top]}"
@@ -297,7 +338,8 @@ def _slots(install: Install, asset: dict) -> list[dict]:
         for _, n in opts + [(default, default_name)]:
             dup[n.lower()] = dup.get(n.lower(), 0) + 1
         out.append({
-            "id": "/".join(f["ports"]),
+            "id": "/".join(step["key"] for step in f["path"]),
+            "path": list(f["path"]),
             "label": label,
             "type": f["type"],
             "kind": TYPE_LABELS.get(f["type"], f["type"]),
@@ -339,30 +381,116 @@ def _parents(nodes: list) -> dict[int, int]:
     return par
 
 
-def find_item(doc: dict, ports: list[str], record: str) -> tuple[int, int] | None:
-    """(hardpoint node, item node) of the item `record` on the port chain `ports`:
-    the item node is named like its record and hangs from a node named like the last
-    port, which sits under nodes named like the ports before it."""
+def locate(doc: dict, paths: list[list[dict]]) -> dict[tuple, tuple[int, int | None]]:
+    """Where every step of the slots' paths is in the model: {keys down to the step: (the
+    node it hangs on, its item node or None if the model lacks it)}.
+
+    An item's node is named like its record and hangs from the bone of its port, or from a
+    node named like the port. Ports can share a bone, a bone can have the name of another
+    port, and a turret can have ports named like the ship's. So the items are looked up
+    level by level, never inside another item, and all the ports of one level are matched
+    together, by how well each item's offset fits, so no two of them get the same node."""
     nodes = doc.get("nodes", [])
-    par = _parents(nodes)
-    want = [p.lower() for p in ports]
-    rec = record.lower()
-    for h, nd in enumerate(nodes):
-        if (nd.get("name") or "").lower() != want[-1]:
-            continue
-        # the ports above must appear among the ancestors, in order
-        need = list(reversed(want[:-1]))
-        j = par.get(h)
-        while j is not None and need:
-            if (nodes[j].get("name") or "").lower() == need[0]:
-                need.pop(0)
-            j = par.get(j)
-        if need:
-            continue
-        for c in nd.get("children", []):
-            if (nodes[c].get("name") or "").lower() == rec:
-                return h, c
-    return None
+
+    def called(i: int) -> str:
+        return (nodes[i].get("name") or "").lower()
+
+    tree: dict[tuple, dict] = {(): {}}
+    items, hosts = set(), set()
+    for path in paths:
+        keys: tuple = ()
+        for step in path:
+            tree.setdefault(keys, {}).setdefault(step["key"], step)
+            keys += (step["key"],)
+            tree.setdefault(keys, {})
+            items |= {step["item"].lower(), step["named"].lower()}
+            hosts |= {step["bone"].lower(), step["port"].lower()}
+    hosts.discard("")
+    taken: set[int] = set()
+    out: dict[tuple, tuple[int, int | None]] = {}
+
+    def look(start: list[int]):
+        """(depth, node) for the nodes that aren't inside a further item, and the
+        (depth, host, item) places among them."""
+        seen, places, inside, todo = set(), [], [], [(0, i) for i in start]
+        while todo:
+            d, i = todo.pop(0)
+            if i in seen or i in taken and d:
+                continue
+            seen.add(i)
+            inside.append((d, i))
+            for c in nodes[i].get("children", []):
+                if called(i) in hosts and called(c) in items:
+                    places.append((d, i, c))
+                else:
+                    todo.append((d + 1, c))
+        return inside, places
+
+    def level(keys: tuple, start: list[int]):
+        steps = list(tree[keys].values())
+        if not steps or not start:
+            return
+        inside, places = look(start)
+        fits = []
+        for n, step in enumerate(steps):
+            bone = (step["bone"] or step["port"]).lower()
+            for order, (d, h, c) in enumerate(places):
+                if c in taken or called(c) not in (step["item"].lower(), step["named"].lower()) \
+                        or called(h) not in (bone, step["port"].lower()):
+                    continue
+                off = 0.0 if step["at"] is None else float(np.linalg.norm(_matrix(nodes[c])[:3, 3] - step["at"]))
+                fits.append((called(h) != bone, off > 0.01, step["at"] is None, round(off, 4), d, n, order))
+        got: dict[int, tuple[int, int]] = {}
+        for *_, n, order in sorted(fits):
+            _, h, c = places[order]
+            if n not in got and c not in taken:
+                got[n] = (h, c)
+                taken.add(c)
+        for n, step in enumerate(steps):
+            here = keys + (step["key"],)
+            if n in got:
+                out[here] = got[n]
+                level(here, [got[n][1]])
+                continue
+            for name in dict.fromkeys(((step["bone"] or step["port"]).lower(), step["port"].lower())):
+                bones = [i for _, i in inside if called(i) == name]
+                if bones:
+                    out[here] = (bones[0], None)
+                    level(here, bones)
+                    break
+
+    level((), list((doc.get("scenes") or [{}])[doc.get("scene", 0)].get("nodes", [])))
+    return out
+
+
+def _keys(path: list[dict]) -> tuple:
+    return tuple(step["key"] for step in path)
+
+
+def _place(step: dict) -> np.ndarray:
+    """A port's own offset from its bone, from the records."""
+    m = np.eye(4)
+    if step.get("turn"):
+        (cx, cy, cz), (sx, sy, sz) = np.cos(np.radians(step["turn"])), np.sin(np.radians(step["turn"]))
+        m[:3, :3] = (np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                     @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+    if step.get("at"):
+        m[:3, 3] = step["at"]
+    return m
+
+
+def _put(doc: dict, host: int, old: int | None, new: int, place: np.ndarray) -> None:
+    """Hang node `new` on `host` with the port's offset, in the place of `old`. The old
+    item's nodes stay in the file but in no scene: no viewer, print or export draws them."""
+    m = place @ _matrix(doc["nodes"][new])
+    doc["nodes"][new].pop("matrix", None)
+    if not np.allclose(m, np.eye(4), atol=1e-6):
+        doc["nodes"][new]["matrix"] = [float(x) for x in m.T.reshape(-1)]
+    kids = doc["nodes"][host].setdefault("children", [])
+    if old is None:
+        kids.append(new)
+    else:
+        kids[kids.index(old)] = new
 
 
 def _matrix(nd: dict) -> np.ndarray:
@@ -484,29 +612,106 @@ def instance(doc: dict, merged: dict, name: str) -> int:
     return wrap
 
 
-def swap_items(glb: Path, out: Path, swaps: list[tuple[list[str], str, str, Path]], log=print) -> int:
-    """Write `glb` to `out` with each (ports, default record, new record, new item GLB)
-    swapped. Returns how many items were swapped."""
+def _vacant(doc: dict, host: int, taken: set[int]) -> bool:
+    """Nothing drawn hangs on the host but the items of other slots."""
+    nodes, todo = doc["nodes"], [c for c in doc["nodes"][host].get("children", []) if c not in taken]
+    while todo:
+        i = todo.pop()
+        if "mesh" in nodes[i]:
+            return False
+        todo += nodes[i].get("children", [])
+    return True
+
+
+def swap_items(glb: Path, out: Path, paths: list[list[dict]], swaps: list[tuple[list[dict], str, Path]],
+               log=print) -> int:
+    """Write `glb` to `out` with each (slot path, new record, new item GLB) swapped. `paths`
+    are the paths of all the ship's slots. Returns how many items were swapped."""
     doc, bin_, version = models._read_glb(glb)
     merged: dict[str, dict] = {}
     done = 0
-    for ports, old, new, item_glb in swaps:
-        hit = find_item(doc, ports, old)
-        if not hit:
-            log(f"couldn't find {old} on {'/'.join(ports)} in the model; left as is")
+    spots = locate(doc, paths)
+    taken = {i for _, i in spots.values() if i is not None}
+    for path, new, item_glb in swaps:
+        host, item = spots.get(_keys(path), (None, None))
+        # an item the export left out can still be swapped for another on its bare port,
+        # as long as the rest of its mount is there
+        whole = len(path) == 1 or spots.get(_keys(path)[:-1], (None, None))[1] is not None
+        if host is None or item is None and not (whole and _vacant(doc, host, taken)):
+            log(f"couldn't find {path[-1]['item']} on {'/'.join(_keys(path))} in the model; left as is")
             continue
-        h, item = hit
         if new not in merged:
             src, src_bin, _ = models._read_glb(item_glb)
             bin_, merged[new] = merge(doc, bin_, src, src_bin)
-        kids = doc["nodes"][h]["children"]
-        at = kids.index(item)
-        # the old item's nodes stay in the file but in no scene: no viewer, print or
-        # export draws them
-        kids[at] = instance(doc, merged[new], new)
+        place = _place(path[-1]) if item is None else _matrix(doc["nodes"][item])
+        _put(doc, host, item, instance(doc, merged[new], new), place)
         done += 1
     models._write_glb(out, doc, bin_, version)
     return done
+
+
+# ---------- items the export got wrong ----------
+
+def fix_wrong_items(doc: dict, bin_: bytes, paths: list[list[dict]], export) -> tuple[bytes, list[str]]:
+    """Some loadout entries name one item and link to another. The game goes by the link and
+    StarBreaker by the name: the Titan Renegade had missiles where its wing guns go, and the
+    Firebird a gun where a gimbal goes. Put the linked item there, with the guns the ship
+    gives it. `export(item)` returns an item's own GLB. Returns the binary chunk and the
+    items put in."""
+    wrong = {}
+    for path in paths:
+        for n, step in enumerate(path):
+            if step["item"].lower() != step["named"].lower():
+                wrong.setdefault(_keys(path[:n + 1]), path[:n + 1])
+                break
+    if not wrong:
+        return bin_, []
+    nodes = doc["nodes"]
+    spots = locate(doc, paths)
+    merged: dict[str, dict | None] = {}
+    fixed = []
+
+    def add(name: str) -> int | None:
+        nonlocal bin_
+        if name.lower() not in merged:
+            glb = export(name)
+            if glb is None:
+                merged[name.lower()] = None
+            else:
+                src, src_bin, _ = models._read_glb(glb)
+                bin_, merged[name.lower()] = merge(doc, bin_, src, src_bin)
+        m = merged[name.lower()]
+        return None if m is None else instance(doc, m, name)
+
+    for keys, path in wrong.items():
+        step = path[-1]
+        host, item = spots.get(keys, (None, None))
+        if item is None or (nodes[item].get("name") or "").lower() != step["named"].lower():
+            continue
+        new = add(step["item"])
+        if new is None:
+            continue
+        below = [p[len(path):] for p in paths if _keys(p)[:len(path)] == keys and len(p) > len(path)]
+        # what the ship puts on the item: the export hung it wherever it found room, here on
+        # the same port
+        loose = {s["item"].lower() for p in below for s in p} | {s["named"].lower() for p in below for s in p}
+        held = {i for k, (_, i) in spots.items() if i is not None and k[:len(path)] != keys}
+        _put(doc, host, item, new, _matrix(nodes[item]))
+        nodes[host]["children"] = [c for c in nodes[host]["children"]
+                                   if c == new or c in held or (nodes[c].get("name") or "").lower() not in loose]
+        fixed.append(step["item"])
+        if not below:
+            continue
+        inner = {"scenes": [{"nodes": [new]}], "nodes": nodes}
+        there = locate(inner, below)
+        for p in below:
+            at, gun = there.get(_keys(p), (None, None))
+            if at is None or gun is not None or len(p) > 1:
+                continue
+            k = add(p[0]["item"])
+            if k is not None:
+                _put(doc, at, None, k, _place(p[0]))
+    return bin_, fixed
 
 
 # ---------- parts the export left off ----------
@@ -517,7 +722,7 @@ def swap_items(glb: Path, out: Path, swaps: list[tuple[list[str], str, str, Path
 # power arrays or vents, while the same guns in the rear turret were whole. The missing
 # parts are copied from a whole copy of the item, on the ship or exported on its own.
 
-PARTS_VERSION = 1
+PARTS_VERSION = 2
 _ARMED = {"WeaponGun", "WeaponMount", "Turret", "TurretBase", "MissileLauncher", "BombLauncher",
           "GroundVehicleMissileLauncher"}
 _PARTS = _ARMED | {"WeaponAttachment", "Missile", "Bomb"}
@@ -732,19 +937,24 @@ def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, 
 
     try:
         carried = carried_parts(install, asset)
-        filled = []
-        if carried:
+        paths = [s["path"] for s in slots(install, asset)]
+        filled, fixed = [], []
+        if any(step["item"].lower() != step["named"].lower() for p in paths for step in p) or carried:
             doc, bin_, version = models._read_glb(glb)
+            bin_, fixed = fix_wrong_items(doc, bin_, paths, export)
             bin_, filled = fill_parts(doc, bin_, carried, export)
+            if fixed:
+                log("put the right item on its mount: " + ", ".join(sorted(set(fixed))))
             if filled:
-                models._write_glb(glb, doc, bin_, version)
                 log(f"put back the parts missing from {len(filled)} item(s): " + ", ".join(sorted(set(filled))))
+            if fixed or filled:
+                models._write_glb(glb, doc, bin_, version)
         mark.write_text(f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}")
     except (OSError, ValueError, KeyError, IndexError) as e:
         glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
         log(f"couldn't check {glb.name} for missing parts: {e}")
         return 0
-    return len(filled)
+    return len(filled) + len(fixed)
 
 
 def loadout_glb(install: Install, settings: dict, asset: dict, glb: Path, variant: str,
@@ -775,7 +985,7 @@ def loadout_glb(install: Install, settings: dict, asset: dict, glb: Path, varian
         newest = max([glb.stat().st_mtime] + [p.stat().st_mtime for p in item_glbs.values()])
         if out.exists() and out.stat().st_size > 0 and out.stat().st_mtime >= newest:
             return out
-        swaps = [(sid.split("/"), by_id[sid]["default"]["record"], rec, item_glbs[rec]) for sid, rec in chosen.items()]
-        n = swap_items(glb, out, swaps, log)
+        swaps = [(by_id[sid]["path"], rec, item_glbs[rec]) for sid, rec in chosen.items()]
+        n = swap_items(glb, out, [s["path"] for s in by_id.values()], swaps, log)
         log(f"swapped {n} weapon(s)")
     return out

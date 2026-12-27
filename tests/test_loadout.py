@@ -110,6 +110,14 @@ def test_picks_are_checked_against_their_slot(build):
         loadout.check(inst, ship, {"hardpoint_nowhere": "BEHR_LaserCannon_S3"})
 
 
+def _step(port, item, bone="", at=None, turn=None, named=None):
+    return {"key": port, "port": port, "bone": bone, "at": at, "turn": turn, "item": item, "named": named or item}
+
+
+def _nose(port="hardpoint_gun_nose", gun="KLWE_LaserRepeater_S3"):
+    return [_step(port, "Mount_Gimbal_S3"), _step("hardpoint_class_2", gun)]
+
+
 def _ship_glb(path, ports=("hardpoint_gun_nose",)):
     """Z-up root > ship > nose hardpoint > gimbal > class_2 port > the default gun (a box)."""
     sc = trimesh.Scene()
@@ -150,8 +158,7 @@ def test_swap_puts_the_new_item_where_the_old_one_was(tmp_path):
     before = trimesh.load(ship, force="scene")
     port = before.graph.get("hardpoint_class_2")[0]
 
-    n = loadout.swap_items(ship, out, [(["hardpoint_gun_nose", "hardpoint_class_2"], "KLWE_LaserRepeater_S3",
-                                        "BEHR_LaserCannon_S3", item)], log=lambda *_: None)
+    n = loadout.swap_items(ship, out, [_nose()], [(_nose(), "BEHR_LaserCannon_S3", item)], log=lambda *_: None)
     assert n == 1
     after = trimesh.load(out, force="scene")
     names = set(after.graph.nodes_geometry)
@@ -163,7 +170,7 @@ def test_swap_puts_the_new_item_where_the_old_one_was(tmp_path):
     assert np.allclose(world, port @ trimesh.transformations.translation_matrix([0, 2, 0]), atol=1e-5)
     # the item node is named like its record, so paints treat it as a mounted item
     doc, _, _ = models._read_glb(out)
-    assert loadout.find_item(doc, ["hardpoint_gun_nose", "hardpoint_class_2"], "BEHR_LaserCannon_S3")
+    assert loadout.locate(doc, [_nose(gun="BEHR_LaserCannon_S3")])[("hardpoint_gun_nose", "hardpoint_class_2")][1]
 
 
 def test_swapping_two_slots_to_one_item_shares_its_meshes(tmp_path):
@@ -171,9 +178,8 @@ def test_swapping_two_slots_to_one_item_shares_its_meshes(tmp_path):
     _ship_glb(ship, ports=("hardpoint_gun_nose", "hardpoint_gun_tail"))
     _item_glb(item)
     meshes_before = len(models._read_glb(ship)[0]["meshes"])
-    swaps = [([p, "hardpoint_class_2"], "KLWE_LaserRepeater_S3", "BEHR_LaserCannon_S3", item)
-             for p in ("hardpoint_gun_nose", "hardpoint_gun_tail")]
-    assert loadout.swap_items(ship, out, swaps, log=lambda *_: None) == 2
+    paths = [_nose(), _nose("hardpoint_gun_tail")]
+    assert loadout.swap_items(ship, out, paths, [(p, "BEHR_LaserCannon_S3", item) for p in paths], log=lambda *_: None) == 2
     after, _, _ = models._read_glb(out)
     assert len(after["meshes"]) == meshes_before + 1
 
@@ -183,10 +189,158 @@ def test_a_slot_missing_from_the_model_is_left_alone(tmp_path):
     _ship_glb(ship)
     _item_glb(item)
     said = []
-    n = loadout.swap_items(ship, out, [(["hardpoint_gun_wing", "hardpoint_class_2"], "KLWE_LaserRepeater_S3",
-                                        "BEHR_LaserCannon_S3", item)], log=said.append)
+    wing = _nose("hardpoint_gun_wing")
+    n = loadout.swap_items(ship, out, [wing], [(wing, "BEHR_LaserCannon_S3", item)], log=said.append)
     assert n == 0 and said
     assert "klwe_body" in trimesh.load(out, force="scene").graph.nodes_geometry
+
+
+def _nodes(*tree):
+    """A model from nested (name, *children); a dict among the children adds to the node."""
+    nodes = []
+
+    def add(t):
+        k = len(nodes)
+        nodes.append({"name": t[0]})
+        kids = []
+        for c in t[1:]:
+            if isinstance(c, dict):
+                nodes[k].update(c)
+            else:
+                kids.append(add(c))
+        if kids:
+            nodes[k]["children"] = kids
+        return k
+    roots = [add(t) for t in tree]
+    return {"scenes": [{"nodes": roots}], "nodes": nodes}
+
+
+def _moved(x, y=0.0, z=0.0):
+    return {"translation": [x, y, z]}
+
+
+def _found(doc, paths):
+    return [loadout.locate(doc, paths).get(tuple(s["key"] for s in p), (None, None))[1] for p in paths]
+
+
+def test_two_ports_on_one_bone_go_by_their_offset():
+    mount = lambda x: ("Gimbal", _moved(x), ("gimbal", ("hardpoint_class_2", ("Gun_S3",))))  # noqa: E731
+    doc = _nodes(("ship", ("hardpoint_turret", ("Turret", ("turret_yaw", ("turret_left", mount(-0.4), mount(0.4)),
+                                                           ("turret_right", mount(0.4), mount(-0.4)))))))
+    ports = {"upper_left": ("turret_left", -0.4), "upper_right": ("turret_right", 0.4),
+             "lower_left": ("turret_left", 0.4), "lower_right": ("turret_right", -0.4)}
+    paths = [[_step("hardpoint_turret", "Turret"), _step(p, "Gimbal", bone, [x, 0, 0]),
+              _step("hardpoint_class_2", "Gun_S3", "hardpoint_class_2", [0, 0, 0])] for p, (bone, x) in ports.items()]
+    spots = loadout.locate(doc, paths)
+    par = loadout._parents(doc["nodes"])
+    assert len(set(_found(doc, paths))) == 4 and None not in _found(doc, paths)
+    for p, (bone, x) in ports.items():
+        host, item = spots[("hardpoint_turret", p)]
+        assert (doc["nodes"][host]["name"], doc["nodes"][item]["translation"][0]) == (bone, x)
+        assert par[par[par[spots[("hardpoint_turret", p, "hardpoint_class_2")][1]]]] == item
+
+
+def test_ports_on_the_ships_root_and_on_a_bone_named_like_another_port():
+    doc = _nodes(("root", ("AEGS_Test", ("PDC", _moved(0, 39, 10)), ("PDC", _moved(-18, 56, 11)),
+                           ("hardpoint_rack_left", ("Rack", ("Rack",)), ("Rack", _moved(0.3), ("Rack",))))))
+    paths = [[_step("hardpoint_pdc_02", "PDC", "AEGS_Test", [-18, 56, 11])],
+             [_step("hardpoint_pdc_01", "PDC", "AEGS_Test", [0, 39, 10])],
+             [_step("hardpoint_rack_left", "Rack")],     # nothing known about this port
+             [_step("hardpoint_rack_outer", "Rack", "hardpoint_rack_left", [0.3, 0, 0])]]
+    assert [doc["nodes"][i].get("translation") for i in _found(doc, paths)] == [[-18, 56, 11], [0, 39, 10], None, [0.3, 0, 0]]
+
+
+def test_a_ships_gun_is_never_looked_up_inside_a_turret():
+    gun = ("hardpoint_weapon_left", ("Gimbal", ("hardpoint_class_2", ("Gun_S3",))))
+    doc = _nodes(("ship", ("hardpoint_turret", ("Turret", gun)), ("body", ("deep", gun))))
+    pilot = [_step("hardpoint_weapon_left", "Gimbal"), _step("hardpoint_class_2", "Gun_S3")]
+    turret = [_step("hardpoint_turret", "Turret"), *pilot]
+    assert _found(doc, [pilot, turret]) == [12, 6]
+    # and not when the ship's own gun is missing either
+    assert _found(_nodes(("ship", ("hardpoint_turret", ("Turret", gun)))), [pilot, turret]) == [None, 6]
+
+
+def test_the_new_item_keeps_the_offset_and_turn_of_its_port(tmp_path):
+    ship, item, out = tmp_path / "ship.glb", tmp_path / "item.glb", tmp_path / "out.glb"
+    _ship_glb(ship)
+    _item_glb(item)
+    doc, bin_, v = models._read_glb(ship)
+    path = [*_nose()[:1], _step("hardpoint_class_2", "KLWE_LaserRepeater_S3", at=[0, 0.5, 0], turn=[0, 90, 0])]
+    place = loadout._place(path[-1])
+    assert np.allclose(place, trimesh.transformations.translation_matrix([0, 0.5, 0])
+                       @ trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+    old = loadout.locate(doc, [path])[("hardpoint_gun_nose", "hardpoint_class_2")][1]
+    doc["nodes"][old]["matrix"] = [float(x) for x in place.T.reshape(-1)]
+    models._write_glb(ship, doc, bin_, v)
+    port = trimesh.load(ship, force="scene").graph.get("hardpoint_class_2")[0]
+    want = port @ place @ trimesh.transformations.translation_matrix([0, 2, 0])
+
+    def barrel():
+        after = trimesh.load(out, force="scene")
+        return after.graph.get(next(g for g in after.graph.nodes_geometry if g.startswith("behr_barrel")))[0]
+    swap = [(path, "BEHR_LaserCannon_S3", item)]
+    assert loadout.swap_items(ship, out, [path], swap, log=lambda *_: None) == 1
+    assert np.allclose(barrel(), want, atol=1e-5)
+    # the same for an item the export left out: only its port is there
+    port_node = next(n for n in doc["nodes"] if n["name"] == "hardpoint_class_2")
+    port_node.pop("children")
+    models._write_glb(ship, doc, bin_, v)
+    assert loadout.swap_items(ship, out, [path], swap, log=lambda *_: None) == 1
+    assert np.allclose(barrel(), want, atol=1e-5)
+
+
+def test_an_entry_that_links_to_another_item_gets_the_linked_one(tmp_path):
+    mount, gun = tmp_path / "mount.glb", tmp_path / "gun.glb"
+    models._write_glb(mount, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("gimbal", ("hardpoint_class_2",)))), b"", 2)
+    models._write_glb(gun, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("barrel",))), b"", 2)
+    # the export put a gun in place of each gimbal, and hung both real guns on the left
+    doc = _nodes(("ship", ("wing_left", ("Wrong_Gun", _moved(1)), ("Gun_S3",), ("Gun_S3",)), ("wing_right", ("Wrong_Gun",))))
+    paths = [[_step(w, "Gimbal", named="Wrong_Gun"), _step("hardpoint_class_2", "Gun_S3")] for w in ("wing_left", "wing_right")]
+    _, fixed = loadout.fix_wrong_items(doc, b"", paths, {"Gimbal": mount, "Gun_S3": gun}.get)
+    assert fixed == ["Gimbal", "Gimbal"]
+    names = lambda i: [doc["nodes"][c]["name"] for c in doc["nodes"][i].get("children", [])]  # noqa: E731
+    assert names(1) == ["Gimbal"] and names(next(i for i, n in enumerate(doc["nodes"]) if n["name"] == "wing_right")) == ["Gimbal"]
+    assert None not in _found(doc, paths) and len(set(_found(doc, paths))) == 2
+    assert loadout._matrix(doc["nodes"][loadout.locate(doc, paths)[("wing_left",)][1]])[0, 3] == 1
+    # done once
+    assert loadout.fix_wrong_items(doc, b"", paths, lambda n: pytest.fail("nothing is wrong"))[1] == []
+
+
+def test_slots_know_the_bone_and_offset_of_their_port(build):
+    inst, ship = build
+    loadout._slot_cache.clear()
+    folder = catalog.build_dir(inst) / "records" / ROOT
+    ref = f"file://./../../{ROOT}/scitem/ships/"
+    turret = _item("TEST_Turret", "TurretBase", 5)
+    turret["_RecordValue_"]["Components"] += [
+        {"_Type_": "SItemPortContainerComponentParams", "Ports": [
+            {"Name": "turret_upper_left", "AttachmentImplementation": {
+                "_Type_": "SItemPortDefAttachmentImplementationBone", "Helper": {
+                    "Helper": {"Name": "turret_left"}, "Offset": {
+                        "Position": {"x": -0.4, "y": 0, "z": 0}, "Rotation": {"x": 0, "y": 90, "z": 0}}}}}]},
+        {"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [
+            _entry("turret_upper_left", "BEHR_LaserCannon_S3"), _entry("bare", "BEHR_LaserCannon_S3")]}}]
+    docked = {"_RecordName_": "EntityClassDefinition.TEST_Docked", "_RecordValue_": {"Components": [
+        {"_Type_": "VehicleComponentParams"},
+        {"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [_entry("gun", "BEHR_LaserCannon_S3")]}}]}}
+    (folder / "scitem/ships/turret").mkdir()
+    (folder / "scitem/ships/turret/test_turret.json").write_text(json.dumps(turret))
+    (folder / "spaceships/test_docked.json").write_text(json.dumps(docked))
+    twice = _entry("twice", "BEHR_LaserCannon_S2")
+    (folder / "spaceships/test_ports.json").write_text(json.dumps({"_RecordName_": "EntityClassDefinition.TEST_Ports", "_RecordValue_": {
+        "Components": [{"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [
+            _entry("top", ref=ref + "turret/test_turret.json"),
+            _entry("dock", ref=f"file://./../../{ROOT}/spaceships/test_docked.json"), twice, twice,
+            _entry("wing", "MRCK_S03_Single", ref + "weapons/behr_lasercannon_s3.json")]}}]}}))
+    slots = {s["id"]: s for s in loadout.slots(inst, {**ship, "record": "TEST_Ports", "record_path": f"{ROOT}/spaceships/test_ports.json"})}
+    # the docked ship's guns aren't this ship's, and one port listed twice is two slots
+    assert list(slots) == ["top/turret_upper_left", "top/bare", "twice", "twice#2", "wing"]
+    step = slots["top/turret_upper_left"]["path"][-1]
+    assert (step["bone"], step["at"], step["turn"]) == ("turret_left", [-0.4, 0, 0], [0, 90, 0])
+    assert (slots["top/bare"]["path"][-1]["bone"], slots["top/bare"]["path"][-1]["at"]) == ("", None)
+    # the link says what is on the wing; the name only what the export calls it
+    assert slots["wing"]["default"]["record"] == "BEHR_LaserCannon_S3" and slots["wing"]["type"] == "WeaponGun"
+    assert slots["wing"]["path"][-1]["named"] == "MRCK_S03_Single"
 
 
 def test_loadout_glb_swaps_and_caches_beside_the_model(build, tmp_path, monkeypatch):

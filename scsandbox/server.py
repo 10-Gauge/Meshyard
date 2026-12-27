@@ -580,7 +580,8 @@ def make_handler(app: App):
                     a = catalog.get(app.con(inst), int(m.group(1)))
                     if not a:
                         return self.json({"error": "not found"}, 404)
-                    return self.json({"slots": loadout.slots(inst, a) if a.get("kind") == "entity" else []})
+                    found = loadout.slots(inst, a) if a.get("kind") == "entity" else []
+                    return self.json({"slots": [{k: v for k, v in s.items() if k != "path"} for s in found]})
                 m = re.fullmatch(r"/api/jobs/(\w+)", p)
                 if m:
                     job = app.jobs.get(m.group(1))
