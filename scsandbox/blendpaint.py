@@ -15,6 +15,8 @@ from . import models
 NO_PICTURE = 0.502
 # colors closer than this (sRGB, 0-255) look the same: the panel stays as exported
 CLEAR = 24
+# a picture that varies more than this over a panel's parts (0-1) is an atlas
+ATLAS = 0.1
 
 
 def _attrs(sm: dict) -> dict:
@@ -149,12 +151,11 @@ def layer_picture(sm: dict, root: Path | None) -> str | None:
     return rel if a is not None and float(a.max() - a.min()) > 0.1 else None
 
 
-def average_seen(doc: dict, bin_: bytes, material: int, root: Path, rel: str) -> list[float]:
-    """A picture's average color where a material's parts show it, linear."""
+def _seen(doc: dict, bin_: bytes, material: int, a):
+    """The picture's pixel in the middle of each of a material's triangles (n x 3, as in
+    the picture), and the triangles' areas. None when no part has picture coordinates."""
     import numpy as np
-    a = _pixels(root, rel)
-    lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
-    total, area_sum = np.zeros(3), 0.0
+    colors, areas = [], []
     for prim in _primitives(doc, material):
         ai = (prim.get("attributes") or {}).get("TEXCOORD_0")
         if ai is None:
@@ -164,7 +165,34 @@ def average_seen(doc: dict, bin_: bytes, material: int, root: Path, rel: str) ->
             uv = uv / np.iinfo(uv.dtype).max
         tri, area = _corners(doc, bin_, prim)
         mid = uv[tri].mean(axis=1) % 1.0
-        h, w = lin.shape[:2]
-        total += (lin[(mid[:, 1] * h).astype(int) % h, (mid[:, 0] * w).astype(int) % w] * area[:, None]).sum(axis=0)
-        area_sum += area.sum()
-    return [float(v) for v in total / area_sum] if area_sum else _mean(root, rel)
+        h, w = a.shape[:2]
+        colors.append(a[(mid[:, 1] * h).astype(int) % h, (mid[:, 0] * w).astype(int) % w])
+        areas.append(area)
+    if not areas or sum(x.sum() for x in areas) <= 0:
+        return None
+    return np.concatenate(colors), np.concatenate(areas)
+
+
+def average_seen(doc: dict, bin_: bytes, material: int, root: Path, rel: str) -> list[float]:
+    """A picture's average color where a material's parts show it, linear."""
+    import numpy as np
+    a = _pixels(root, rel)
+    seen = _seen(doc, bin_, material, a) if a is not None else None
+    if seen is None:
+        return _mean(root, rel)
+    c, area = seen
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return [float(v) for v in (lin * area[:, None]).sum(axis=0) / area.sum()]
+
+
+def varied(doc: dict, bin_: bytes, material: int, sm: dict, root: Path) -> float:
+    """How much the exported picture differs from one part of a panel to the next (0-1):
+    an atlas holds many small pictures, a plain panel's is one even gray."""
+    import numpy as np
+    a = _pixels(root, _slot(sm, "TexSlot9") or _slot(sm, "TexSlot1"))
+    seen = _seen(doc, bin_, material, a) if a is not None else None
+    if seen is None:
+        return 0.0
+    c, area = seen
+    mean = (c * area[:, None]).sum(axis=0) / area.sum()
+    return float(np.sqrt((((c - mean) ** 2) * area[:, None]).sum(axis=0) / area.sum()).max())

@@ -84,11 +84,13 @@ def test_layers_that_look_alike_stay_as_exported(tmp_path):
 def test_a_plain_white_atlas_shows_its_layers_picture(tmp_path):
     """The Nova's missile launchers were white."""
     a = np.zeros((8, 8, 3), np.uint8)
-    a[4:] = 255
     a[:4] = 50
+    a[4:] = 120         # (dark by itself, which kept the launchers white at first)
     Image.fromarray(a).save(tmp_path / "atlas.png")
-    sm = {"shader_family": "HardSurface", "layer_manifest": [{"diffuse_export_path": "atlas.png", "authored_attributes": [
+    sm = {"shader_family": "HardSurface", "layer_manifest": [{"diffuse_export_path": "atlas.png", "texture_slots": [
+        {"role": "base_color", "export_path": "atlas.png"}], "authored_attributes": [
         {"name": "TintColor", "value": "1,1,1"}, {"name": "PaletteTint", "value": "0"}]}]}
+    assert paints._dark_by_itself(sm, tmp_path, {})
     doc, bin_ = _model(255)
     doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = [1, 1, 1, 1]
     doc["materials"][0]["extras"][models.TONE] = {"": [1.0, 1.0, 1.0]}
@@ -97,3 +99,31 @@ def test_a_plain_white_atlas_shows_its_layers_picture(tmp_path):
     m = doc["materials"][0]
     assert np.allclose(m["pbrMetallicRoughness"]["baseColorFactor"][:3], paints._linear(50), atol=1e-3)
     assert models.TONE not in m["extras"] and m["pbrMetallicRoughness"]["metallicFactor"] == 0.0
+
+
+def test_an_atlas_too_dark_for_the_new_color_keeps_its_picture(tmp_path):
+    """The Hawk's landing gear lost its many small pictures to one gray."""
+    sm = _panel(tmp_path)
+    doc, bin_ = _model(200)
+    assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) == 0.0
+    a = np.full((8, 8, 3), 10, np.uint8)
+    a[:, 4:] = 120
+    Image.fromarray(a).save(tmp_path / "over.png")
+    prim = doc["meshes"][0]["primitives"][0]
+    uv = np.array([[0.9, 0.1]] * 3, np.float32).tobytes()
+    doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": len(uv)})
+    doc["accessors"].append({"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2"})
+    bin_ += uv
+    doc["meshes"][0]["primitives"].append({**prim, "attributes": {**prim["attributes"], "TEXCOORD_0": 3}})
+    assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) > blendpaint.ATLAS
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+
+
+def test_painting_the_mounted_parts_leaves_the_hulls_pattern():
+    """The Nova's hull printed plain green, only its turret in camo."""
+    doc = {"meshes": [{"primitives": [{"material": k, "attributes": {"POSITION": 0, "TEXCOORD_1": 1}} for k in (0, 1)]}]}
+    paints._name_pattern_uvs(doc, {0: 1})
+    paints._name_pattern_uvs(doc, {1: 1}, others=True)
+    assert all(p["attributes"].get(paints.PATTERN_UV) == 1 for p in doc["meshes"][0]["primitives"])
+    paints._name_pattern_uvs(doc, {})
+    assert not any(paints.PATTERN_UV in p["attributes"] for p in doc["meshes"][0]["primitives"])

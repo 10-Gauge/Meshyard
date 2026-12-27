@@ -532,13 +532,15 @@ def _pattern_png(col, tiling: float) -> bytes:
     return buf.getvalue()
 
 
-def _name_pattern_uvs(doc: dict, worn: dict[int, int]) -> None:
+def _name_pattern_uvs(doc: dict, worn: dict[int, int], others: bool = False) -> None:
     """Give the faces of each patterned material (index -> uv set) that uv set again as
-    PATTERN_UV (the same data, listed twice)."""
+    PATTERN_UV (the same data, listed twice). others leaves the other materials' alone:
+    after the mounted parts, the hull's camo has to stay."""
     for mesh in doc.get("meshes", []):
         for prim in mesh.get("primitives", []):
             at, k = prim.get("attributes") or {}, prim.get("material")
-            at.pop(PATTERN_UV, None)
+            if k in worn or not others:
+                at.pop(PATTERN_UV, None)
             if k in worn and f"TEXCOORD_{worn[k]}" in at:
                 at[PATTERN_UV] = at[f"TEXCOORD_{worn[k]}"]
 
@@ -1169,9 +1171,11 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     if not blendpaint.differs(color, exported):
         return False, bin_
     pbr = doc["materials"][mi]["pbrMetallicRoughness"]
+    factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
+    same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
+    if same and max(factor) > 1.0 and blendpaint.varied(doc, bin_, mi, sm, root) > blendpaint.ATLAS:
+        return False, bin_      # one color would lose the atlas's many (the Hawk's landing gear)
     if "baseColorTexture" in pbr:
-        factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
-        same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
         if same and max(factor) <= 1.0:
             color = factor
         else:
@@ -1609,7 +1613,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 pbr["baseColorFactor"] = [*tint, cur[3] if len(cur) > 3 else 1.0]
                 pbr["metallicFactor"] = 0.0
                 touched = True
-            elif not keep and _plain_white(doc, bin_, m):
+            elif not _bare_metal(sm) and _plain_white(doc, bin_, m):
                 rel = blendpaint.layer_picture(sm, root)
                 if rel and "baseColorTexture" in pbr:
                     bin_, ti = _add_texture(doc, bin_, (root / rel).read_bytes())
@@ -1619,8 +1623,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                     pbr["baseColorFactor"] = [*seen, 1.0]
                 if rel:
                     ex.pop(models.TONE, None)
-                    if not _bare_metal(sm):
-                        pbr["metallicFactor"] = 0.0
+                    pbr["metallicFactor"] = 0.0
                     touched = True
         if liv is not None and root is not None:
             # the livery's own color texture, where it differs from the base material's
@@ -1688,7 +1691,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
     if coated:
         bin_, n = _coat_panels(doc, bin_, coated, root, worn)
         changed += n
-    _name_pattern_uvs(doc, worn)
+    _name_pattern_uvs(doc, worn, others=mounts)
     if gone:
         _drop_material(doc, gone)
     return bin_, changed
