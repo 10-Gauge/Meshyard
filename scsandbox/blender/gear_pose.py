@@ -500,6 +500,17 @@ try:
         if not doors:
             return {}
 
+        def size(o):
+            return sum((max(c[i] for c in o.bound_box) - min(c[i] for c in o.bound_box)) ** 2 for i in range(3))
+
+        panels = {}     # each door's meshes, without the small hinges that swing on their own
+        for o in objs:
+            if o.type == "MESH" and o.name in doors:
+                panels.setdefault(doors[o.name], []).append(o)
+        for top, meshes in panels.items():
+            most = max(map(size, meshes))
+            panels[top] = [o for o in meshes if size(o) >= 0.1 * most]
+
         def measure(clips, up):
             for n, mode in clips:
                 reset()
@@ -511,15 +522,14 @@ try:
                         base = o.parent
                         mount = bind[base.name] @ base.matrix_world.inverted() if base is not None and base.name in bind else None
                         put = lambda x: mount @ x.matrix_world if mount is not None else x.matrix_world.copy()  # noqa: E731
-                        far = 0.0
-                        for x in objs:
-                            if doors.get(x.name) == top and x.type == "MESH":
-                                m = put(x)
-                                for c in x.bound_box:
-                                    far = max(far, *(abs(v) for v in m @ Vector(c) - bind[x.name] @ Vector(c)))
+                        far = {}
+                        for x in panels.get(top, []):
+                            m = put(x)
+                            far[x.name] = max(abs(v) for c in x.bound_box for v in m @ Vector(c) - bind[x.name] @ Vector(c))
                         if up:
-                            shut[top] = max(far, shut.get(top, 0.0))
-                        elif far > best.get(top, (0.0,))[0]:
+                            for k, v in far.items():
+                                shut[k] = max(v, shut.get(k, 0.0))
+                        elif far and max(far.values()) > max(best[top][0].values() if top in best else [0.0]):
                             best[top] = (far, {x.name: put(x) for x in objs if doors.get(x.name) == top})
                     po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
                 except Exception:
@@ -528,14 +538,14 @@ try:
 
         measure(gear_plan(True), True)
         measure(gear_plan(False), False)
-        if not any(far > 0.05 for far, _ in best.values()):
+        if not any(v > 0.05 for far, _ in best.values() for v in far.values()):
             # a door clip with one end as exported (shut) opens them at the other
             clips = door_clips()
             ends = [re.sub(r"^fragment:\d+:", "", n) for n, _ in clips]
             measure([c for c, n in zip(clips, ends) if ends.count(n) == 1], False)
         out = {}
         for top, (far, parts) in best.items():
-            if far > 0.05 and shut.get(top, 0.0) < 0.25 * far:
+            if any(v > 0.05 and shut.get(k, 0.0) < 0.25 * v for k, v in far.items()):
                 out.update(parts)
         return out
 

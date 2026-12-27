@@ -51,6 +51,8 @@ SCRIPT = Path(__file__).parent / "blender" / "gear_pose.py"
 GEAR_ITEM = re.compile(r"(?i)landing_?gear.*(\.cdf|\.cga|\.chr|_anim)$")
 # any part of a landing gear, by its own name or one it hangs from
 GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
+# a door or hatch of a landing gear bay
+GEAR_DOOR = re.compile(r"(?i)^(?=.*(door|hatch))(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear|gear_?(door|hatch)))(?!.*(hardpoint_|helper_|anchor))")
 GEAR_MOUNT = re.compile(r"(?i)^(hardpoint|helper)_|anchor|door")
 # covers, doors and hatches a bomb's or missile's deploy clip also opens (the Colossus
 # slides its side doors back as the fins swing out): they stay shut with the stabilizers
@@ -315,6 +317,31 @@ def _fit(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return A
 
 
+def _under_doors(leg: np.ndarray, doors: np.ndarray) -> tuple[float, float]:
+    """(how much of the leg lies above or below the doors' footprint, 0 to 1; how far its
+    points stick out below them). leg: (n, 3) points; doors: (m, 3, 3) triangles; both
+    with the last axis up."""
+    lo, hi = doors[:, :, :2].min(1), doors[:, :, :2].max(1)
+    a, b, c = doors[:, 0], doors[:, 1], doors[:, 2]
+    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
+    flat = np.abs(area) > 1e-9          # a triangle seen edge on covers nothing
+    lo, hi, a, b, c, area = lo[flat], hi[flat], a[flat], b[flat], c[flat], area[flat]
+    covered, out = 0, 0.0
+    for p in leg:
+        near = np.flatnonzero((lo <= p[:2]).all(1) & (hi >= p[:2]).all(1))
+        if not len(near):
+            continue
+        A, B, C, D = a[near], b[near], c[near], area[near]
+        v = ((p[0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (p[1] - A[:, 1])) / D
+        w = ((B[:, 0] - A[:, 0]) * (p[1] - A[:, 1]) - (p[0] - A[:, 0]) * (B[:, 1] - A[:, 1])) / D
+        inside = (v >= 0) & (w >= 0) & (v + w <= 1)
+        if inside.any():
+            covered += 1
+            z = A[:, 2] + v * (B[:, 2] - A[:, 2]) + w * (C[:, 2] - A[:, 2])
+            out = max(out, float(z[inside].min() - p[2]))
+    return covered / max(1, len(leg)), out
+
+
 def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = True, skip: dict | None = None) -> int:
     """Write a copy of glb with the pose's moves applied; returns parts moved. hide_gear:
     hide the gear legs (gear up; see below)."""
@@ -401,31 +428,30 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
 
         up = A[:3, :3] @ np.array([0.0, 0.0, 1.0])
 
-        def points(prim):
-            """The vertices a primitive draws. Its position accessor's own min and max won't
+        def points(prim, corners=False):
+            """The vertices a primitive draws, or its triangles' corners in order. Its position accessor's own min and max won't
             do: parts share one vertex buffer, so that box is the whole ship section's."""
             raw = np.memmap(glb, np.uint8, "r")
             raw = raw[28 + int.from_bytes(raw[12:16].tobytes(), "little"):]
             a = doc["accessors"][prim["attributes"]["POSITION"]]
             used = np.arange(a["count"]) if prim.get("indices") is None \
-                else np.unique(models._accessor(doc, raw, prim["indices"])).astype(np.int64)
+                else models._accessor(doc, raw, prim["indices"]).astype(np.int64).reshape(-1)
+            used = used if corners else np.unique(used)
             view = doc["bufferViews"][a["bufferView"]]
             first = view.get("byteOffset", 0) + a.get("byteOffset", 0)
             at = first + used[:, None] * (view.get("byteStride") or 12) + np.arange(12)
             return raw[at].copy().view(np.float32).reshape(-1, 3).astype(float)
 
-        def bottom(k, at):
-            """How low a part's own mesh reaches when placed at `at` (None without one)."""
-            low, m = None, nodes[k].get("mesh")
-            for prim in doc["meshes"][m].get("primitives", []) if m is not None else []:
-                pts = points(prim)
-                if len(pts):
-                    z = float((pts @ (at[:3, :3].T @ up)).min() + at[:3, 3] @ up)
-                    low = z if low is None else min(low, z)
-            return low
+        def placed(k, at, corners=False):
+            """The points of a part's own mesh when placed at `at`."""
+            m = nodes[k].get("mesh")
+            out = [points(p, corners) for p in (doc["meshes"][m].get("primitives", []) if m is not None else [])
+                   if p.get("mode", 4) == 4]
+            pts = np.concatenate(out) if out else np.zeros((0, 3))
+            return pts @ at[:3, :3].T + at[:3, 3]
 
-        def leg_parts(item):
-            """Every mesh of the leg: (part, follows the clip, how low it ends up)."""
+        def leg_places(item):
+            """Every mesh from item down: (part, follows the clip, where it ends up)."""
             p, out = parent.get(item), []
             todo = [(item, False, world[p] if p in world else np.eye(4))]
             while todo:
@@ -433,9 +459,49 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 follows = follows or k in target
                 at = target[k] if k in target else base @ _local(nodes[k])
                 if nodes[k].get("mesh") is not None:
-                    out.append((k, follows, bottom(k, at)))
+                    out.append((k, follows, at))
                 todo += [(c, follows, at) for c in nodes[k].get("children", [])]
             return out
+
+        def leg_parts(item):
+            """The same with how low each part ends up instead of its place."""
+            out = []
+            for k, follows, at in leg_places(item):
+                pts = placed(k, at)
+                out.append((k, follows, float((pts @ up).min()) if len(pts) else None))
+            return out
+
+        def pokes_out(item, doors):
+            """Does the folded leg stick out through doors that would hide it anyway?"""
+            side = np.linalg.svd(up[None])[2][1:]
+            turn = np.vstack([side, up]).T           # so the last axis is up
+            leg = [placed(k, at) @ turn for k, _, at in leg_places(item)]
+            leg = np.unique(np.concatenate(leg).round(3), axis=0) if leg else np.zeros((0, 3))
+            if not len(leg) or not len(doors):
+                return False
+            leg = leg[:: max(1, len(leg) // 20000)]
+            covered, out = _under_doors(leg, doors.reshape(-1, 3).dot(turn).reshape(-1, 3, 3))
+            return covered > 0.8 and out > 0.05
+
+        def crumbs(item):
+            """What's left of a leg once its main mesh is hidden: small parts that end up
+            clear of the big ones, like the Idris's hinges in midair under the hull."""
+            parts = [(k, tris(k), placed(k, at), placed(k, world[k])) for k, _, at in leg_places(item) if k not in hidden_parts]
+            parts = [p for p in parts if len(p[2])]
+            if not parts:
+                return set()
+            most = max(n for _, n, *_ in parts)
+            rest = np.concatenate([p[3] for p in parts])
+            gap = max(0.1, 0.05 * float((rest.max(0) - rest.min(0)).max()))
+            boxes = {k: (p.min(0) - gap / 2, p.max(0) + gap / 2) for k, _, p, _ in parts}
+            kept = {k for k, n, *_ in parts if n >= 0.1 * most}
+            grew = True
+            while grew:
+                near = {k for k in boxes if k not in kept and any(
+                    (boxes[k][0] <= boxes[o][1]).all() and (boxes[o][0] <= boxes[k][1]).all() for o in kept)}
+                kept |= near
+                grew = bool(near)
+            return set(boxes) - kept
 
         def carries_moving(k):
             todo = list(nodes[k].get("children", []))
@@ -489,6 +555,12 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 pair = [t for t in lows if twin and t != k and _key(nodes[t].get("name", "")) == _key(twin)]
                 if any(None not in (low, lows[t]) and lows[t] - low > 0.3 for t in pair):
                     hidden |= {k, *pair}
+            # One that sticks out through its shut doors (a sliver of the Perseus's front
+            # foot): the doors cover the bay, so it goes too.
+            tops = [k for k in order if GEAR_DOOR.search(nodes[k].get("name", ""))]
+            doors = {k: placed(k, at, True) for t in tops for k, _, at in leg_places(t)}
+            doors = np.concatenate(list(doors.values())) if doors else np.zeros((0, 3))
+            hidden |= {k for k in lows if k not in hidden and pokes_out(k, doors)}
         # A leg the clip doesn't reach (the Mk I Hornets' right wing gear is one solid
         # mesh with no bones) goes with its mirror on the other side.
         # The same when the other side folds up instead (the F7C Mk I).
@@ -527,6 +599,8 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             elif hide_gear and gear_part(k) and any(follows(j) for j in skins[sk].get("joints", [])):
                 hidden_parts.add(k)
         drop = set(hidden_parts)
+        for item in {gear_item(j) for k in hidden_parts for j in [k, *skins[nodes[k]["skin"]].get("joints", [])]} - {None}:
+            drop |= crumbs(item)
         for h in hidden:
             todo = [h]
             while todo:

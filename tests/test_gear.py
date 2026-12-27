@@ -502,3 +502,47 @@ def test_still_frame_of_a_folding_leg_stays_with_it(tmp_path):
     # a main strut left standing below the folded parts is still hidden
     leg["ship_Landinggear_Front.cga"] = (0, 3.0)
     assert _folding_legs(tmp_path, leg, frame=3.0) == {"Body"}
+
+
+def test_small_parts_of_a_hidden_leg_dont_float(tmp_path):
+    # the Idris: its legs' main meshes hide, and four hinges stayed in midair under the hull
+    sc = trimesh.Scene()
+    T = trimesh.transformations.translation_matrix
+    box = trimesh.creation.box((1, 1, 1))
+    big = box.subdivide().subdivide()
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    spots = {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6]}
+    for name, p in spots.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=T(p))
+    sc.graph.update(frame_to="Landing_Gear_Front.cdf", frame_from="Body", matrix=T([0, -1, 0]))
+    sc.graph.update(frame_to="Bone_Leg", frame_from="Landing_Gear_Front.cdf")
+    parts = {"LG_Foot": (big, [0, -3, 0]), "LG_Pin": (box, [0, -2, 0]), "LG_Base": (box, [0, -9, 0])}
+    for name, (mesh, p) in parts.items():
+        sc.add_geometry(mesh.copy(), node_name=name, geom_name=name.lower(), parent_node_name="Landing_Gear_Front.cdf", transform=T(p))
+    sc.add_geometry(big.copy(), node_name="Landing_Gear_Front_Skin", geom_name="main", parent_node_name="Body", transform=T([0, -3, 0]))
+    glb, out = tmp_path / "ship.glb", tmp_path / "up.glb"
+    sc.export(glb)
+
+    def add_bones(doc):
+        at = {nd.get("name"): i for i, nd in enumerate(doc["nodes"])}
+        doc["skins"] = [{"joints": [at["Bone_Leg"]]}]
+        doc["nodes"][at["Landing_Gear_Front_Skin"]]["skin"] = 0
+        return True
+
+    models._edit_glb_json(glb, add_bones)
+    moved = {n: {"bind": sc.graph.get(n)[0].tolist(), "posed": (T([0, 2, 0]) @ sc.graph.get(n)[0]).tolist(), "source": ""}
+             for n in ("Bone_Leg", *parts)}
+    pose = {"blender": {"anchors": {n: sc.graph.get(n)[0][:3, 3].tolist() for n in spots}, "objects": moved}}
+    gear.apply_pose(glb, out, pose, log=lambda *_: None)
+    assert {n["name"] for n in models._read_glb(out)[0]["nodes"] if "mesh" in n} == {"Body", "LG_Foot", "LG_Pin"}
+
+
+def test_leg_sticking_out_through_shut_doors():
+    door = trimesh.creation.box((4, 4, 0.1))    # its underside at -0.05
+    leg = trimesh.creation.box((1, 1, 1)).subdivide().subdivide().vertices
+    covered, out = gear._under_doors(leg + [0.01, 0.02, 0.45], door.triangles)
+    assert covered == 1 and out == 0            # reaches -0.05: flush
+    covered, out = gear._under_doors(leg + [0.01, 0.02, 0.35], door.triangles)
+    assert covered == 1 and abs(out - 0.1) < 1e-6
+    covered, out = gear._under_doors(leg + [9, 0, 0], door.triangles)
+    assert covered == 0 and out == 0            # beside the door

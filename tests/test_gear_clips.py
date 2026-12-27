@@ -273,3 +273,13 @@ def test_a_vtol_clip_under_a_weapon_name_stays_out_of_the_weapons_pose(tmp_path,
     listed = [{"name": n, "fragments": [{"fragment": "x", "frag_tags": []}]} for n in clips]
     out = run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)
     assert set(out["objects"]) == {"wing_gun"}
+
+
+def test_a_door_opens_even_if_its_hinge_doesnt_shut_fully(tmp_path, monkeypatch):
+    # the Centaurus's front right gear door
+    panel = Obj("geo_landing_gear_door_front_right", -5, 2)
+    hinge = Obj("anim_lg_door_hinge", -5, 0.1, panel)
+    clips = {"landing_gear_extend": ({hinge.name: -4}, {panel.name: -6, hinge.name: -6})}
+    objects = [Obj("body", 0, 5), panel, hinge, Obj("landing_gear_leg", -6, 1)]
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_extend", "Deploy")])
+    assert set(landed["objects"]) == {panel.name, hinge.name}
