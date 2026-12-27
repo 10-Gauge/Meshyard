@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import catalog, models, skinpaint, tools, wearpaint
+from . import catalog, models, skinpaint, tools, undercloth, wearpaint
 from .installs import Install
 
 BODIES = {
@@ -283,7 +283,7 @@ def stance_clips(install: Install, settings: dict, body: str, log=print):
         return None
 
 
-def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log):
+def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, rest_body=None):
     """Pose the assembled pieces (in place) and return the placed weapon mesh or None."""
     from scipy.spatial import cKDTree
 
@@ -317,11 +317,12 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log):
                 log(f"  base gun unavailable, using this model's own points: {str(e)[-150:]}")
     clips = stance_clips(install, settings, body, log)
     D, M_w = rig.build_pose(body_rig, pose, weapon, back_z, clips=clips)
-    body_mesh = next(m for l, _, m in meshes if l == "body")
+    # (rest_body: its points before what is under clothes was tucked in)
     # weights are borrowed from the nearest point of the body *at rest*: the body is
     # posed first, and matching against its posed shape put an unrigged undersuit's
     # gloves on the hips
-    rest_body = body_mesh.vertices.copy()
+    if rest_body is None:
+        rest_body = next(m for l, _, m in meshes if l == "body").vertices.copy()
     body_tree = None
     for label, skin, m in meshes:
         r = body_rig if label == "body" else export_rig(install, settings, skin, log)
@@ -342,6 +343,53 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log):
     if pose == "relaxed" and weapon.kind != "pistol":
         _rest_on_back(w, np.vstack([m.vertices for _, _, m in meshes]))
     return w
+
+
+def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log):
+    """Keep skin under what is worn over it, and leave out what the game hides of a shirt
+    under a jacket (in painted too). Returns what to call after posing."""
+    before = {k: undercloth._triangles(m).mean(axis=1) for k, (_, _, m) in enumerate(meshes)}
+    try:
+        items = {label: undercloth.covers(models._record(install, a)) for label, a in worn_items.items()}
+        zones = {k: undercloth.mesh_zones(install, settings, skin)
+                 for k, (label, skin, _) in enumerate(meshes) if label == "body" or items.get(label)} if any(items.values()) else {}
+        under, gone = undercloth.tuck(meshes, zones, items)
+    except (tools.ToolError, OSError, ValueError, IndexError) as e:
+        log(f"  could not tell what lies under the clothes: {str(e)[-150:]}")
+        return lambda: None
+    for label in {meshes[k][0] for k in gone} & painted.keys():
+        painted[label] = _without([(before[k], gone.get(k)) for k, (l, _, _) in enumerate(meshes) if l == label], painted[label])
+    if under or gone:
+        log(f"  tucked in {sum(len(u.faces) for u in under):,} triangles under clothes, "
+            f"left out {sum(int(g.sum()) for g in gone.values()):,}")
+
+    def settle():
+        cloth = undercloth.cloth_over(meshes, items)
+        for u in under:
+            u.settle(cloth)
+    return settle
+
+
+def _without(faces: list[tuple], parts: list[tuple]) -> list[tuple]:
+    """Painted parts without the triangles that are gone from the worn mesh. faces: (the
+    middles of its triangles, which of them are gone or None) for each of its meshes."""
+    from scipy.spatial import cKDTree
+    tree = cKDTree(np.concatenate([c for c, _ in faces]))
+    away = np.concatenate([np.zeros(len(c), bool) if g is None else g for c, g in faces])
+    out = []
+    for part, nn in parts:
+        d, i = tree.query(np.asarray(part.triangles_center), workers=-1)
+        keep = ~(away[i] & (d < MATCH_M))
+        if keep.all():
+            out.append((part, nn))
+        elif keep.any():
+            used = np.unique(np.asarray(part.faces)[keep])
+            normals = np.array(part.vertex_normals)[used]
+            part.update_faces(keep)
+            part.remove_unreferenced_vertices()
+            skinpaint.set_normals(part, normals)
+            out.append((part, nn[used]))
+    return out
 
 
 def _stacked(meshes, label: str) -> tuple[np.ndarray, np.ndarray]:
@@ -465,10 +513,13 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     # their normals at rest: moving the points drops them, and the parts would show every triangle
     rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
     own_n = {id(part): np.array(part.vertex_normals) for parts in painted.values() for part, _ in parts}
+    rest_body = np.array(next(m for l, _, m in meshes if l == "body").vertices)
+    keep_under = _tuck_under(install, settings, meshes, worn_items, painted, log)
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
-        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log)
+        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body)
+        keep_under()
         if w is not None:
             extra.append(("weapon", None, w))
     for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head") and l not in painted]:
@@ -506,7 +557,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     return out, name
 
 
-PAINT_VERSION = 4   # bump when figure colors change, so cached figures are rebuilt
+PAINT_VERSION = 5   # bump when figure colors change, so cached figures are rebuilt
 WORN_VERSION = wearpaint.VERSION
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
@@ -514,11 +565,13 @@ SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for a body or head whose own materials 
 
 
 def _skin_parts(install, settings, painter, body: str, head: str | None, meshes: list, log) -> dict[str, list]:
-    """The body, head, eyes and eyebrows in their own colors, matched to the plain meshes
-    like the worn items. Default eyebrows are also moved onto the head they go on."""
+    """The body, head, eyes, eyebrows and lashes in their own colors, matched to the plain
+    meshes like the worn items. What isn't made for the head is also moved onto it."""
     out = {}
     rest = {l: (skin, m) for l, skin, m in meshes}
-    for label in ("head", "eyes", "eyebrows", "body"):      # the head first: the body takes its tone
+    beside = ("eyes", "eyebrows", "eyelashes")
+    shared = (skinpaint.BROWS[body][0], skinpaint.LASHES[body])
+    for label in ("head", *beside, "body"):      # the head first: the body takes its tone
         if label not in rest:
             continue
         skin, mesh = rest[label]
@@ -526,11 +579,12 @@ def _skin_parts(install, settings, painter, body: str, head: str | None, meshes:
             parts = _worn_parts(export_skin(install, settings, skin, log))
             parts = (painter.head(parts, skin) if label == "head" else painter.eyes(parts, head, body)
                      if label == "eyes" else painter.eyebrows(parts, skin) if label == "eyebrows"
+                     else painter.eyelashes(parts) if label == "eyelashes"
                      else painter.body(parts, skin))
-            match = match_worn(parts or [], mesh.vertices, mesh.referenced_vertices, whole=label != "eyebrows")
+            match = match_worn(parts or [], mesh.vertices, mesh.referenced_vertices, whole=label not in ("eyebrows", "eyelashes"))
             if match:
                 out[label] = match
-            if label == "eyebrows" and skin == skinpaint.BROWS[body][0]:
+            if skin in shared:
                 made_on = trimesh.load(str(export_skin(install, settings, skinpaint.BROWS[body][1], log)), force="mesh")
                 face = rest["head"][1]
                 if len(made_on.vertices) != len(face.vertices):
@@ -538,9 +592,9 @@ def _skin_parts(install, settings, painter, body: str, head: str | None, meshes:
                 mesh.vertices = skinpaint.follow_shape(mesh.vertices, made_on.vertices, face.vertices)
         except (tools.ToolError, OSError, ValueError, LookupError, ET.ParseError) as e:
             log(f"  {label}: no colors of its own ({str(e)[-150:]})")
-            if label in ("eyes", "eyebrows"):       # left out rather than drawn in the wrong place or color
+            if label in beside:       # left out rather than drawn in the wrong place or color
                 out.pop(label, None)
-        if label in ("eyes", "eyebrows") and label not in out:
+        if label in beside and label not in out:
             meshes[:] = [x for x in meshes if x[0] != label]
     return out
 

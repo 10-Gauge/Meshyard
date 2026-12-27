@@ -295,3 +295,21 @@ def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
     n = parts["body"].vertex_normals                        # smooth, not one per triangle
     v = parts["body"].vertices
     assert (np.abs((n * v / np.linalg.norm(v, axis=1, keepdims=True)).sum(axis=1)) > .99).all()
+
+
+def test_lashes_are_drawn_but_not_printed(monkeypatch, tmp_path):
+    import numpy as np
+    import trimesh
+
+    from scsandbox import models, printprep, skinpaint
+    card = trimesh.Trimesh([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], [[0, 1, 2], [0, 2, 3]], process=False)
+    card.visual = trimesh.visual.TextureVisuals(uv=np.array([[0, 0], [1, 0], [1, 1], [0, 1.]]),
+                                                material=trimesh.visual.material.PBRMaterial(name="material_00"))
+    monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    p = skinpaint.Painter(None, {})
+    monkeypatch.setattr(p, "materials", lambda path: [{"shader": "hairpbr", "textures": {"TexSlot1": "x_opac.tif"}, "params": {}}])
+    monkeypatch.setattr(p, "texture", lambda path: np.ones((4, 4, 4), np.float32))
+    lash, = p.eyelashes([card])
+    assert printprep.OVERLAY_MATERIAL.search(lash.visual.material.name)
+    brow, = p._hair([card], "x.mtl", "eyebrows")
+    assert not printprep.OVERLAY_MATERIAL.search(brow.visual.material.name)

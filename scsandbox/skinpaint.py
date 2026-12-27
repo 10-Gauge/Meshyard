@@ -28,6 +28,10 @@ BROWS = {"male": (f"{HEADS}/shared/brows/male/npc/m_brows_002/m_brows_002.skin",
                   f"{HEADS}/male/pu/protos_human_male_face_t1_pu/protos_human_male_face_t1_pu_head.skin"),
          "female": (f"{HEADS}/shared/brows/female/npc/f_brows_001/f_brows_001.skin",
                     f"{HEADS}/female/pu/protos_human_female_face_t1_pu/protos_human_female_face_t1_pu_head.skin")}
+# the eyelashes all of the game's people wear, made on the same heads
+LASHES = {"male": f"{HEADS}/shared/lashes/male/shared/m_lashes_01.skin",
+          "female": f"{HEADS}/shared/lashes/female/shared/f_lashes_01.skin"}
+LASH_MATERIAL = f"{HEADS}/shared/lashes/male/shared/lashes_01_01.mtl"
 EYES = {b: BROWS[b][1].replace("_head.skin", "_eyes_material.mtl") for b in BROWS}   # for heads with no eye material
 HEAD_MASK = f"{HEADS}/shared/head/textures/head_mask.tif"
 TEXTURE_PX = 1024
@@ -337,7 +341,7 @@ class Painter:
         return None
 
     def extras(self, head: str, body: str) -> list[tuple[str, str]]:
-        """[(label, mesh)] to load beside a head: its eyes and eyebrows."""
+        """[(label, mesh)] to load beside a head: its eyes, eyebrows and eyelashes."""
         folder, stem = head.rsplit("/", 1)[0], Path(head).stem.lower().removesuffix("_head")
         try:
             found = self.files(folder)
@@ -346,6 +350,8 @@ class Painter:
                 out.append(("eyebrows", found[f"{stem}_eyebrow.skin"]))
             elif not self._painted_brows(head):
                 out.append(("eyebrows", BROWS[body][0]))
+            if out and out[0][0] == "eyes":
+                out.append(("eyelashes", LASHES[body]))
             return out
         except (tools.ToolError, OSError, ValueError, ET.ParseError) as e:
             self.log(f"  no eyes or eyebrows for {stem}: {str(e)[-150:]}")
@@ -449,6 +455,14 @@ class Painter:
         folder, stem = skin.rsplit("/", 1)[0], Path(skin).stem.lower()
         found = self.files(folder)
         path = found.get(f"{stem}.mtl") or self._own_brows(found, stem.removesuffix("_eyebrow"))
+        return self._hair(parts, path, "eyebrows")
+
+    def eyelashes(self, parts: list) -> list | None:
+        # prints leave out materials named like decals: a lash is far thinner than any nozzle
+        return self._hair(parts, LASH_MATERIAL, "eyelashes_decal")
+
+    def _hair(self, parts: list, path: str | None, name: str) -> list | None:
+        """Hair cards, cut out by their opacity image."""
         mats = self.materials(path) if path else []
         out = []
         for p in parts:
@@ -457,15 +471,14 @@ class Painter:
             if mat is None or mat["shader"] != "hairpbr" or "TexSlot1" not in mat["textures"]:
                 continue
             alpha = self.texture(mat["textures"]["TexSlot1"])[..., 0]
-            key = f"eyebrows {mat['textures']['TexSlot1'].lower()}"
+            key = f"hair {mat['textures']['TexSlot1'].lower()}"
             if key not in self.looks.images:
                 self.looks.picture(key, np.ones((*alpha.shape, 3)), alpha)
             uv = np.asarray(p.visual.uv) * [1, -1] + [0, 1]
             m = _split(p, {"hair": _shows(alpha, uv[p.faces])}).get("hair")     # the rest is clear, but would print
             if m is None:
                 continue
-            name = self.looks.add("eyebrows", key, mask=True)
-            m.visual.material = _material(name, wearpaint.hair_color(mat["params"]), rough=0.8)
+            m.visual.material = _material(self.looks.add(name, key, mask=True), wearpaint.hair_color(mat["params"]), rough=0.8)
             out.append(m)
         return out or None
 
