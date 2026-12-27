@@ -281,7 +281,7 @@ def _slots(install: Install, asset: dict) -> list[dict]:
     def walk(entries: list, ports: dict, path: tuple, depth: int):
         if depth > 6:
             return
-        used: dict[str, int] = {}
+        used: dict[str, dict] = {}
         for e in entries or []:
             if not isinstance(e, dict) or not e.get("itemPortName"):
                 continue
@@ -289,19 +289,23 @@ def _slots(install: Install, asset: dict) -> list[dict]:
             if not name or r is None or _is_vehicle(r):
                 continue   # a docked ship isn't part of this one's model
             port = str(e["itemPortName"])
-            used[port.lower()] = used.get(port.lower(), 0) + 1
+            if port.lower() in used:    # listed twice, but a port holds one item
+                used[port.lower()]["twice"] = True
+                continue
             where = ports.get(port.lower()) or {"bone": "", "at": None, "turn": None}
             # an entry can name one item and link to another: the game goes by the link, the
             # export by the name
             real = _record_name(r) or name
-            step = {"key": port if used[port.lower()] == 1 else f"{port}#{used[port.lower()]}", "port": port,
-                    "item": real, "named": name, **where}
+            step = {"port": port, "item": real, "named": name, "twice": False, "parts": [], **where}
+            used[port.lower()] = step
             here = path + (step,)
             info = item_info(r)
-            if info["type"] in SWAPPABLE and info["size"] > 0:
-                found.append({"path": here, "record": real, **info})
-                continue   # a weapon's own parts (barrels, missiles) go with it
             nested = ((e.get("loadout") or {}).get("entries")) or _default_entries(r)
+            if info["type"] in SWAPPABLE and info["size"] > 0:
+                # a weapon's own parts (barrels, missiles) go with it
+                step["parts"] = [_lookup(install, con, cache, d)[0].lower() for d in nested if isinstance(d, dict)]
+                found.append({"path": here, "record": real, **info})
+                continue
             walk(nested, _ports(r), here, depth + 1)
 
     try:
@@ -318,11 +322,11 @@ def _slots(install: Install, asset: dict) -> list[dict]:
     # several weapons under one top-level hardpoint (a turret's guns): number them
     per_top: dict[str, int] = {}
     for f in found:
-        per_top[f["path"][0]["key"]] = per_top.get(f["path"][0]["key"], 0) + 1
+        per_top[f["path"][0]["port"]] = per_top.get(f["path"][0]["port"], 0) + 1
     seen_top: dict[str, int] = {}
     out = []
     for f in found:
-        top = f["path"][0]["key"]
+        top = f["path"][0]["port"]
         label = _label(f["path"][0]["port"])
         if per_top[top] > 1:
             seen_top[top] = seen_top.get(top, 0) + 1
@@ -337,7 +341,7 @@ def _slots(install: Install, asset: dict) -> list[dict]:
         for _, n in opts + [(default, default_name)]:
             dup[n.lower()] = dup.get(n.lower(), 0) + 1
         out.append({
-            "id": "/".join(step["key"] for step in f["path"]),
+            "id": "/".join(step["port"] for step in f["path"]),
             "path": list(f["path"]),
             "label": label,
             "type": f["type"],
@@ -381,7 +385,7 @@ def _parents(nodes: list) -> dict[int, int]:
 
 
 def locate(doc: dict, paths: list[list[dict]]) -> dict[tuple, tuple[int, int | None]]:
-    """Where every step of the slots' paths is in the model: {keys down to the step: (the
+    """Where every step of the slots' paths is in the model: {ports down to the step: (the
     node it hangs on, its item node or None if the model lacks it)}.
 
     An item's node is named like its record and hangs from the bone of its port, or from a
@@ -399,8 +403,8 @@ def locate(doc: dict, paths: list[list[dict]]) -> dict[tuple, tuple[int, int | N
     for path in paths:
         keys: tuple = ()
         for step in path:
-            tree.setdefault(keys, {}).setdefault(step["key"], step)
-            keys += (step["key"],)
+            tree.setdefault(keys, {}).setdefault(step["port"], step)
+            keys += (step["port"],)
             tree.setdefault(keys, {})
             items |= {step["item"].lower(), step["named"].lower()}
             hosts |= {step["bone"].lower(), step["port"].lower()}
@@ -446,7 +450,7 @@ def locate(doc: dict, paths: list[list[dict]]) -> dict[tuple, tuple[int, int | N
                 got[n] = (h, c)
                 taken.add(c)
         for n, step in enumerate(steps):
-            here = keys + (step["key"],)
+            here = keys + (step["port"],)
             if n in got:
                 out[here] = got[n]
                 level(here, [got[n][1]])
@@ -463,7 +467,7 @@ def locate(doc: dict, paths: list[list[dict]]) -> dict[tuple, tuple[int, int | N
 
 
 def _keys(path: list[dict]) -> tuple:
-    return tuple(step["key"] for step in path)
+    return tuple(step["port"] for step in path)
 
 
 def _place(step: dict) -> np.ndarray:
@@ -611,6 +615,25 @@ def instance(doc: dict, merged: dict, name: str) -> int:
     return wrap
 
 
+def _loose_parts(doc: dict, tree: _Tree, item: int, parts: list[str], kept: set[int]) -> list[int]:
+    """The item's own parts that the export hung on the ship instead of on the item. They
+    have to go with it, or its barrels stay behind. `kept`: the other slots' items."""
+    inside = set(tree.under(item))
+    return [i for i in tree.parts(item, set(parts) - {""})
+            if i not in inside and i not in kept and not kept & set(tree._above(i, -1))]
+
+
+def _drop(doc: dict, gone: list[int]) -> None:
+    """Take nodes off the scene."""
+    lost = set(gone)
+    if lost:
+        for nd in doc["nodes"]:
+            if lost & set(nd.get("children", [])):
+                nd["children"] = [c for c in nd["children"] if c not in lost]
+                if not nd["children"]:
+                    del nd["children"]
+
+
 def _vacant(doc: dict, host: int, taken: set[int]) -> bool:
     """Nothing drawn hangs on the host but the items of other slots."""
     nodes, todo = doc["nodes"], [c for c in doc["nodes"][host].get("children", []) if c not in taken]
@@ -631,6 +654,9 @@ def swap_items(glb: Path, out: Path, paths: list[list[dict]], swaps: list[tuple[
     done = 0
     spots = locate(doc, paths)
     taken = {i for _, i in spots.values() if i is not None}
+    tree = _Tree(doc)
+    loose = {_keys(path): _loose_parts(doc, tree, i, path[-1]["parts"], taken - {i})
+             for path, _, _ in swaps for i in [spots.get(_keys(path), (None, None))[1]] if i is not None}
     for path, new, item_glb in swaps:
         host, item = spots.get(_keys(path), (None, None))
         # an item the export left out can still be swapped for another on its bare port,
@@ -644,6 +670,7 @@ def swap_items(glb: Path, out: Path, paths: list[list[dict]], swaps: list[tuple[
             bin_, merged[new] = merge(doc, bin_, src, src_bin)
         place = _place(path[-1]) if item is None else _matrix(doc["nodes"][item])
         _put(doc, host, item, instance(doc, merged[new], new), place)
+        _drop(doc, loose.get(_keys(path), []))
         done += 1
     models._write_glb(out, doc, bin_, version)
     return done
@@ -694,10 +721,16 @@ def fix_wrong_items(doc: dict, bin_: bytes, paths: list[list[dict]], export) -> 
         # what the ship puts on the item: the export hung it wherever it found room, here on
         # the same port
         loose = {s["item"].lower() for p in below for s in p} | {s["named"].lower() for p in below for s in p}
+        parts = [n for p in below for n in p[-1]["parts"]] + step["parts"]
         held = {i for k, (_, i) in spots.items() if i is not None and k[:len(path)] != keys}
+        tree = _Tree(doc)
+        old = [i for i in tree.under(host) if i in tree.world and i not in held
+               and (i == item or tree.name(i) in loose)]
+        astray = [k for i in old for k in _loose_parts(doc, tree, i, parts, held)]
         _put(doc, host, item, new, _matrix(nodes[item]))
         nodes[host]["children"] = [c for c in nodes[host]["children"]
                                    if c == new or c in held or (nodes[c].get("name") or "").lower() not in loose]
+        _drop(doc, astray)
         fixed.append(step["item"])
         if not below:
             continue
@@ -910,6 +943,24 @@ def fill_parts(doc: dict, bin_: bytes, carried: dict[str, set[str]], export) -> 
             filled.append(tree.nodes[i].get("name") or name)
 
 
+def drop_doubled(doc: dict, paths: list[list[dict]]) -> list[str]:
+    """A loadout can list one port twice, and the export then hangs the item there twice, one
+    copy inside the other. Keep one. Returns the names of the copies dropped."""
+    steps = {_keys(p[:n + 1]): s for p in paths for n, s in enumerate(p) if s["twice"]}
+    if not steps:
+        return []
+    nodes, spots = doc["nodes"], locate(doc, paths)
+    held = {i for _, i in spots.values() if i is not None}
+    gone = []
+    for keys in steps:
+        host, item = spots.get(keys, (None, None))
+        if item is not None:
+            gone += [c for c in nodes[host]["children"] if c not in held and nodes[c].get("name") == nodes[item].get("name")
+                     and np.allclose(_matrix(nodes[c]), _matrix(nodes[item]), atol=1e-4)]
+    _drop(doc, gone)
+    return [nodes[i]["name"] for i in gone]
+
+
 def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, variant: str, log=print) -> int:
     """Put back the gun barrels and other default parts the export left off, once per file."""
     mark = glb.with_name(glb.name + ".parts")
@@ -938,22 +989,26 @@ def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, 
         carried = carried_parts(install, asset)
         paths = [s["path"] for s in slots(install, asset)]
         filled, fixed = [], []
-        if any(step["item"].lower() != step["named"].lower() for p in paths for step in p) or carried:
+        doubled = []
+        if carried or any(step["twice"] or step["item"].lower() != step["named"].lower() for p in paths for step in p):
             doc, bin_, version = models._read_glb(glb)
+            doubled = drop_doubled(doc, paths)
             bin_, fixed = fix_wrong_items(doc, bin_, paths, export)
             bin_, filled = fill_parts(doc, bin_, carried, export)
             if fixed:
                 log("put the right item on its mount: " + ", ".join(sorted(set(fixed))))
             if filled:
                 log(f"put back the parts missing from {len(filled)} item(s): " + ", ".join(sorted(set(filled))))
-            if fixed or filled:
+            if doubled:
+                log("dropped the second copy of " + ", ".join(sorted(set(doubled))))
+            if doubled or fixed or filled:
                 models._write_glb(glb, doc, bin_, version)
         mark.write_text(f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}")
     except (OSError, ValueError, KeyError, IndexError) as e:
         glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
         log(f"couldn't check {glb.name} for missing parts: {e}")
         return 0
-    return len(filled) + len(fixed)
+    return len(filled) + len(fixed) + len(doubled)
 
 
 def loadout_glb(install: Install, settings: dict, asset: dict, glb: Path, variant: str,

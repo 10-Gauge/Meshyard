@@ -110,8 +110,9 @@ def test_picks_are_checked_against_their_slot(build):
         loadout.check(inst, ship, {"hardpoint_nowhere": "BEHR_LaserCannon_S3"})
 
 
-def _step(port, item, bone="", at=None, turn=None, named=None):
-    return {"key": port, "port": port, "bone": bone, "at": at, "turn": turn, "item": item, "named": named or item}
+def _step(port, item, bone="", at=None, turn=None, named=None, parts=(), twice=False):
+    return {"port": port, "bone": bone, "at": at, "turn": turn, "item": item, "named": named or item,
+            "parts": list(parts), "twice": twice}
 
 
 def _nose(port="hardpoint_gun_nose", gun="KLWE_LaserRepeater_S3"):
@@ -220,7 +221,7 @@ def _moved(x, y=0.0, z=0.0):
 
 
 def _found(doc, paths):
-    return [loadout.locate(doc, paths).get(tuple(s["key"] for s in p), (None, None))[1] for p in paths]
+    return [loadout.locate(doc, paths).get(loadout._keys(p), (None, None))[1] for p in paths]
 
 
 def test_two_ports_on_one_bone_go_by_their_offset():
@@ -300,17 +301,43 @@ def test_an_entry_that_links_to_another_item_gets_the_linked_one(tmp_path):
     mount, gun = tmp_path / "mount.glb", tmp_path / "gun.glb"
     models._write_glb(mount, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("gimbal", ("hardpoint_class_2",)))), b"", 2)
     models._write_glb(gun, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("barrel",))), b"", 2)
-    # the export put a gun in place of each gimbal, and hung both real guns on the left
-    doc = _nodes(("ship", ("wing_left", ("Wrong_Gun", _moved(1)), ("Gun_S3",), ("Gun_S3",)), ("wing_right", ("Wrong_Gun",))))
-    paths = [[_step(w, "Gimbal", named="Wrong_Gun"), _step("hardpoint_class_2", "Gun_S3")] for w in ("wing_left", "wing_right")]
+    # the export put a gun in place of each gimbal, hung both real guns on the left, and
+    # their barrels on the ship
+    real = ("Gun_S3", ("hardpoint_bar", _moved(0, 2)))
+    doc = _nodes(("ship", ("wing_left", ("Wrong_Gun", _moved(1)), real, real), ("wing_right", ("Wrong_Gun",)),
+                  ("Barrel", _moved(0, 2)), ("Barrel", _moved(0, 2)), ("Barrel", _moved(9, 2))))
+    paths = [[_step(w, "Gimbal", named="Wrong_Gun"), _step("hardpoint_class_2", "Gun_S3", parts=["barrel"])]
+             for w in ("wing_left", "wing_right")]
     _, fixed = loadout.fix_wrong_items(doc, b"", paths, {"Gimbal": mount, "Gun_S3": gun}.get)
     assert fixed == ["Gimbal", "Gimbal"]
     names = lambda i: [doc["nodes"][c]["name"] for c in doc["nodes"][i].get("children", [])]  # noqa: E731
+    assert names(0) == ["wing_left", "wing_right", "Barrel"]   # another gun's barrel stays
     assert names(1) == ["Gimbal"] and names(next(i for i, n in enumerate(doc["nodes"]) if n["name"] == "wing_right")) == ["Gimbal"]
     assert None not in _found(doc, paths) and len(set(_found(doc, paths))) == 2
     assert loadout._matrix(doc["nodes"][loadout.locate(doc, paths)[("wing_left",)][1]])[0, 3] == 1
     # done once
     assert loadout.fix_wrong_items(doc, b"", paths, lambda n: pytest.fail("nothing is wrong"))[1] == []
+
+
+def test_a_guns_barrels_go_with_it_when_the_export_hung_them_on_the_ship(tmp_path):
+    ship, item, out = tmp_path / "ship.glb", tmp_path / "item.glb", tmp_path / "out.glb"
+    models._write_glb(item, _nodes(("CryEngine_Z_up", {"matrix": Z_UP}, ("new_barrel",))), b"", 2)
+    gun = ("Gun", ("hardpoint_bar", _moved(0, 2)))
+    models._write_glb(ship, _nodes(("ship", ("nose", _moved(1), gun), ("tail", _moved(5), ("Gun", ("hardpoint_bar", _moved(0, 2), ("Barrel",)))),
+                                    ("Barrel", _moved(1, 2)), ("Barrel", _moved(7, 2)))), b"", 2)
+    paths = [[_step(p, "Gun", parts=["barrel"])] for p in ("nose", "tail")]
+    assert loadout.swap_items(ship, out, paths, [(paths[0], "New_Gun", item)], log=lambda *_: None) == 1
+    doc = models._read_glb(out)[0]
+    left = [loadout._Tree(doc).world[i][0, 3] for i in loadout._Tree(doc).named({"barrel"})]
+    assert sorted(left) == [5, 7]     # the tail gun's own, and one that belongs to neither
+
+
+def test_an_item_the_export_hung_twice_on_one_port_is_kept_once():
+    doc = _nodes(("ship", ("hp", ("Gun",), ("Gun",), ("Gun", _moved(1)))))
+    path = [_step("hp", "Gun", twice=True)]
+    assert loadout.drop_doubled(doc, [path]) == ["Gun"]
+    assert len(doc["nodes"][1]["children"]) == 2
+    assert loadout.drop_doubled(doc, [path]) == []
 
 
 def test_slots_know_the_bone_and_offset_of_their_port(build):
@@ -342,8 +369,9 @@ def test_slots_know_the_bone_and_offset_of_their_port(build):
             _entry("dock", ref=f"file://./../../{ROOT}/spaceships/test_docked.json"), twice, twice,
             _entry("wing", "MRCK_S03_Single", ref + "weapons/behr_lasercannon_s3.json")]}}]}}))
     slots = {s["id"]: s for s in loadout.slots(inst, {**ship, "record": "TEST_Ports", "record_path": f"{ROOT}/spaceships/test_ports.json"})}
-    # the docked ship's guns aren't this ship's, and one port listed twice is two slots
-    assert list(slots) == ["top/turret_upper_left", "top/bare", "twice", "twice#2", "wing"]
+    # the docked ship's guns aren't this ship's, and a port listed twice is still one slot
+    assert list(slots) == ["top/turret_upper_left", "top/bare", "twice", "wing"]
+    assert slots["twice"]["path"][0]["twice"] and not slots["wing"]["path"][0]["twice"]
     step = slots["top/turret_upper_left"]["path"][-1]
     assert (step["bone"], step["at"], step["turn"]) == ("turret_left", [-0.4, 0, 0], [0, 90, 0])
     assert (slots["top/bare"]["path"][-1]["bone"], slots["top/bare"]["path"][-1]["at"]) == ("", None)
