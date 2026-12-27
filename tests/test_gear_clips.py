@@ -104,6 +104,13 @@ def ship(leg_z):
     return [hull, dummy, door, fin, *legs, *(leg.parent for leg in legs)], [leg.name for leg in legs]
 
 
+def test_gear_door_names(tmp_path, monkeypatch):
+    clips = {"landing_gear_extend": ({}, {"BellyGearDoor_Left": -6})}
+    objects = [Obj("body", 0, 5), Obj("BellyGearDoor_Left", -5, 0.1), Obj("landing_gear_leg", -6, 1)]
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_extend", "Deploy")])
+    assert set(landed["objects"]) == {"BellyGearDoor_Left"}
+
+
 @pytest.mark.parametrize("folder", ["landinggear/ship_landing_gear_side_01_extend_a.caf", "ship_landinggear_rear_left_deploy.caf"])
 def test_legs_with_their_own_clips_fold_up(tmp_path, monkeypatch, folder):
     # exported gear down; the ship's action moves a door and a fin, not the legs
@@ -256,3 +263,13 @@ def test_gear_hatches_open_in_a_clip_with_another_name(tmp_path, monkeypatch):
     landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
     assert set(landed["objects"]) == {hatch.name, hatch.parent.name}
     assert run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)["objects"] == {}
+
+
+def test_a_vtol_clip_under_a_weapon_name_stays_out_of_the_weapons_pose(tmp_path, monkeypatch):
+    # the C2's "Weapon_Retract" moves what "nacelles_deploy" does: its wings swung upright
+    objects = [Obj("body", 0, 5), Obj("wing", 0, 1), Obj("pod", 0, 1), Obj("wing_gun", 0, 1)]
+    clips = {"weapon_retract": ({"wing": 4, "pod": 4}, {}), "nacelles_deploy": ({}, {"wing": 4, "pod": 4}),
+             "turret_deploy": ({}, {"wing_gun": 1})}
+    listed = [{"name": n, "fragments": [{"fragment": "x", "frag_tags": []}]} for n in clips]
+    out = run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)
+    assert set(out["objects"]) == {"wing_gun"}

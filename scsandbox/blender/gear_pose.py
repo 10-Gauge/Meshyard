@@ -36,8 +36,9 @@ FLIGHT_WINGS = re.compile(r"krig_s65_wing_retract")
 LEG_CLIP = re.compile(r"(?i)/[^/]*(landing_?gears?|_lg)_([a-z0-9]+_)*?(deploy|retract|extend)(_[a-z0-9]+)?\.caf$")
 # a part of a landing gear, by its own name or one it hangs from
 GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
-# a door or hatch of a landing gear bay (the Starlifter's "Lgear_Hatch_L_03_Geo")
-GEAR_DOOR = re.compile(r"(?i)^(?=.*(door|hatch))(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear))(?!.*(hardpoint_|helper_|anchor))")
+# a door or hatch of a landing gear bay (the Starlifter's "Lgear_Hatch_L_03_Geo", the
+# Gladius's "BellyGearDoor_Left")
+GEAR_DOOR = re.compile(r"(?i)^(?=.*(door|hatch))(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear|gear_?(door|hatch)))(?!.*(hardpoint_|helper_|anchor))")
 # the ship's own mount for a leg, not a part of it
 GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
@@ -621,6 +622,21 @@ try:
     reset()
     if kind.startswith("weapons"):  # not a gear door clip under a weapon's name (the Starlifter)
         tried = [t for t in tried if not only_gear_doors(t[2])]
+        # nor the VTOL clip under one: the Starlifter's "Weapon_Retract" swings its wings
+        def shown(parts):
+            return {k for k in parts if bpy.data.objects[k].type == "MESH"}
+
+        vtol = []
+        for n, mode in vtol_plan() if tried else []:
+            for end in (mode, "snap_first" if mode == "snap_last" else "snap_last"):
+                try:
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, end)
+                    vtol.append(shown(moved_now()))
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+                except Exception:
+                    pass
+                po._restore_bind_pose(root)
+        tried = [t for t in tried if not any(v and len(v & shown(t[2])) > 0.9 * len(v | shown(t[2])) for v in vtol)]
     taken = set()
     for n, mode, parts in sorted(tried, key=lambda t: -len(t[2])):
         if parts and not (parts & taken):
