@@ -1,4 +1,5 @@
 import io
+import json
 
 import numpy as np
 from PIL import Image
@@ -76,6 +77,35 @@ def test_a_swapped_in_gun_without_a_palette_wears_the_ships_paint(tmp_path):
     doc = gun()
     paints.repaint(doc, b"", ship, livery)     # not marked: its own white stays
     assert doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3] == [1.0, 1.0, 1.0]
+
+
+def test_a_gun_opened_on_its_own_wears_its_makers_colors(tmp_path, monkeypatch):
+    from scsandbox import catalog, models
+    monkeypatch.setattr(catalog, "build_dir", lambda install: tmp_path)
+    folder = tmp_path / "records" / paints.PALETTE_DIR
+    entry = lambda v: {"tintColor": {"r": v, "g": v, "b": v}, "specColor": {"r": 0, "g": 0, "b": 0}}  # noqa: E731
+    for name, v in (("default", 200), ("brand/behr/behr_default", 43), ("brand/behr/behr_grey", 90),
+                    ("brand/behr/weapons/behr_weapon_default", 60), ("brand/hrst/shipweapon/hrst_shipweapon_default_01", 80)):
+        f = folder / f"{name}.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"_RecordValue_": {"root": {f"entry{k}": entry(v) for k in "ABC"}}}), encoding="utf-8")
+    asset = lambda rec, sub="ships/weapons": {"record": rec, "category": "scitem", "subcategory": sub, "manufacturer": rec[:4]}  # noqa: E731
+
+    def color(asset):
+        glb = tmp_path / f"{asset['record']}.preview-h.glb"
+        models._write_glb(glb, {"asset": {"version": "2.0"}, "materials": [
+            {"name": "barrel", "extras": {"palette_tint": 2, models.SHIP_PAINT: True},
+             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]}, b"")
+        out = paints.painted_glb(None, {}, asset, glb, paints.DEFAULT, log=lambda *_: None)
+        # the file a ship takes the gun from stays blank
+        assert models._read_glb(glb)[0]["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][0] == 1.0
+        return round(255 * paints_srgb(models._read_glb(out)[0]["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][0]))
+    paints_srgb = lambda v: 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055  # noqa: E731
+    assert color(asset("BEHR_BallisticGatling_S4")) == 43
+    assert color(asset("BEHR_Rifle", "weapons/fps_weapons")) == 60
+    assert color(asset("HRST_LaserRepeater_S1")) == 80
+    assert color(asset("KRON_LaserCannon_S1")) == 200       # no palette of its maker: the stock one
+    assert color(asset("BEHR_Crate", "carryables/1h")) == 255    # not a weapon or ship part
 
 
 def test_a_livery_moves_materials_to_other_paint_entries_and_lays_its_stencil(tmp_path):

@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 43   # bump to repaint cached painted models
+LIVERY_VERSION = 44   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -259,6 +259,53 @@ def _no_palette(install: Install) -> dict:
     (the Nova's wheels were white). Parts with one keep it as it is, and the glass its color."""
     stock = palette_lin(install, STOCK_PALETTE)
     return {**NO_PALETTE, "untinted": {ch: stock[ch] for ch in CHANNELS}} if stock else NO_PALETTE
+
+
+def _maker_palette(install: Install, asset: dict) -> str:
+    """The palette a ship part or weapon with no colors of its own shows without a ship: its
+    maker's default one (behr_default, hrst_shipweapon_default_01), else the game's stock
+    palette. "" for anything else."""
+    sub = (asset.get("subcategory") or "").lower()
+    if not sub.startswith(("ships/", "weapons/")):
+        return ""
+    code = (asset.get("manufacturer") or catalog.maker_code(asset.get("record") or "")).lower()
+    folder = _records(install) / PALETTE_DIR / "brand" / code
+    found = {p.stem.lower(): p for p in sorted(folder.rglob("*.json"), reverse=True)} if code else {}
+    kinds = ["_weapon"] if sub.startswith("weapons/") else ["_shipweapon"] if sub.startswith("ships/weapons") else []
+    for kind in (*kinds, ""):
+        name = re.compile(re.escape(code + kind) + r"_default(_[a-z]|_\d+)?")
+        hits = sorted(n for n in found if name.fullmatch(n))
+        if hits:
+            return found[hits[0]].relative_to(_records(install)).as_posix()
+    return STOCK_PALETTE
+
+
+def _in_maker_colors(install: Install, settings: dict, asset: dict, glb: Path, log) -> Path:
+    """A gun or ship part opened on its own, its blank paint (models.SHIP_PAINT) in its
+    maker's colors, cached beside it. The file itself stays blank: swapped onto a ship, it
+    wears the ship's paint."""
+    waiting = False
+
+    def look(doc) -> bool:
+        nonlocal waiting
+        waiting = any((m.get("extras") or {}).get(models.SHIP_PAINT) for m in doc.get("materials", []))
+        return False    # nothing to change
+    models._edit_glb_json(glb, look)
+    if not waiting:
+        return glb
+    ensure_palettes(install, settings, log)
+    rel = _maker_palette(install, asset)
+    pal = palette_lin(install, rel) if rel else None
+    if not pal:
+        return glb
+    out = glb.with_name(glb.name[:-4] + f".maker.l{LIVERY_VERSION}.glb")
+    with models._lock(str(out)):
+        if not (out.exists() and out.stat().st_mtime >= glb.stat().st_mtime):
+            doc, bin_, version = models._read_glb(glb)
+            bin_, n = repaint(doc, bin_, pal, pal)
+            models._write_glb(out, doc, bin_, version)
+            log(f"gave {n} material(s) their maker's colors")
+    return out
 
 
 def _entry(pal: dict, ch: str, tint: list[float]) -> list[float]:
@@ -1727,13 +1774,18 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
     """The model file in a paint (cached beside it). The default paint goes through the
     same rebuild on ships and vehicles, also those without other paints (the export
     shows bare metal panels black and no camo: the Railen, the Wikelo Apollo), and on
-    anything else that has paints; the rest, or a failure there, keeps the file itself."""
+    anything else that has paints. A gun or ship part without any wears its maker's colors.
+    The rest, or a failure there, keeps the file itself."""
     rec = _record_json(install, asset)
     default, paints = _palettes_in(rec or {})
     swaps = _swaps_in(rec or {})
     if not paint or paint == DEFAULT:
         if not (paints or swaps or asset.get("category") in VEHICLES):
-            return glb
+            try:
+                return _in_maker_colors(install, settings, asset, glb, log)
+            except Exception as e:  # noqa: BLE001  the plain export still shows the gun
+                log(f"maker's colors skipped: {e}")
+                return glb
         try:
             ensure_palettes(install, settings, log)
             stock = _stock_swap(rec or {}, swaps)
@@ -1743,7 +1795,7 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
                 pal = old = palette_lin(install, default)
             else:       # the export left the ship white: its material may name its colors
                 pkg = paint_package(install, settings, asset, log)
-                rel = material_palette(pkg, asset["record"]) if pkg else ""
+                rel = (material_palette(pkg, asset["record"]) if pkg else "") or _maker_palette(install, asset)
                 pal, old = (palette_lin(install, rel) if rel else None) or _no_palette(install), UNPAINTED
             return _repainted(install, settings, asset, glb, DEFAULT, old, pal, log) if pal else glb
         except Exception as e:  # noqa: BLE001  the plain export still shows the ship
