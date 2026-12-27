@@ -516,7 +516,8 @@ def test_small_parts_of_a_hidden_leg_dont_float(tmp_path):
         sc.graph.update(frame_to=name, frame_from="Body", matrix=T(p))
     sc.graph.update(frame_to="Landing_Gear_Front.cdf", frame_from="Body", matrix=T([0, -1, 0]))
     sc.graph.update(frame_to="Bone_Leg", frame_from="Landing_Gear_Front.cdf")
-    parts = {"LG_Foot": (big, [0, -3, 0]), "LG_Pin": (box, [0, -2, 0]), "LG_Base": (box, [0, -9, 0])}
+    parts = {"LG_Foot": (big, [0, -3, 0]), "LG_Pin": (box, [0, -2, 0]), "LG_Base": (box, [0, -9, 0]),
+             "LG_Hinge": (trimesh.creation.box((0.2, 6, 0.2)), [0, 0, 0])}
     for name, (mesh, p) in parts.items():
         sc.add_geometry(mesh.copy(), node_name=name, geom_name=name.lower(), parent_node_name="Landing_Gear_Front.cdf", transform=T(p))
     sc.add_geometry(big.copy(), node_name="Landing_Gear_Front_Skin", geom_name="main", parent_node_name="Body", transform=T([0, -3, 0]))
@@ -538,11 +539,10 @@ def test_small_parts_of_a_hidden_leg_dont_float(tmp_path):
 
 
 def test_leg_sticking_out_through_shut_doors():
-    door = trimesh.creation.box((4, 4, 0.1))    # its underside at -0.05
-    leg = trimesh.creation.box((1, 1, 1)).subdivide().subdivide().vertices
-    covered, out = gear._under_doors(leg + [0.01, 0.02, 0.45], door.triangles)
-    assert covered == 1 and out == 0            # reaches -0.05: flush
-    covered, out = gear._under_doors(leg + [0.01, 0.02, 0.35], door.triangles)
-    assert covered == 1 and abs(out - 0.1) < 1e-6
-    covered, out = gear._under_doors(leg + [9, 0, 0], door.triangles)
-    assert covered == 0 and out == 0            # beside the door
+    door = trimesh.creation.box((4, 4, 0.1)).triangles     # its underside at -0.05
+    leg = trimesh.creation.box((1, 1, 1)).subdivide().subdivide().vertices + [0.01, 0.02, 0]
+    assert gear._under_doors(leg + [0, 0, 0.45], door) == (1, 0)        # reaches -0.05: flush
+    covered, out = gear._under_doors(leg + [0, 0, 0.35], door)          # its bottom face 10 cm out
+    assert covered == 1 and out == np.isclose(leg[:, 2], -0.5).mean()
+    assert gear._under_doors(leg + [0, 0, -3], door) == (1, 1)          # below the doors altogether
+    assert gear._under_doors(leg + [9, 0, 0], door) == (0, 0)           # beside them

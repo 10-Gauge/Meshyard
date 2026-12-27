@@ -318,28 +318,28 @@ def _fit(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
 
 
 def _under_doors(leg: np.ndarray, doors: np.ndarray) -> tuple[float, float]:
-    """(how much of the leg lies above or below the doors' footprint, 0 to 1; how far its
-    points stick out below them). leg: (n, 3) points; doors: (m, 3, 3) triangles; both
+    """(share of the leg's points above or below the doors' footprint, share that sticks
+    out more than 5 cm below them). leg: (n, 3) points; doors: (m, 3, 3) triangles; both
     with the last axis up."""
+    leg = leg[np.argsort(leg[:, 0])]
     lo, hi = doors[:, :, :2].min(1), doors[:, :, :2].max(1)
-    a, b, c = doors[:, 0], doors[:, 1], doors[:, 2]
-    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
-    flat = np.abs(area) > 1e-9          # a triangle seen edge on covers nothing
-    lo, hi, a, b, c, area = lo[flat], hi[flat], a[flat], b[flat], c[flat], area[flat]
-    covered, out = 0, 0.0
-    for p in leg:
-        near = np.flatnonzero((lo <= p[:2]).all(1) & (hi >= p[:2]).all(1))
-        if not len(near):
+    e, f = doors[:, 1] - doors[:, 0], doors[:, 2] - doors[:, 0]
+    area = e[:, 0] * f[:, 1] - f[:, 0] * e[:, 1]
+    # only the triangles over this leg, and not those seen edge on, which cover nothing
+    over = (hi >= leg[:, :2].min(0)).all(1) & (lo <= leg[:, :2].max(0)).all(1) & (np.abs(area) > 1e-9)
+    under = np.full(len(leg), np.inf)       # the lowest door surface at each point
+    for t in np.flatnonzero(over):
+        a, b = np.searchsorted(leg[:, 0], (lo[t, 0], hi[t, 0] + 1e-9))
+        if a == b:
             continue
-        A, B, C, D = a[near], b[near], c[near], area[near]
-        v = ((p[0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (p[1] - A[:, 1])) / D
-        w = ((B[:, 0] - A[:, 0]) * (p[1] - A[:, 1]) - (p[0] - A[:, 0]) * (B[:, 1] - A[:, 1])) / D
+        d = leg[a:b, :2] - doors[t, 0, :2]
+        v = (d[:, 0] * f[t, 1] - f[t, 0] * d[:, 1]) / area[t]
+        w = (e[t, 0] * d[:, 1] - d[:, 0] * e[t, 1]) / area[t]
         inside = (v >= 0) & (w >= 0) & (v + w <= 1)
-        if inside.any():
-            covered += 1
-            z = A[:, 2] + v * (B[:, 2] - A[:, 2]) + w * (C[:, 2] - A[:, 2])
-            out = max(out, float(z[inside].min() - p[2]))
-    return covered / max(1, len(leg)), out
+        z = doors[t, 0, 2] + v * e[t, 2] + w * f[t, 2]
+        under[a:b] = np.where(inside, np.minimum(under[a:b], z), under[a:b])
+    covered = np.isfinite(under)
+    return float(covered.mean()), float((covered & (under - leg[:, 2] > 0.05)).mean())
 
 
 def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = True, skip: dict | None = None) -> int:
@@ -479,29 +479,37 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             leg = np.unique(np.concatenate(leg).round(3), axis=0) if leg else np.zeros((0, 3))
             if not len(leg) or not len(doors):
                 return False
-            leg = leg[:: max(1, len(leg) // 20000)]
+            leg = leg[:: max(1, len(leg) // 40000)]
             covered, out = _under_doors(leg, doors.reshape(-1, 3).dot(turn).reshape(-1, 3, 3))
-            return covered > 0.8 and out > 0.05
+            # A leg mostly below its doors isn't behind them: the Alpha Wolf's fill their
+            # bays, with small flaps above.
+            return covered > 0.8 and 0 < out < 0.05
 
         def crumbs(item):
             """What's left of a leg once its main mesh is hidden: small parts that end up
-            clear of the big ones, like the Idris's hinges in midair under the hull."""
+            clear of the big ones or reach out past them, like the Idris's hinges in midair
+            under the hull and through the top of it."""
             parts = [(k, tris(k), placed(k, at), placed(k, world[k])) for k, _, at in leg_places(item) if k not in hidden_parts]
             parts = [p for p in parts if len(p[2])]
             if not parts:
                 return set()
             most = max(n for _, n, *_ in parts)
             rest = np.concatenate([p[3] for p in parts])
-            gap = max(0.1, 0.05 * float((rest.max(0) - rest.min(0)).max()))
+            size = float((rest.max(0) - rest.min(0)).max())
+            gap = max(0.1, 0.05 * size)
             boxes = {k: (p.min(0) - gap / 2, p.max(0) + gap / 2) for k, _, p, _ in parts}
             kept = {k for k, n, *_ in parts if n >= 0.1 * most}
+            far_lo = np.min([boxes[k][0] for k in kept], axis=0)
+            far_hi = np.max([boxes[k][1] for k in kept], axis=0)
+            boxes = {k: (a, b) for k, (a, b) in boxes.items()
+                     if k in kept or (a >= far_lo - 0.15 * size).all() and (b <= far_hi + 0.15 * size).all()}
             grew = True
             while grew:
                 near = {k for k in boxes if k not in kept and any(
                     (boxes[k][0] <= boxes[o][1]).all() and (boxes[o][0] <= boxes[k][1]).all() for o in kept)}
                 kept |= near
                 grew = bool(near)
-            return set(boxes) - kept
+            return {k for k, *_ in parts} - kept
 
         def carries_moving(k):
             todo = list(nodes[k].get("children", []))
