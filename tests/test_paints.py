@@ -947,9 +947,12 @@ def test_a_ship_without_a_palette_takes_the_stock_one(monkeypatch):
         "baseColorFactor": [1.0, 1.0, 1.0, 1.0]}} for k in base]}
     doc["materials"].append({"name": "component_master_01_mtl_rubber", "extras": {"source_name": "rubber", "palette_tint": 3},
                              "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}})
+    trim = {"layer_manifest": [{"authored_attributes": [{"name": "TintColor", "value": "0.016,0.016,0.016"}]}]}
+    doc["materials"].append({"name": "component_master_01_mtl_trim", "extras": {"source_name": "trim", "palette_tint": 1, "semantic": trim},
+                             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}})
     assert paints._channel(base["wheel"]) == "secondary"
     paints.repaint(doc, b"", paints.UNPAINTED, pal, ("tank", base, None), stock=True)
-    wheel, skirt, rubber = (m["pbrMetallicRoughness"]["baseColorFactor"][0] for m in doc["materials"])
-    assert abs(wheel - 0.162) < 1e-6 and abs(skirt - 0.133) < 1e-6 and abs(rubber - 0.0075) < 1e-6
+    wheel, skirt, rubber, trim = (m["pbrMetallicRoughness"]["baseColorFactor"][0] for m in doc["materials"])
+    assert abs(wheel - 0.162) < 1e-6 and abs(skirt - 0.133) < 1e-6 and abs(rubber - 0.0075) < 1e-6 and abs(trim - 0.016) < 1e-6
     monkeypatch.setattr(paints, "palette_lin", lambda install, rel: None)
     assert paints._no_palette(None) is paints.NO_PALETTE

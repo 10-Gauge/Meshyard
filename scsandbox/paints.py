@@ -1181,10 +1181,13 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     paint, shine, picture = look
     color = _finish_color(paint, shine)
     metal = _metal_paint(paint, shine)
-    exported = [c * t for c, t in zip(_diffuse(sm) or [1.0] * 3, picture)]
+    pbr, ex = doc["materials"][mi]["pbrMetallicRoughness"], doc["materials"][mi].get("extras") or {}
+    if "baseColorTexture" in pbr or ex.get(models.TONE):
+        exported = [c * t for c, t in zip(_diffuse(sm) or [1.0] * 3, picture)]
+    else:       # nothing here tells of the picture: a print would show the bare tint
+        exported = (pbr.get("baseColorFactor") or [1.0] * 3)[:3]
     if not blendpaint.differs(color, exported):
         return False, bin_
-    pbr = doc["materials"][mi]["pbrMetallicRoughness"]
     factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
     same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
     fits = same and max(factor) <= 1.1      # (a touch too bright is no reason to lose it)
@@ -1533,8 +1536,11 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 if _bare_metal(own) and _dark_chrome(new[ch], new["spec"][ch]):
                     k = _palette_layer_tint(own)
                     _set_paint(pbr, new[ch], [c * t for c, t in zip(new["spec"][ch], k)], True)
+                elif new.get("untinted"):       # (the rubber trim's own tint is near black)
+                    k = _palette_layer_tint(own)
+                    _set_paint(pbr, [c * t for c, t in zip(_entry(new, ch, k), k)], new["spec"][ch])
                 else:
-                    _set_paint(pbr, _entry(new, ch, _palette_layer_tint(own)), new["spec"][ch])
+                    _set_paint(pbr, new[ch], new["spec"][ch])
                 changed += 1
             continue
         if mi in mounted and not (m.get("name") or "").lower().startswith(prefix):
@@ -1635,7 +1641,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                     bin_, ti = _add_texture(doc, bin_, (root / rel).read_bytes())
                     pbr["baseColorTexture"] = {**pbr["baseColorTexture"], "index": ti}
                 elif rel:       # a print's model has no images: the color the parts show of it
-                    seen = blendpaint.average_seen(doc, bin_, mi, root, rel)
+                    seen = blendpaint.average_seen(root, rel, blendpaint.spots(doc, bin_, mi))
                     pbr["baseColorFactor"] = [*seen, 1.0]
                 if rel:
                     ex.pop(models.TONE, None)

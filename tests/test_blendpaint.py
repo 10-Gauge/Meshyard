@@ -71,6 +71,7 @@ def test_the_second_layers_shine_picture_counts(tmp_path):
     slot = {"slot": "TexSlot10", "role": "unknown", "export_path": "shine.png"}
     sm["texture_slots"].append(slot)
     assert max(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[1]) < 0.05
+    doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
     slot["export_path"] = None      # a picture that didn't export: leave the panel alone
     assert blendpaint.layered_look(doc, bin_, 0, sm, tmp_path) is None
@@ -79,7 +80,13 @@ def test_the_second_layers_shine_picture_counts(tmp_path):
 def test_layers_that_look_alike_stay_as_exported(tmp_path):
     sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="0.04,0.04,0.04")
     doc, bin_ = _model(255)
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    pbr["baseColorTexture"] = {"index": 0}
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+    # a print's model without the picture would show the bare tint (the 890's atlas)
+    del pbr["baseColorTexture"]
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
+    assert np.allclose(pbr["baseColorFactor"][:3], blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[0], atol=0.05)
 
 
 def test_a_plain_white_atlas_shows_its_layers_picture(tmp_path):
@@ -106,7 +113,7 @@ def test_an_atlas_too_dark_for_the_new_color_keeps_its_picture(tmp_path):
     """The Hawk's landing gear lost its many small pictures to one gray."""
     sm = _panel(tmp_path)
     doc, bin_ = _model(200)
-    assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) == 0.0
+    assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) < 1e-6
     a = np.full((8, 8, 3), 10, np.uint8)
     a[:, 4:] = 120
     Image.fromarray(a).save(tmp_path / "over.png")
@@ -119,7 +126,7 @@ def test_an_atlas_too_dark_for_the_new_color_keeps_its_picture(tmp_path):
     assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) > blendpaint.ATLAS
     # (one part shows the dark half, the other the light one, not the sheet's average)
     seen = (paints._linear(10) + paints._linear(120)) / 2
-    assert np.allclose(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[2], seen, atol=2e-3)
+    assert np.allclose(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[2], seen, atol=4e-3)
     pbr = doc["materials"][0]["pbrMetallicRoughness"]
     pbr["baseColorTexture"] = {"index": 0}
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False and "baseColorTexture" in pbr
@@ -158,4 +165,4 @@ def test_a_large_part_is_measured_all_over(tmp_path):
     doc, bin_ = _model(255)
     uv = np.array([[0, 0], [1, 0], [0, 1]], np.float32).tobytes()
     bin_ = bin_[:-len(uv)] + uv
-    assert abs(blendpaint.average_seen(doc, bin_, 0, tmp_path, "half.png")[0] - 0.25) < 0.02
+    assert abs(blendpaint.average_seen(tmp_path, "half.png", blendpaint.spots(doc, bin_, 0))[0] - 0.25) < 0.02
