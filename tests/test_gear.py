@@ -4,7 +4,7 @@ import struct
 import numpy as np
 import trimesh
 
-from scsandbox import gear
+from scsandbox import gear, models
 
 
 def _nodes(path):
@@ -464,6 +464,13 @@ def _folding_legs(tmp_path, legs, frame=None):
         objects[f"foot_{item[:-4]}"] = {"bind": bind.tolist(), "posed": (T([0, 0, rise]) @ bind).tolist(), "source": ""}
     glb, out = tmp_path / "ship.glb", tmp_path / "up.glb"
     sc.export(glb)
+
+    def shared_buffer(doc):  # StarBreaker's boxes cover the whole buffer parts share
+        for n, a in enumerate(a for a in doc["accessors"] if a.get("type") == "VEC3" and "min" in a):
+            a["min"], a["max"] = [v - 5 * n for v in a["min"]], [v + 5 for v in a["max"]]
+        return True
+
+    models._edit_glb_json(glb, shared_buffer)
     anchors = {n: (C @ sc.graph.get(n)[0])[:3, 3].tolist() for n in [*spots, *objects]}
     gear.apply_pose(glb, out, {"blender": {"anchors": anchors, "objects": objects}}, log=lambda *_: None)
     return set(trimesh.load(out, force="scene").graph.nodes_geometry)

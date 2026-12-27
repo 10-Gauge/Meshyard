@@ -401,15 +401,26 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
 
         up = A[:3, :3] @ np.array([0.0, 0.0, 1.0])
 
+        def points(prim):
+            """The vertices a primitive draws. Its position accessor's own min and max won't
+            do: parts share one vertex buffer, so that box is the whole ship section's."""
+            raw = np.memmap(glb, np.uint8, "r")
+            raw = raw[28 + int.from_bytes(raw[12:16].tobytes(), "little"):]
+            a = doc["accessors"][prim["attributes"]["POSITION"]]
+            used = np.arange(a["count"]) if prim.get("indices") is None \
+                else np.unique(models._accessor(doc, raw, prim["indices"])).astype(np.int64)
+            view = doc["bufferViews"][a["bufferView"]]
+            first = view.get("byteOffset", 0) + a.get("byteOffset", 0)
+            at = first + used[:, None] * (view.get("byteStride") or 12) + np.arange(12)
+            return raw[at].copy().view(np.float32).reshape(-1, 3).astype(float)
+
         def bottom(k, at):
             """How low a part's own mesh reaches when placed at `at` (None without one)."""
-            m, acc, low = nodes[k].get("mesh"), doc.get("accessors", []), None
+            low, m = None, nodes[k].get("mesh")
             for prim in doc["meshes"][m].get("primitives", []) if m is not None else []:
-                a = acc[prim["attributes"]["POSITION"]]
-                if "min" in a and "max" in a:
-                    z = min(float(up @ (at @ np.array([x, y, z, 1.0]))[:3])
-                            for x in (a["min"][0], a["max"][0]) for y in (a["min"][1], a["max"][1])
-                            for z in (a["min"][2], a["max"][2]))
+                pts = points(prim)
+                if len(pts):
+                    z = float((pts @ (at[:3, :3].T @ up)).min() + at[:3, 3] @ up)
                     low = z if low is None else min(low, z)
             return low
 
