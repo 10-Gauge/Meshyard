@@ -1289,6 +1289,33 @@ def test_specks_give_their_filament_to_a_color_the_model_shows_more_of():
     assert len({paint.slot[i] for i in (green, bolt, light)}) == 3
 
 
+def test_an_accent_color_goes_before_a_second_dark_gray():
+    """The Apollo Lifeline: its red stripes printed in dark brown at 4 and 5 colors, while
+    two dark grays had a filament each."""
+    import numpy as np
+    from scsandbox import printprep
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[13, 14, 14], [28, 28, 28], [42, 42, 42], [53, 53, 53], [34, 28, 28],
+                             [13, 85, 85], [165, 164, 164], [108, 38, 38], [124, 124, 124]], float)
+    black, _, gray, gray2, _, teal, light, red, glass = range(9)
+    area = np.array([650, 2150, 1180, 1210, 310, 2670, 2650, 730, 290], float)
+    around = np.array([45, 155, 82, 143, 26, 109, 205, 71, 0], float)
+    paint.glass = np.arange(9) == glass
+    paint.pattern_colors = []
+    paint._around_glass = lambda *a: around
+    points = np.zeros((9, 3))
+    paint.choose_filaments(np.arange(9), area, 5, points)
+    assert list(paint.slot).count(paint.slot[red]) == 1 and list(paint.slot).count(paint.slot[glass]) == 1
+    paint.choose_filaments(np.arange(9), area, 4, points)
+    assert len(paint.hexes) == 4 and list(paint.slot).count(paint.slot[red]) == 1
+    assert len({paint.slot[i] for i in (black, teal, light, red)}) == 4
+    assert paint.slot[glass] == paint.slot[teal]            # no red windows, nor dark ones in a dark hull
+    # a pattern keeps both of its dark grays
+    paint.pattern_colors = [[black, gray, gray2]]
+    paint.choose_filaments(np.arange(9), area, 5, points)
+    assert paint.slot[black] != paint.slot[gray2]
+
+
 def test_filament_colors_do_not_hang_on_one_lucky_start():
     """The Asgard: its grey engines printed in the hull's beige while a few light bits
     kept a filament, or not, depending on how the surface happened to be sampled."""

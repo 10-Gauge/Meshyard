@@ -599,6 +599,8 @@ class SurfacePaint:
         else:
             around = self._around_glass(seen, area, points) if points is not None else hull
             centers, lab, k = self._reduce(hull, colors)
+            centers, lab, _ = self._use_slots(centers, lab, hull, 0)       # (the glass comes before free filaments)
+            k = len(centers)
             tone, slot = self._glass_filament(centers, lab, weight, around)
             if slot is None and k == colors:
                 # no room: the hull makes do with one color less. Where that would cost it its
@@ -670,9 +672,10 @@ class SurfacePaint:
         """Give two colors that share a filament one each when both cover HULL_SHARE of the
         model and anyone could tell them apart: out of a free filament, else out of one that
         covers next to nothing (SPECK_SHARE). A few light bolts kept a filament while the
-        PTV's brown seats were printed in its green. Returns (centers, labels, glass slot)."""
+        PTV's brown seats were printed in its green. An accent goes before a second shade
+        too, and with colors 0 that is all it does. Returns (centers, labels, glass slot)."""
         L, total = _lab(self.colors), weight.sum()
-        for _ in range(colors):
+        for _ in range(max(colors, len(centers))):
             best = None
             for f in range(len(centers)):
                 ids = np.nonzero((lab == f) & (weight > 0))[0]
@@ -700,9 +703,14 @@ class SurfacePaint:
                 break
             _, f, moved, new = best
             if len(centers) >= colors:
-                gone = self._speck(centers, lab, weight, (f, glass_slot))
+                gone = self._speck(centers, lab, weight, (f, glass_slot)) if colors else None
                 if gone is None:
-                    break
+                    # an accent (the Apollo's red stripes) is worth more than two shades apart
+                    swapped = self._swap_shades(centers, lab, weight, f, moved, new, glass_slot)
+                    if swapped is None:
+                        break
+                    centers, lab, glass_slot = swapped
+                    continue
                 lab, centers = lab.copy(), centers.copy()
                 d = np.linalg.norm(_lab(centers) - _lab(centers[gone]), axis=1)
                 d[[i for i in (gone, glass_slot) if i is not None]] = np.inf
@@ -714,6 +722,28 @@ class SurfacePaint:
             centers[f], centers[spare] = new
             lab[moved] = spare
         return centers, lab, glass_slot
+
+    def _swap_shades(self, centers, lab, weight, f: int, moved, new, glass_slot):
+        """Filament f as the two colors in `new`, where those are as different as ACCENT_DE,
+        by printing the two filaments nearest to each other in their mix. None if they
+        aren't, or if any two left are easy to tell apart or belong to a pattern."""
+        if _apart(*_lab(new)) < ACCENT_DE:
+            return None
+        k = len(centers)
+        centers, lab = np.vstack([centers, new[1:]]), lab.copy()
+        centers[f] = new[0]
+        lab[moved] = k
+        gap = _apart(_lab(centers)[:, None], _lab(centers)[None])
+        np.fill_diagonal(gap, np.inf)
+        if glass_slot is not None:
+            gap[glass_slot] = gap[:, glass_slot] = np.inf
+        for a, b in self._pattern_pairs(weight):
+            gap[lab[a], lab[b]] = gap[lab[b], lab[a]] = np.inf
+        i, j = sorted(int(v) for v in np.unravel_index(np.argmin(gap), gap.shape))
+        if gap[i, j] >= SHADES_DE:
+            return None
+        centers, lab, _ = _join(centers, lab, weight, i, j)
+        return centers, lab, glass_slot - (glass_slot > j) if glass_slot is not None else None
 
     def _speck(self, centers, lab, weight, keep) -> int | None:
         """The filament that covers least, if that is under SPECK_SHARE and no pattern needs it."""
@@ -760,6 +790,14 @@ class SurfacePaint:
             # all of them touch the glass: at least not the one there is most of
             apart = np.linalg.norm(hull - hull[np.argmax(share)], axis=1)
             apart[apart >= GLASS_DE_MIN] += GLASS_DE
+        if any_color:
+            # windows in the Apollo's stripe red look wrong: rather a color like glass, though a
+            # little of what's around them is about the same
+            odd = np.linalg.norm(hull[:, None] - _lab(np.array(GLASS_COLORS, float))[None], axis=2).min(axis=1) > GLASS_ODD_DE
+            clear_of = (np.linalg.norm(hull[:, None] - hull[None], axis=2) >= GLASS_DE) @ share
+            fit = ~odd & (clear_of >= GLASS_CLEAR_SHARE * share.sum())
+            if fit.any() and not (~odd & (apart >= GLASS_DE)).any():
+                return tone, int(np.argmax(np.where(fit, clear_of, -1.0)))
         alike[apart < GLASS_DE] = np.inf
         best = int(np.argmin(alike))
         return tone, best if alike[best] < (np.inf if any_color else GLASS_ALIKE_DE) else None
@@ -851,9 +889,13 @@ GLASS_DE_MIN = 15.0      # near enough to that to pass over amber, which looks l
 GLASS_AROUND_MM = 2.0
 GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
+GLASS_ODD_DE = 35.0      # a hull color this far from all of GLASS_COLORS looks odd as a window
+GLASS_CLEAR_SHARE = 0.8  # ...so one that shows against this much of the surroundings goes first
 HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
 SPLIT_DE = 11.0          # two colors sharing a filament get one each from this far apart (the PTV's
                          # brown seats and green hull are 11.7, grays that pass for one color 10)
+ACCENT_DE = 25.0         # a color this far from the one it shares a filament with is an accent...
+SHADES_DE = 15.0         # ...and gets the filament of one of two shades nearer to each other than this
 SLOT_DE = 8.0            # a color given a filament of its own is at least this far from the others
 SPECK_SHARE = 0.01       # a filament for less than this can go to a color the hull shows more of
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
