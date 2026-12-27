@@ -679,6 +679,10 @@ def posed_glb(install: Install, settings: dict, asset: dict, variant: str, gear_
             if not (out.exists() and out.stat().st_mtime >= glb.stat().st_mtime):
                 try:
                     pose = pose_for(install, settings, asset, log, kind=kind)
+                    moves = pose["blender"].get("objects") or {}
+                    if moves and all(name in moved_before and np.allclose(moved_before[name], mv["posed"], atol=0.02)
+                                     for name, mv in moves.items()):
+                        continue  # an earlier pose did all of it (the Prowler's VTOL with its gear up)
                     tmp = out.with_name(out.name + f".{os.getpid()}.{threading.get_ident()}.part")
                     n = apply_pose(glb, tmp, pose, log, hide_gear=kind == "gear", skip=moved_before)
                     if n == 0:

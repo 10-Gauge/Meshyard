@@ -213,6 +213,17 @@ def test_posed_glb_stacks_gear_and_weapons_and_names_the_missing_pose(tmp_path, 
         assert e.kind == "weapons_in"
 
 
+def test_a_pose_an_earlier_one_already_made_is_not_an_error(tmp_path, monkeypatch):
+    # the Prowler with its gear up is in its VTOL shape already
+    glb, wpose = _gun_ship(tmp_path)
+    monkeypatch.setattr(models, "glb_for", lambda *a, **k: glb)
+    monkeypatch.setattr(gear, "_pose_path", lambda install, asset, kind="gear": tmp_path / f"X.{kind}.json")
+    monkeypatch.setattr(gear, "blender_available", lambda settings: False)
+    monkeypatch.setattr(gear, "pose_for", lambda *a, **k: wpose)
+    out = gear.posed_glb(None, {}, {"record": "X"}, "preview", weapons="out", vtol=True, log=lambda *_: None)
+    assert out.name == "ship.preview-l.wout.glb"
+
+
 def test_gear_down_shows_the_landed_shape_once_it_is_known(tmp_path, monkeypatch):
     """The Eclipse and Stingray fold their wings on the ground. Their export has the gear
     down but the wings flat, so gear down gets the landed pose when the ship has one."""
