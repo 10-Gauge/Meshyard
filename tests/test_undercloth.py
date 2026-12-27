@@ -109,3 +109,77 @@ def test_painted_parts_lose_what_the_jacket_hides():
     assert len(kept.faces) == (~away).sum()
     assert np.allclose(shirt.vertices[nn], kept.vertices)
     assert characters._without([(shirt.triangles_center, np.ones(len(away), bool))], [(shirt.copy(), nn)]) == []
+
+
+def _jacket_over_pants(waist, hem=0.0, jacket=0.10):
+    """A body in pants up to 0.3 m, and a jacket from 0.5 m down to its hem. waist: how wide
+    the pants are at the top 5 cm."""
+    body = _tube(0.07, 1.0)
+    pants, coat = _tube(0.09, 0.8, -0.1), _tube(jacket, 0.5 - hem, (0.5 + hem) / 2)
+    for m in (pants, coat):
+        m.update_faces(np.abs(m.face_normals[:, 2]) < 0.9)
+    v = np.array(pants.vertices)
+    top = v[:, 2] > 0.25
+    v[top, :2] *= waist / 0.09
+    pants.vertices = v
+    zones = {"hips_zone": (2, set())}
+    return [("body", "b", body), ("pants", "p", pants), ("torso", "t", coat)], {"pants": zones, "torso": zones}
+
+
+def _wide(m, low, high):
+    v = np.asarray(m.vertices)[np.unique(m.faces)]
+    v = v[(v[:, 2] > low) & (v[:, 2] < high)]
+    return np.linalg.norm(v[:, :2], axis=1).max() if len(v) else 0.0
+
+
+def _order(meshes, items, soft):
+    visible = undercloth._seen_of(meshes, [np.ones(len(m.faces), bool) for _, _, m in meshes])
+    return undercloth.order(meshes, items, soft, visible)
+
+
+def test_a_waistband_wider_than_the_jacket_stays_under_it():
+    meshes, items = _jacket_over_pants(0.105)
+    pants, coat = meshes[1][2], meshes[2][2]
+    before = np.array(pants.triangles_center)
+    coat_before = np.array(coat.vertices)
+    assert _order(meshes, items, {"pants", "torso"}) == [("pants", "torso")]
+    _, gone = undercloth.tuck(meshes, {0: [("hips_zone", len(meshes[0][2].faces))]}, items, {"pants", "torso"})
+    assert _wide(pants, 0.02, 0.5) < 0.10
+    assert np.allclose(coat.vertices, coat_before)
+    assert (before[gone[1]][:, 2] > 0).all()                    # only inside the jacket
+    assert before[~gone[1]][:, 2].max() > 0.03                  # and it still reaches under the hem
+    legs = pants.triangles_center[:, 2] < -0.04
+    assert legs.sum() == (before[:, 2] < -0.04).sum()           # the legs are whole, where they were
+    assert np.allclose(pants.triangles_center[legs], before[before[:, 2] < -0.04])
+
+
+def test_a_jacket_tucked_into_the_pants_stays_tucked_in():
+    meshes, items = _jacket_over_pants(0.09, jacket=0.08)
+    pants = meshes[1][2]
+    before = np.array(pants.vertices)
+    assert _order(meshes, items, {"pants", "torso"}) == [("torso", "pants")]
+    undercloth.tuck(meshes, {0: [("hips_zone", len(meshes[0][2].faces))]}, items, {"pants", "torso"})
+    assert np.allclose(pants.vertices, before) and _wide(pants, 0.2, 0.31) > 0.089
+    assert _wide(meshes[2][2], 0.35, 0.5) > 0.079               # the jacket above the belt too
+
+
+def test_clothes_of_different_zones_and_armor_are_left_alone():
+    meshes, items = _jacket_over_pants(0.105)
+    assert _order(meshes, items, {"torso"}) == []     # the other one is stiff
+    items["pants"] = {"l_leg01_zone": (2, set())}
+    assert _order(meshes, items, {"pants", "torso"}) == []
+
+
+def test_a_bump_in_a_fold_is_flattened_to_the_skin_around_it():
+    m = _tube(0.08, 1.0)
+    v = np.array(m.vertices)
+    _, spot = np.unique(np.round(v, 6), axis=0, return_inverse=True)
+    spot = spot.reshape(-1)
+    bump = (np.linalg.norm(v[:, :2], axis=1) > 0.079) & (np.linalg.norm(v - [0.08, 0, 0], axis=1) < 0.03)
+    out = v.copy()
+    out[bump, 0] += 0.02
+    patch = np.zeros(spot.max() + 1, bool)
+    patch[spot[bump]] = True
+    flat = undercloth._stretched(out, spot, np.asarray(m.faces), patch)
+    assert bump.any() and np.linalg.norm(flat[bump][:, :2], axis=1).max() < 0.081
+    assert np.array_equal(flat[~bump], v[~bump])

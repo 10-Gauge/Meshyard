@@ -34,7 +34,12 @@ SINK_M = 0.012          # how far a layer goes under the next one (meters)
 SINK_SHARE = 0.35       # but no more of a thin part (a wrist, a toe) than this
 POKE_M = 0.06           # skin with its cloth no deeper than this below it sticks through
 MARGIN_M = 0.006        # how far under the cloth what stuck out goes
+PUSH_M = 0.03           # clothes no farther out through others than this stick through too
+DEEP_M = 0.06           # clothes this far inside others are left out
 AROUND_M = (0.03, 0.008)    # how much of the surface says which way is out; between fingers
+FLATTEN = (1, 3)        # how many triangles around what still shows are flattened, each time
+STEP_M = 0.004          # and how far that goes in as well
+HEM_M = 0.01            # points this close move together
 OPENING_M2 = 0.006      # a bare spot this big in covered skin is an opening in the clothes
 SETTLE = 4              # times to look again after a pose
 FADE_M = 0.03           # from what is visible to the full depth
@@ -139,9 +144,9 @@ def _samples(tri: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(points), np.concatenate(owner)
 
 
-def seen(tri: np.ndarray, cell: float = SEEN_CELL_M, ask: np.ndarray | None = None) -> np.ndarray:
+def seen(tri: np.ndarray, cell: float = SEEN_CELL_M, ask: np.ndarray | None = None, enough: int = VIEWS) -> np.ndarray:
     """Which triangles (N x 3 x 3) can be seen from anywhere around, past all the others.
-    ask: the ones to find out about, if not all."""
+    ask: the ones to find out about, if not all. enough: from how many directions."""
     points, owner = _samples(tri, cell * 0.45)
     points = points.astype(np.float32)
     mine = np.arange(len(points)) if ask is None else np.flatnonzero(ask[owner])
@@ -156,10 +161,10 @@ def seen(tri: np.ndarray, cell: float = SEEN_CELL_M, ask: np.ndarray | None = No
         front = np.full(at.max() + 1, -np.inf, np.float32)
         np.maximum.at(front, at, depth)
         views[np.unique(owner[mine[depth[mine] >= front[at[mine]] - cell * 0.5]])] += 1
-        mine = mine[views[owner[mine]] < VIEWS]     # the rest still to be seen
+        mine = mine[views[owner[mine]] < enough]     # the rest still to be seen
         if not len(mine):
             break
-    return views >= VIEWS
+    return views >= enough
 
 
 class Cloth:
@@ -176,15 +181,15 @@ def _facing(t: np.ndarray) -> np.ndarray:
     return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
 
 
-def poking(tri: np.ndarray, cloth: Cloth) -> np.ndarray:
+def poking(tri: np.ndarray, cloth: Cloth, most: float = POKE_M) -> np.ndarray:
     """How far (meters) each triangle sticks out through the cloth right below it, facing the
-    same way; 0 where there is none: the game's bodies are often wider than the pants that
+    same way, up to most; 0 where there is none: the game's bodies are often wider than the pants that
     hide them."""
     out = np.zeros(len(tri))
     if not len(tri):
         return out
     mid, n = tri.mean(axis=1), _facing(tri)
-    for deep in np.arange(0.0, POKE_M + 0.001, 0.003):
+    for deep in np.arange(0.0, most + 0.001, 0.003):
         d, i = cloth.tree.query(mid - n * deep, distance_upper_bound=0.006, workers=-1)
         hit = np.isfinite(d)
         hit[hit] = (cloth.facing[i[hit]] * n[hit]).sum(axis=1) > 0.4
@@ -203,6 +208,17 @@ def _room(v: np.ndarray, n: np.ndarray) -> np.ndarray:
     across = ok & (np.einsum("ax,abx->ab", n, n[i]) < -0.5) & (np.einsum("ax,abx->ab", n, v[i] - v[:, None]) < 0)
     thick = np.where(across, d, np.inf).min(axis=1)
     return np.minimum(np.where(np.isfinite(thick), thick, 0.1 if len(v) > 400 else 0.0) * SINK_SHARE, POKE_M)
+
+
+def _near(v: np.ndarray, radius: float):
+    """A matrix that evens out values at some points: the mean of those around each, the
+    nearest counting most."""
+    from scipy.sparse import csr_matrix
+    from scipy.spatial import cKDTree
+    tree = cKDTree(v)
+    p = tree.sparse_distance_matrix(tree, radius, output_type="ndarray")
+    m = csr_matrix((1.0 - p["v"] / radius, (p["i"], p["j"])), shape=(len(v), len(v)))
+    return csr_matrix(m.multiply(1 / np.maximum(np.asarray(m.sum(axis=1)), 1e-12)))
 
 
 def outward(mesh, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -244,7 +260,7 @@ class Under:
 
     def __init__(self, mesh, depth: np.ndarray):
         from scipy.spatial import cKDTree
-        self.mesh, self.faces = mesh, np.flatnonzero(depth > 0)
+        self.mesh, self.faces, self.folds = mesh, np.flatnonzero(depth > 0), False
         f = np.asarray(mesh.faces)
         self.moving = np.unique(f[self.faces])
         stay = np.unique(f[depth == 0])
@@ -255,16 +271,27 @@ class Under:
         want = np.zeros(len(v))
         np.maximum.at(want, f[self.faces].ravel(), np.repeat(depth[self.faces] * SINK_M, 3))
         want = (want * np.clip(self.edge / FADE_M, 0.0, 1.0))[self.moving]
-        n, clear = outward(mesh, self.moving)
+        n, room = self._way_in()
         v = np.array(v, float)
-        v[self.moving] -= n * np.minimum(want, _room(v[self.moving], n) * clear)[:, None]
+        v[self.moving] -= n * np.minimum(want, room)[:, None]
         mesh.vertices = v
+
+    def _way_in(self) -> tuple[np.ndarray, np.ndarray]:
+        """(the way out, how far they can go in) at the points to move, evened out: the two
+        sides of a hem have to move together, or it crumples."""
+        v = np.asarray(self.mesh.vertices)[self.moving]
+        n, clear = outward(self.mesh, self.moving)
+        room = _room(v, n) * clear
+        near = _near(v, HEM_M)
+        for _ in range(2):
+            n, room = near @ n, near @ room
+        return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12), room
 
     def settle(self, cloth: Cloth) -> None:
         """After a pose: what sticks out through the cloth goes back under it."""
         base, f = np.array(self.mesh.vertices, float), np.asarray(self.mesh.faces)[self.faces]
-        n, clear = outward(self.mesh, self.moving)
-        room, total = _room(base[self.moving], n) * clear, np.zeros(len(base))
+        (n, room), total = self._way_in(), np.zeros(len(base))
+        even = _near(base[self.moving], HEM_M)
         steep = np.clip(self.edge * 6 / FADE_M, 0.0, 1.0)
         for _ in range(SETTLE):
             out = poking(np.asarray(self.mesh.vertices)[f], cloth)
@@ -273,16 +300,198 @@ class Under:
             more = np.zeros(len(base))
             np.maximum.at(more, f.ravel(), np.repeat(np.where(out > 0, out + MARGIN_M, 0.0), 3))
             total += more * steep
+            total[self.moving] = np.maximum(total[self.moving], even @ total[self.moving])
             v = base.copy()
             v[self.moving] -= n * np.minimum(total[self.moving], room)[:, None]
             self.mesh.vertices = v
 
+    def smooth_away(self, meshes: list) -> None:
+        """What still shows in a fold (the seat, the hips of a kneeling figure), where there
+        is no way in to go: flattened to the level of the hidden skin around it."""
+        tri = [_triangles(m) for _, _, m in meshes]
+        at = next(k for k, (_, _, m) in enumerate(meshes) if m is self.mesh)
+        start = sum(len(t) for t in tri[:at])
+        f = np.asarray(self.mesh.faces)
+        v = np.array(self.mesh.vertices, float)
+        _, spot = np.unique(np.round(v, 6), axis=0, return_inverse=True)
+        spot = spot.reshape(-1)
+        free = np.zeros(len(v), bool)
+        free[self.moving] = True
+        free = np.bincount(spot, ~(free & (self.edge > FADE_M))) == 0      # with all its copies
+        mine = self.faces[free[spot[f[self.faces]]].all(axis=1)]
+        ask = np.zeros(sum(len(t) for t in tri), bool)
+        ask[start + mine] = True
+        for rings in FLATTEN:
+            shows = np.flatnonzero(seen(np.concatenate(tri), ask=ask, enough=1) & ask) - start
+            shows = shows[_pieces(tri[at][shows])[1] < OPENING_M2]
+            if not len(shows):
+                break
+            patch = np.zeros(len(free), bool)
+            patch[spot[f[shows]]] = True
+            for _ in range(rings):
+                patch[spot[f[patch[spot[f]].any(axis=1)]]] = True
+            points = np.flatnonzero((patch & free)[spot])
+            way = np.zeros_like(v)
+            way[points] = outward(self.mesh, points)[0]
+            step = _stretched(v, spot, f, patch & free) - v
+            v += step - way * (np.maximum((step * way).sum(axis=1), 0.0) + STEP_M * patch[spot])[:, None]
+            self.mesh.vertices = v
+            tri[at] = _triangles(self.mesh)
 
-def tuck(meshes: list, zones: dict[int, list], items: dict[str, dict]) -> tuple[list, dict[int, np.ndarray]]:
+
+def _stretched(v: np.ndarray, spot: np.ndarray, f: np.ndarray, patch: np.ndarray) -> np.ndarray:
+    """The points with those of a patch spread evenly between the points around it.
+    spot: which points are the same one, patch: by spot."""
+    from scipy.sparse import csr_matrix, diags
+    from scipy.sparse.linalg import splu
+    g = spot[f]
+    a, b = np.concatenate([g, g[:, [1, 2, 0]]]).ravel(), np.concatenate([g[:, [1, 2, 0]], g]).ravel()
+    use = patch[a] & (a != b)
+    n = len(patch)
+    link = csr_matrix((np.ones(use.sum()), (a[use], b[use])), shape=(n, n))
+    link.data[:] = 1.0
+    where = np.zeros((n, 3))
+    where[spot] = v
+    inside = np.flatnonzero(patch & (np.asarray(link.sum(axis=1)).ravel() > 0))
+    if not len(inside):
+        return v
+    rows = link[inside]
+    fixed = np.ones(n, bool)
+    fixed[inside] = False
+    # (a trace of where it was keeps a patch with nothing around it in place)
+    left = diags(np.asarray(rows.sum(axis=1)).ravel() + 1e-6) - rows[:, inside]
+    where[inside] = splu(left.tocsc()).solve(rows @ (where * fixed[:, None]) + 1e-6 * where[inside])
+    out = v.copy()
+    moved = patch[spot]
+    out[moved] = where[spot[moved]]
+    return out
+
+
+def _push_under(meshes: list, upper: list, body, free: np.ndarray) -> None:
+    """Move a garment worn under another one (pants under a jacket), in place: what sticks
+    out through the upper one goes under it, and what is around that goes along, with the
+    skin inside. free: how much each point of the body may move, from 0 (bare skin) to 1.
+    The garment keeps to that too, or the skin would come out through it."""
+    from scipy.spatial import cKDTree
+    over = Cloth(np.concatenate([_triangles(m) for m in upper]))
+    bare, used = np.array(body.vertices, float), np.unique(body.faces)
+    skin, along, hidden = cKDTree(bare[used]), np.zeros(len(bare)), used[free[used] > 0]
+    for m in meshes:
+        base, f = np.array(m.vertices, float), np.asarray(m.faces)
+        total = np.zeros(len(base))
+        near = used[skin.query(base, workers=-1)[1]]
+        points, at = np.unique(near, return_inverse=True)
+        way = outward(body, points)[0][at]
+        for _ in range(SETTLE):
+            t = _triangles(m)
+            out = poking(t, over, PUSH_M)
+            out[(_facing(t) * way[f].mean(axis=1)).sum(axis=1) < 0.2] = 0     # its lining
+            if not out.any():
+                break
+            need = np.zeros(len(base))
+            np.maximum.at(need, f.ravel(), np.repeat(np.where(out > 0, out + MARGIN_M / 2, 0.0), 3))
+            high = np.flatnonzero(need)
+            pairs = cKDTree(base).sparse_distance_matrix(cKDTree(base[high]), AROUND_M[0], output_type="ndarray")
+            more = np.zeros(len(base))
+            np.maximum.at(more, pairs["i"], need[high][pairs["j"]] * (1 - pairs["v"] / AROUND_M[0]))
+            total = np.minimum(total + more * free[near], PUSH_M)
+            m.vertices = base - way * total[:, None]
+        if total.any():
+            d, i = cKDTree(base).query(bare[hidden], k=4, distance_upper_bound=AROUND_M[0], workers=-1)
+            w = np.where(np.isfinite(d), 1 / np.maximum(d, 1e-4), 0.0)
+            w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+            along[hidden] = np.maximum(along[hidden], (np.append(total, 0.0)[i] * w).sum(axis=1) * free[hidden])
+    move = np.flatnonzero(along)
+    if len(move):
+        bare[move] -= outward(body, move)[0] * along[move][:, None]
+        body.vertices = bare
+
+
+def _seen_of(meshes: list, ask: list[np.ndarray]) -> list[np.ndarray]:
+    """seen() for each mesh of a figure, asked about some triangles of each."""
+    at = np.cumsum([len(a) for a in ask])[:-1]
+    return np.split(seen(np.concatenate([_triangles(m) for _, _, m in meshes]), ask=np.concatenate(ask)), at)
+
+
+def _pairs(meshes: list, items: dict[str, dict], soft: set[str]) -> list[tuple[str, str]]:
+    """The clothes that cover some of the same zones, two by two."""
+    labels = [l for l in dict.fromkeys(l for l, _, _ in meshes) if l in soft]
+    return [(a, b) for i, a in enumerate(labels) for b in labels[i + 1:] if items.get(a, {}).keys() & items.get(b, {}).keys()]
+
+
+def order(meshes: list, items: dict[str, dict], soft: set[str], visible: list[np.ndarray]) -> list[tuple[str, str]]:
+    """[(lower, upper)] of the clothes that cover the same zones. The records mostly put a
+    jacket and pants on the same layer, so it is what shows of each outside the other that
+    tells whether a jacket hangs over the pants or is tucked into them. soft: the labels of
+    clothes that may give way. visible: which triangles of each mesh can be seen."""
+    pairs = _pairs(meshes, items, soft)
+    cloth = {l: Cloth(np.concatenate([_triangles(m) for l2, _, m in meshes if l2 == l])) for pair in pairs for l in pair}
+
+    def outside(a, b):
+        t = np.concatenate([_triangles(m)[v] for (l, _, m), v in zip(meshes, visible) if l == a])
+        return _area(t)[poking(t, cloth[b], PUSH_M) > 0].sum()
+    out = []
+    for a, b in pairs:
+        over_b, over_a = outside(a, b), outside(b, a)
+        if over_b > 2 * over_a:
+            out.append((b, a))
+        elif over_a > 2 * over_b:
+            out.append((a, b))
+    return out
+
+
+def _buried(tri: np.ndarray, visible: np.ndarray, over: Cloth) -> np.ndarray:
+    """The triangles of a garment well inside the one over it: nothing within DEEP_M of
+    them shows, other than what sticks out through it."""
+    from scipy.spatial import cKDTree
+    stays = visible.copy()
+    stays[visible] = poking(tri[visible], over, PUSH_M) == 0
+    stays = _openings(tri, np.ones(len(tri), bool), stays)
+    middle = tri.mean(axis=1)
+    under = np.isfinite(over.tree.query(middle, distance_upper_bound=POKE_M, workers=-1)[0])
+    if stays.any():
+        points, _ = _samples(tri[stays], 0.01)
+        under &= ~np.isfinite(cKDTree(points).query(middle, distance_upper_bound=DEEP_M, workers=-1)[0])
+    return under & ~stays
+
+
+def _under_clothes(meshes: list, items: dict[str, dict], soft: set[str], gone: dict[int, np.ndarray],
+                   depths: dict[int, np.ndarray], visible: list[np.ndarray]) -> None:
+    """Leave out what is deep under other clothes and move the rest of it under them.
+    depths: of the covered skin, 0 where it is bare, visible: as in order(); both by mesh."""
+    from scipy.spatial import cKDTree
+    at, body = next(((k, m) for k, (l, _, m) in enumerate(meshes) if l not in items and len(m.faces)), (0, None))
+    if body is None:
+        return
+    v, f, depth = np.asarray(body.vertices), np.asarray(body.faces), depths.get(at)
+    free = np.zeros(len(v))
+    if depth is not None:       # (by distance: most points of the game's bodies are spare copies)
+        free += 1.0
+        if (depth == 0).any():
+            free = np.clip(cKDTree(v[np.unique(f[depth == 0])]).query(v, workers=-1)[0] / FADE_M, 0.0, 1.0)
+    for lower, upper in order(meshes, items, soft, visible):
+        over = Cloth(np.concatenate([_triangles(m) for l, _, m in meshes if l == upper]))
+        for k, (label, _, m) in enumerate(meshes):
+            if label != lower:
+                continue
+            away = _buried(_triangles(m), visible[k], over)
+            if not away.any():
+                continue
+            m.faces = np.asarray(m.faces)[~away]
+            before = gone.get(k)
+            if before is None:
+                gone[k] = away
+            else:
+                left = np.flatnonzero(~before)
+                before[left[away]] = True
+        _push_under([m for l, _, m in meshes if l == lower], [m for l, _, m in meshes if l == upper], body, free)
+
+
+def tuck(meshes: list, zones: dict[int, list], items: dict[str, dict], soft: set[str] = frozenset()) -> tuple[list, dict[int, np.ndarray]]:
     """Take away what the game hides of the lower clothes and move the covered body inward,
     in place. meshes: [(label, skin, mesh)], zones: mesh_zones() by place in meshes, items:
-    covers() by label. Returns the covered bodies, to settle after a pose, and which
-    triangles are gone by place in meshes."""
+    covers() by label, soft: the labels of clothes to keep under each other too. Returns the
+    covered bodies, for settle(), and which triangles are gone by place in meshes."""
     depths, gone = {}, {}
     for k, (label, _, m) in enumerate(meshes):
         parts = zones.get(k) or []
@@ -298,43 +507,69 @@ def tuck(meshes: list, zones: dict[int, list], items: dict[str, dict]) -> tuple[
             depths[k] = depth
     for k, away in gone.items():
         meshes[k][2].faces = np.asarray(meshes[k][2].faces)[~away]
-    if not depths:
+    pairs = {l for pair in _pairs(meshes, items, soft) for l in pair}
+    if not depths and not pairs:
         return [], gone
-    first = np.cumsum([0] + [len(m.faces) for _, _, m in meshes])
-    hidden = [depths[k] > 0 if k in depths else np.zeros(len(m.faces), bool) for k, (_, _, m) in enumerate(meshes)]
-    visible = seen(np.concatenate([_triangles(m) for _, _, m in meshes]), ask=np.concatenate(hidden))
+    visible = _seen_of(meshes, [depths[k] > 0 if k in depths else np.full(len(m.faces), l in pairs)
+                                for k, (l, _, m) in enumerate(meshes)])
     cloth = cloth_over(meshes, items)
-    under = []
     for k, depth in depths.items():
-        stays = visible[first[k]:first[k + 1]].copy()
+        stays = visible[k].copy()
         maybe = np.flatnonzero(stays & (depth > 0))
         stays[maybe[poking(_triangles(meshes[k][2])[maybe], cloth) > 0]] = False
-        stays = _openings(_triangles(meshes[k][2]), depth > 0, stays)
-        if ((depth > 0) & ~stays).any():
-            under.append(Under(meshes[k][2], np.where(stays, 0, depth)))
-    for u in under:
+        depths[k] = np.where(_openings(_triangles(meshes[k][2]), depth > 0, stays), 0, depth)
+    if pairs:
+        _under_clothes(meshes, items, soft, gone, depths, visible)
+        cloth = cloth_over(meshes, items)
+    skin = [Under(meshes[k][2], depth) for k, depth in depths.items() if depth.any()]
+    for u in skin:
+        u.folds = bool(soft)        # armor and undersuits keep clear of the skin
         u.settle(cloth)
-    return under, gone
+    return skin, gone
+
+
+def settle(under: list, meshes: list, items: dict[str, dict], posed: bool = True) -> None:
+    """The last step of a figure: put skin that a pose pushed out through the clothes back
+    under them, and flatten what still shows. under: from tuck()."""
+    if posed:
+        cloth = cloth_over(meshes, items)
+    for u in under:
+        if posed:
+            u.settle(cloth)
+        if u.folds:
+            u.smooth_away(meshes)
+
+
+def _pieces(tri: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(which connected piece each triangle belongs to, the area of that piece)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    n = len(tri)
+    if not n:
+        return np.zeros(0, int), np.zeros(0)
+    _, spot = np.unique(np.round(tri.reshape(-1, 3), 5), axis=0, return_inverse=True)
+    link = coo_matrix((np.ones(3 * n), (np.repeat(np.arange(n), 3), n + spot.reshape(-1))), shape=(n + spot.max() + 1,) * 2)
+    piece = connected_components(link, directed=False)[1][:n]
+    return piece, np.bincount(piece, _area(tri))[piece]
 
 
 def _openings(tri: np.ndarray, hidden: np.ndarray, bare: np.ndarray) -> np.ndarray:
     """The bare triangles of hidden zones that are an opening in the clothes (a collar, an
     open jacket): next to skin that isn't hidden, or a good piece of it. Lone specks aren't."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
     keep = np.flatnonzero(bare | ~hidden)
     if not len(keep):
         return bare
-    _, spot = np.unique(np.round(tri[keep].reshape(-1, 3), 5), axis=0, return_inverse=True)
-    n = len(keep)
-    link = coo_matrix((np.ones(3 * n), (np.repeat(np.arange(n), 3), n + spot.reshape(-1))), shape=(n + spot.max() + 1,) * 2)
-    piece = connected_components(link, directed=False)[1][:n]
-    area = np.linalg.norm(np.cross(tri[keep, 1] - tri[keep, 0], tri[keep, 2] - tri[keep, 0]), axis=1) / 2
+    piece, _ = _pieces(tri[keep])
+    area = _area(tri[keep])
     size = np.bincount(piece, area * bare[keep] * hidden[keep])
     beside = np.bincount(piece, ~hidden[keep]) > 0
     out = ~hidden
     out[keep] |= (beside & (size > OPENING_M2 / 10))[piece] | (size > OPENING_M2)[piece]
     return out
+
+
+def _area(t: np.ndarray) -> np.ndarray:
+    return np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) / 2
 
 
 def _triangles(m) -> np.ndarray:

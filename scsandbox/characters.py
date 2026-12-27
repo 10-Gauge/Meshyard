@@ -44,6 +44,7 @@ SLOTS = {
     "hat": ("Hat", ["characters/human/clothing/pu_clothing/clothing_hats"]),
     "hair": ("Hair", ["characters/human/head/shared/hair"]),
 }
+SOFT = ("torso", "pants")      # clothes that give way where one is worn over the other
 _SKIP = re.compile(r"(?i)fp_visor|_prop\b|_prop\.|_lod\d|/crate")
 
 
@@ -362,15 +363,15 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
     return w
 
 
-def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log):
+def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log, pose=None):
     """Keep skin under what is worn over it, and leave out what the game hides of a shirt
-    under a jacket (in painted too). Returns what to call after posing."""
+    under a jacket (in painted too). Returns what to call at the end, after any posing."""
     before = {k: undercloth._triangles(m).mean(axis=1) for k, (_, _, m) in enumerate(meshes)}
     try:
         items = {label: undercloth.covers(models._record(install, a)) for label, a in worn_items.items()}
         zones = {k: undercloth.mesh_zones(install, settings, skin)
                  for k, (label, skin, _) in enumerate(meshes) if label == "body" or items.get(label)} if any(items.values()) else {}
-        under, gone = undercloth.tuck(meshes, zones, items)
+        under, gone = undercloth.tuck(meshes, zones, items, {l for l in items if l.split("_")[0] in SOFT})
     except (tools.ToolError, OSError, ValueError, IndexError) as e:
         log(f"  could not tell what lies under the clothes: {str(e)[-150:]}")
         return lambda: None
@@ -379,12 +380,7 @@ def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log)
     if under or gone:
         log(f"  tucked in {sum(len(u.faces) for u in under):,} triangles under clothes, "
             f"left out {sum(int(g.sum()) for g in gone.values()):,}")
-
-    def settle():
-        cloth = undercloth.cloth_over(meshes, items)
-        for u in under:
-            u.settle(cloth)
-    return settle
+    return lambda: undercloth.settle(under, meshes, items, posed=bool(pose))
 
 
 def _without(faces: list[tuple], parts: list[tuple]) -> list[tuple]:
@@ -529,16 +525,16 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         painted[label] = parts
     # their normals at rest: moving the points drops them, and the parts would show every triangle
     rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
-    own_n = {id(part): np.array(part.vertex_normals) for parts in painted.values() for part, _ in parts}
     rest_body = np.array(next(m for l, _, m in meshes if l == "body").vertices)
-    keep_under = _tuck_under(install, settings, meshes, worn_items, painted, log)
+    keep_under = _tuck_under(install, settings, meshes, worn_items, painted, log, pose)
+    own_n = {id(part): np.array(part.vertex_normals) for parts in painted.values() for part, _ in parts}
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
         w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body)
-        keep_under()
         if w is not None:
             extra.append(("weapon", None, w))
+    keep_under()
     for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head") and l not in painted]:
         _plain_paint(m, SKIN_TONE)
     scene = trimesh.Scene()
@@ -574,7 +570,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     return out, name
 
 
-PAINT_VERSION = 5   # bump when figure colors change, so cached figures are rebuilt
+PAINT_VERSION = 6   # bump when figure colors change, so cached figures are rebuilt
 WORN_VERSION = wearpaint.VERSION
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
