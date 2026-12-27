@@ -42,8 +42,17 @@ class Obj(dict):
     def __init__(self, name, z, half, parent=None, kind="MESH"):
         super().__init__()
         self.name, self.parent, self.type, self.rest = name, parent, kind, z
-        self.matrix_world = Mat((0, 0, z))
+        self.matrix_world = Mat(z if isinstance(z, tuple) else (0, 0, z))
         self.bound_box = [(0, 0, -half), (0, 0, half)]
+        self.rotation_mode, self.rotation_quaternion = "QUATERNION", (1, 0, 0, 0)
+
+    @property
+    def location(self):
+        return self.matrix_world.translation
+
+    @location.setter
+    def location(self, xyz):
+        self.matrix_world = Mat(xyz)
 
 
 def run(tmp_path, monkeypatch, kind, objects, clips, listed):
@@ -55,7 +64,7 @@ def run(tmp_path, monkeypatch, kind, objects, clips, listed):
 
     def restore(_root):
         for o in objects:
-            o.matrix_world = Mat((0, 0, o.rest))
+            o.matrix_world = Mat(o.rest if isinstance(o.rest, tuple) else (0, 0, o.rest))
 
     restore(root)
 
@@ -283,3 +292,59 @@ def test_a_door_opens_even_if_its_hinge_doesnt_shut_fully(tmp_path, monkeypatch)
     objects = [Obj("body", 0, 5), panel, hinge, Obj("landing_gear_leg", -6, 1)]
     landed = run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_extend", "Deploy")])
     assert set(landed["objects"]) == {panel.name, hinge.name}
+
+
+def test_an_items_clip_only_moves_that_item(tmp_path, monkeypatch):
+    # the Ironclad: its docking door's clip also swung a ladder door elsewhere on the ship,
+    # which then counted as a loose part and was dropped
+    hull = Obj("body", 0, 5)
+    dock = Obj("mesh_0_docking_door", 0, 0, hull, "EMPTY")
+    door, ladder = Obj("geo_dock_door", 1, 1, dock), Obj("anim_hinge_02", 2, 1, hull)
+    clip = "item_1__door_close"
+    clips = {clip: ({}, {door.name: 0, ladder.name: 12})}
+    listed = [{"name": clip, "fragments": [{"fragment": "SCItemDoor", "frag_tags": ["Close"]}],
+               "sources": [{"skeleton_path": "Objects/doors/docking_door.cga"}]}]
+    closed = run(tmp_path, monkeypatch, "closed", [hull, dock, door, ladder], clips, listed)
+    assert set(closed["objects"]) == {door.name}
+    clips[clip] = ({}, {ladder.name: 12})
+    assert run(tmp_path, monkeypatch, "closed", [hull, dock, door, ladder], clips, listed)["objects"] == {}
+
+
+def _nose(leg_low=-3.5, pivot=0.448):
+    """The F7C-M Mk I's nose gear: two shut doors under one pivot, a leg through their seam."""
+    hull = Obj("Nose", 0, 5)
+    hull.bound_box = [(-2, -6, -2), (2, 9, 2)]
+    zero = Obj("LG_door_front_ZERO", (0, 5.43, -2.1), 0, hull, "EMPTY")
+    doors = []
+    for side, name in ((-1, "LG_door_front_L"), (1, "LG_door_front_R")):
+        door = Obj(name, (side * pivot, 5.43, -2.1), 0, zero)
+        xs = sorted((side * (0.002 - pivot), side * (0.525 - pivot)))
+        door.bound_box = [(xs[0], -1.22, -0.01), (xs[1], 0.876, 0.123)]
+        doors.append(door)
+    trim = Obj("dec_door_edge", (0.1, 5, -2.05), 0, doors[1])
+    trim.bound_box = [(0, 0, 0), (0.1, 0.1, 0.01)]
+    leg = Obj("landing_gear_front", (0, 6.5, -2), 0, hull)
+    leg.bound_box = [(-0.3, -0.8, leg_low + 2), (0.3, 1.3, 0.3)]
+    return [hull, zero, *doors, trim, leg]
+
+
+def test_nose_doors_without_a_clip_swing_open_around_the_leg(tmp_path, monkeypatch):
+    clips = {"landing_gear_deploy": ({}, {"flap": 1})}
+    listed = [action("landing_gear_deploy", "Deploy")]
+    landed = run(tmp_path, monkeypatch, "landed", [*_nose(), Obj("flap", 0, 0.1)], clips, listed)
+    assert sorted(landed["doors_swung"]) == ["LG_door_front_L", "LG_door_front_R"]
+    assert {"LG_door_front_L", "LG_door_front_R", "dec_door_edge"} <= set(landed["objects"])
+    for name, side in (("LG_door_front_L", -1), ("LG_door_front_R", 1)):
+        m = landed["objects"][name]["posed"]
+        assert [row[3] for row in m[:3]] == pytest.approx([side * 0.448, 5.43, -2.1])     # on its hinge
+        inner = -side * 0.446      # the edge at the seam ends up straight below the hinge
+        assert [row[0] * inner + row[3] for row in m[:3]] == pytest.approx([side * 0.448, 5.43, -2.546])
+
+
+@pytest.mark.parametrize("nose", [{"leg_low": -2.0}, {"pivot": 0.1}])
+def test_doors_stay_shut_when_the_parts_leave_doubt(tmp_path, monkeypatch, nose):
+    # no leg standing through them, or no hinge at their outer edges
+    clips = {"landing_gear_deploy": ({}, {"flap": 1})}
+    listed = [action("landing_gear_deploy", "Deploy")]
+    landed = run(tmp_path, monkeypatch, "landed", [*_nose(**nose), Obj("flap", 0, 0.1)], clips, listed)
+    assert "doors_swung" not in landed and "LG_door_front_L" not in landed["objects"]

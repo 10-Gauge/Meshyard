@@ -721,6 +721,24 @@ def _edit_glb_json(glb: Path, edit) -> bool:
     return True
 
 
+def _append_bin(glb: Path, data: bytes) -> None:
+    """Add bytes at the end of a GLB's binary chunk (its last one)."""
+    data += b"\0" * (-len(data) % 4)
+    with open(glb, "r+b") as f:
+        magic, version, total, json_len = struct.unpack("<4sIII", f.read(16))
+        at = 20 + json_len
+        f.seek(at)
+        size, kind = struct.unpack("<II", f.read(8))
+        if kind != 0x004E4942 or at + 8 + size != total:
+            raise ValueError(f"{glb.name} has no binary chunk at its end")
+        f.seek(total)
+        f.write(data)
+        f.seek(at)
+        f.write(struct.pack("<I", size + len(data)))
+        f.seek(8)
+        f.write(struct.pack("<I", total + len(data)))
+
+
 def bare_metal_color(semantic: dict | None) -> list[float] | None:
     """The spec color (linear rgb) of a material whose main layer is bare metal: next to no
     diffuse and a bright spec. That spec is the color the game shows; the layer's tint only

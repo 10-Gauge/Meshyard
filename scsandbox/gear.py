@@ -26,16 +26,17 @@ import json
 import os
 import re
 import shutil
-import threading
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
 
-from . import blendertools, models, tools
+from . import blendertools, gearclips, models, tools
 from .installs import Install
 
-POSE_VERSION = 26
+POSE_VERSION = 27
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -187,6 +188,20 @@ def _rig_outdated(out: Path) -> bool:
         return not any(out.glob("Packages/*/.export_stamp.json")) and now != "v0.3.2"
 
 
+def _add_gear_clips(install: Install, settings: dict, out: Path, scene: Path, log=print) -> None:
+    """Fill in the landing gear clips a rig's export left out, once per rig."""
+    mark = out / gearclips.ADDED
+    if mark.exists() and mark.read_text(encoding="utf-8").strip() == gearclips.VERSION:
+        return
+    try:
+        with tempfile.TemporaryDirectory(prefix="meshyard-clips-") as work:
+            gearclips.add_missing(install, settings, Path(_long(scene)), Path(work), log)
+    except (tools.ToolError, OSError, ValueError) as e:
+        log(f"couldn't look for landing gear clips the export left out: {str(e)[-300:]}")
+        return
+    mark.write_text(gearclips.VERSION, encoding="utf-8")
+
+
 def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str = "gear") -> dict:
     """The ship's pose from Blender: {"blender": {"objects": {name: {bind, posed}}, ...}} (cached)."""
     what = KINDS[kind][2]
@@ -214,6 +229,7 @@ def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str
         if not scenes:
             raise tools.ToolError(f"StarBreaker wrote no scene.blend under {out}")
         shorten_clip_files(scenes[0].with_name("scene.json"))
+        _add_gear_clips(install, settings, out, scenes[0].with_name("scene.json"), log)
         raw = out / f"{kind}_pose_raw.json"
         log({"gear": "posing the landing gear up", "weapons_out": "deploying the weapons",
              "weapons_in": "stowing the weapons", "landed": "folding the ship into its landed shape",
@@ -350,6 +366,7 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
     anchors = b.get("anchors", {})
     shutil.copyfile(glb, out)
     count = 0
+    added = bytearray()   # new vertices, for the end of the file's binary chunk
 
     def edit(doc) -> bool:
         nonlocal count
@@ -450,6 +467,71 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             pts = np.concatenate(out) if out else np.zeros((0, 3))
             return pts @ at[:3, :3].T + at[:3, 3]
 
+        def bend(k, new_world):
+            """Give part k its vertices as its moved bones place them, and no bones."""
+            nonlocal added
+            raw = np.memmap(glb, np.uint8, "r")
+            at = 20 + int.from_bytes(raw[12:16].tobytes(), "little")
+            size, raw = int.from_bytes(raw[at:at + 4].tobytes(), "little"), raw[at + 8:]
+            joints = skins[nodes[k]["skin"]].get("joints", [])
+            back = np.linalg.inv(new_world[k])
+            moves = np.array([back @ new_world[j] @ np.linalg.inv(world[j]) @ world[k] for j in joints])
+            mesh = json.loads(json.dumps(doc["meshes"][nodes[k]["mesh"]]))
+
+            def store(data, comp, kind, **more):
+                added.extend(b"\0" * (-len(added) % 4))
+                doc["bufferViews"].append({"buffer": 0, "byteOffset": size + len(added), "byteLength": data.nbytes})
+                added.extend(data.tobytes())
+                doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": comp,
+                                         "count": len(data), "type": kind, **more})
+                return len(doc["accessors"]) - 1
+
+            for prim in mesh.get("primitives", []):
+                attrs = prim["attributes"]
+                if "JOINTS_0" not in attrs or "WEIGHTS_0" not in attrs:
+                    continue
+                every = np.arange(doc["accessors"][attrs["POSITION"]]["count"]) if prim.get("indices") is None \
+                    else models._accessor(doc, raw, prim["indices"]).astype(np.int64).reshape(-1)
+                used, index = np.unique(every, return_inverse=True)
+
+                def rows(name):
+                    a = doc["accessors"][attrs[name]]
+                    comp = {5120: "<i1", 5121: "<u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}[a["componentType"]]
+                    wide = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[a["type"]]
+                    view, each = doc["bufferViews"][a["bufferView"]], np.dtype(comp).itemsize * wide
+                    first = view.get("byteOffset", 0) + a.get("byteOffset", 0)
+                    return raw[first + used[:, None] * (view.get("byteStride") or each) + np.arange(each)] \
+                        .copy().view(comp).reshape(-1, wide)
+
+                weights = rows("WEIGHTS_0").astype(float)
+                weights /= np.maximum(weights.sum(1, keepdims=True), 1e-9)
+                move = np.einsum("vi,vijk->vjk", weights, moves[rows("JOINTS_0")])
+                new = {}
+                for name in attrs:
+                    if name.startswith(("JOINTS_", "WEIGHTS_")):
+                        continue
+                    a, data = doc["accessors"][attrs[name]], rows(name)
+                    more = {"normalized": True} if a.get("normalized") else {}
+                    if name == "POSITION":
+                        data = (np.einsum("vij,vj->vi", move[:, :3, :3], data) + move[:, :3, 3]).astype("<f4")
+                        more = {"min": data.min(0).tolist(), "max": data.max(0).tolist()}
+                    elif name in ("NORMAL", "TANGENT") and a["componentType"] == 5126:
+                        turned = np.einsum("vij,vj->vi", move[:, :3, :3], data[:, :3])
+                        data = data.copy()
+                        data[:, :3] = turned / np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-9)
+                    if data.nbytes % 4 or data.shape[1] * data.itemsize % 4:   # vertex data sits on 4 byte steps
+                        data = np.hstack([data, np.zeros((len(data), -data.shape[1] % (4 // data.itemsize)), data.dtype)])
+                        new[name] = store(data, a["componentType"], a["type"], **more)
+                        doc["bufferViews"][-1]["byteStride"] = data.shape[1] * data.itemsize
+                        continue
+                    new[name] = store(data, a["componentType"], a["type"], **more)
+                prim["attributes"] = new
+                prim["indices"] = store(index.astype("<u4").reshape(-1), 5125, "SCALAR")
+            doc["meshes"].append(mesh)
+            nodes[k]["mesh"] = len(doc["meshes"]) - 1
+            nodes[k].pop("skin", None)
+            doc["buffers"][0]["byteLength"] = size + len(added)
+
         def leg_places(item):
             """Every mesh from item down: (part, follows the clip, where it ends up)."""
             p, out = parent.get(item), []
@@ -536,7 +618,7 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 nodes[k].get("skin") is None and carries_moving(k) and low is not None and low > min(lows) - 0.05
                 for k, low in rest)
 
-        boned, hidden_parts = [], set()
+        boned, bent, hidden_parts = [], [], set()
         hidden = ({gear_item(k) for k in target} - {None}) if hide_gear else set()
         hidden = {h for h in hidden if not posable(h)}
         if hide_gear and not hidden and target and not any(gear_item(k) for k in target):
@@ -603,7 +685,13 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             if nodes[k].get("mesh") is None or sk is None or sk >= len(skins):
                 continue
             if follows(k):
-                boned.append(k)
+                # Gear that stays in view bends with its bones: the blades of the Prowler's
+                # wing feathers are one mesh over all of them. A pose that leaves the bones
+                # alone keeps them for the next one.
+                if not stays_out(k):
+                    boned.append(k)
+                elif any(j in target for j in skins[sk].get("joints", [])):
+                    bent.append(k)
             elif hide_gear and gear_part(k) and any(follows(j) for j in skins[sk].get("joints", [])):
                 hidden_parts.add(k)
         drop = set(hidden_parts)
@@ -643,9 +731,13 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 count += 1
             else:
                 new_world[k] = pw @ _local(nodes[k])
+        for k in bent:
+            if nodes[k].get("mesh") is not None and all(j in new_world for j in skins[nodes[k]["skin"]]["joints"]):
+                bend(k, new_world)
         return count > 0
 
-    models._edit_glb_json(out, edit)
+    if models._edit_glb_json(out, edit) and added:
+        models._append_bin(out, bytes(added))
     log(f"{'landing gear up' if hide_gear else 'pose'}: {count} parts moved")
     return count
 

@@ -39,6 +39,61 @@ GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
 # a door or hatch of a landing gear bay (the Starlifter's "Lgear_Hatch_L_03_Geo", the
 # Gladius's "BellyGearDoor_Left")
 GEAR_DOOR = re.compile(r"(?i)^(?=.*(door|hatch))(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear|gear_?(door|hatch)))(?!.*(hardpoint_|helper_|anchor))")
+
+
+def leaf_swings(doors, legs):
+    """How shut gear doors open that no clip moves: {part: (pivot, axis, turn)}, a quarter
+    turn around the pivot along that axis (0 or 1). doors: {name: (low corner, high corner,
+    {part it could turn with: that part's origin})}, legs: [(low corner, high corner)] of the legs' parts, z up.
+
+    Only where the parts leave no doubt: two flat leaves of one size side by side, each
+    hinged at its outer edge, with a leg standing through the seam between them (the nose
+    gear of the F7C-M Mk I). They hang straight down then, like the F7C's own clip does it."""
+    out = {}
+    names = sorted(doors)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            for across in (0, 1):
+                left, right = sorted((a, b), key=lambda n: doors[n][0][across] + doors[n][1][across])
+                (lo, hi, pivots), (lo2, hi2, pivots2) = doors[left], doors[right]
+                along = 1 - across
+                wide, wide2 = hi[across] - lo[across], hi2[across] - lo2[across]
+                long, long2 = hi[along] - lo[along], hi2[along] - lo2[along]
+                size = min(wide, wide2)
+                seam = (hi[across] + lo2[across]) / 2
+                if size <= 0 or max(wide, wide2) > 1.2 * size or max(long, long2) > 1.2 * min(long, long2) \
+                        or min(long, long2) < size \
+                        or max(hi[2] - lo[2], hi2[2] - lo2[2]) > 0.4 * size \
+                        or abs(lo2[across] - hi[across]) > 0.15 * size \
+                        or abs(lo[along] - lo2[along]) + abs(hi[along] - hi2[along]) + abs(lo[2] - lo2[2]) > 0.2 * size:
+                    continue
+                near = lambda p, l, h, edge: abs(p[across] - edge) < 0.3 * size \
+                    and l[2] - 0.2 * size <= p[2] <= h[2] + 0.2 * size  # noqa: E731
+                hinge = next((n for n, p in pivots.items() if near(p, lo, hi, lo[across])), None)
+                hinge2 = next((n for n, p in pivots2.items() if near(p, lo2, hi2, hi2[across])), None)
+                if hinge is None or hinge2 is None:
+                    continue
+                front, back = max(lo[along], lo2[along]), min(hi[along], hi2[along])
+                through = [(l[2], h[2]) for l, h in legs
+                           if l[across] < seam < h[across] and l[along] < back and h[along] > front]
+                if not through or min(l for l, _ in through) > lo[2] - 0.5 * size or max(h for _, h in through) < hi[2]:
+                    continue
+                # the free edge goes down: the left leaf's right one, the right leaf's left one
+                down = 1 if across == 0 else -1
+                out[hinge], out[hinge2] = (pivots[hinge], along, down), (pivots2[hinge2], along, -down)
+    return out
+
+
+def quarter_turn(m, pivot, axis, turn):
+    """The 4x4 m turned by 90 degrees around a line through pivot along the x (0) or y (1) axis."""
+    if axis == 1:
+        spin = [[0, 0, turn], [0, 1, 0], [-turn, 0, 0]]
+    else:
+        spin = [[1, 0, 0], [0, 0, -turn], [0, turn, 0]]
+    m = [[float(m[r][c]) - (pivot[r] if c == 3 else 0.0) for c in range(4)] for r in range(3)]
+    return [[sum(spin[r][k] * m[k][c] for k in range(3)) + (pivot[r] if c == 3 else 0.0) for c in range(4)]
+            for r in range(3)] + [[0.0, 0.0, 0.0, 1.0]]
+
 # the ship's own mount for a leg, not a part of it
 GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
@@ -496,7 +551,7 @@ try:
         the ship's clips leaves open (the Hornets'), so the legs don't stand through them.
         Only the doors: that end can fold the wings too. Each keeps its place on its
         mount as exported."""
-        doors, best, shut = gear_doors(), {}, {}
+        doors, best, shut, driven = gear_doors(), {}, {}, set()
         if not doors:
             return {}
 
@@ -526,6 +581,7 @@ try:
                         for x in panels.get(top, []):
                             m = put(x)
                             far[x.name] = max(abs(v) for c in x.bound_box for v in m @ Vector(c) - bind[x.name] @ Vector(c))
+                        driven.update(k for k, v in far.items() if v > 0.01)
                         if up:
                             for k, v in far.items():
                                 shut[k] = max(v, shut.get(k, 0.0))
@@ -547,7 +603,28 @@ try:
         for top, (far, parts) in best.items():
             if any(v > 0.05 and shut.get(k, 0.0) < 0.25 * v for k, v in far.items()):
                 out.update(parts)
+        leaves = {}
+        for top, meshes in panels.items():
+            for o in meshes:
+                if o.name not in driven:
+                    chain, pivots = o, {}
+                    while chain is not None and doors.get(chain.name) == top:
+                        pivots[chain.name] = tuple(bind[chain.name].translation)
+                        chain = chain.parent
+                    leaves[o.name] = (*box([o]), pivots)
+        for part, (pivot, axis, turn) in leaf_swings(leaves, [box([o]) for o in legs]).items():
+            result.setdefault("doors_swung", []).append(part)
+            for o in objs:
+                chain = o
+                while chain is not None and chain.name != part:
+                    chain = chain.parent
+                if chain is not None:
+                    out[o.name] = quarter_turn(bind[o.name], pivot, axis, turn)
         return out
+
+    def box(meshes):
+        at = [bind[o.name] @ Vector(c) for o in meshes for c in o.bound_box]
+        return tuple(min(p[i] for p in at) for i in range(3)), tuple(max(p[i] for p in at) for i in range(3))
 
     doors_open = {}
     ground_clips = []   # the landing gear action's clips, when they move the ship but not its legs
@@ -618,6 +695,36 @@ try:
             plan += ground_clips
             doors_open = open_doors()
 
+    def play(n, mode):
+        """Put a clip on the ship; returns the parts it moved. A mounted item's own clip
+        only moves that item: the add-on matches bones by name, and the Ironclad's docking
+        door took hold of a ladder door's hinge ("anim_hinge" for "anim_hinge_02")."""
+        def spot(o):
+            return tuple(o.location), o.rotation_mode, tuple(o.rotation_quaternion)
+
+        # (missile racks keep the clips of their neighbors, which they share)
+        item = str(item_root.get(re.sub(r"^fragment:\d+:", "", n)) or "").lower() if kind == "closed" else ""
+        tops = set()
+        for o in objs if item else []:
+            low = re.sub(r"[._]\d{3}$", "", o.name).lower()
+            if low == item or low.endswith("_" + item):
+                # the item starts at the anchor its root hangs from
+                anchor = o.parent if o.parent is not None and re.search(r"_anchor([._]\d+)?$", o.parent.name) else o
+                tops.add(anchor.name)
+
+        def inside(o):
+            while o is not None and o.name not in tops:
+                o = o.parent
+            return o is not None
+
+        others = {o.name: spot(o) for o in objs if not inside(o)} if tops else {}
+        po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+        for name, was in others.items():
+            o = bpy.data.objects[name]
+            if spot(o) != was:
+                o.location, o.rotation_mode, o.rotation_quaternion = was
+        return moved_now()
+
     # Clips overlap (a retract, and extend fragments that also carry the doors), and
     # applying one after another lets a later clip undo an earlier one. Try each alone,
     # keep the one that moves the most parts, then add any that move other parts.
@@ -625,8 +732,7 @@ try:
     for n, mode in plan:
         reset()
         try:
-            po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
-            tried.append((n, mode, moved_now()))
+            tried.append((n, mode, play(n, mode)))
         except Exception as e:  # one bad clip shouldn't stop the others
             result["clips"].append({"name": n, "mode": mode, "error": str(e)})
     reset()
@@ -650,7 +756,7 @@ try:
     taken = set()
     for n, mode, parts in sorted(tried, key=lambda t: -len(t[2])):
         if parts and not (parts & taken):
-            po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+            play(n, mode)
             taken |= parts
             clip = {"name": n, "mode": mode, "objects": len(parts)}
             root_part = item_root.get(re.sub(r"^fragment:\d+:", "", n))
