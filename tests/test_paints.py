@@ -640,3 +640,50 @@ def test_a_grille_prints_in_the_color_of_its_bars(tmp_path):
         models.add_texture_tones(glb, _trim_file(tmp_path / "textured.glb", img, **mask, **glow), lambda *_: None)
         for _, m in printprep.load_parts(glb, []):
             assert m.metadata["grille"] and np.abs(np.subtract(m.metadata["rgb"], want)).max() <= 3
+
+
+def _jump(tmp_path, monkeypatch, attributes):
+    """A ship whose record names no default palette, like the 890 Jump, and its paint package."""
+    import json
+    pal = lambda *tints: {"_RecordValue_": {"root": {  # noqa: E731
+        f"entry{k}": {"tintColor": dict(zip("rgb", t)), "specColor": {"r": 59, "g": 59, "b": 59}} for k, t in zip("ABC", tints)}}}
+    folder = tmp_path / "records" / paints.PALETTE_DIR / "brand" / "orig"
+    folder.mkdir(parents=True)
+    (folder / "jump_default.json").write_text(json.dumps(pal([238] * 3, [53] * 3, [91] * 3)))
+    (folder / "jump_gold.json").write_text(json.dumps(pal([10] * 3, [200, 150, 20], [30] * 3)))
+    root = tmp_path / "pkg"
+    pkg = root / "Packages" / "Jump"
+    pkg.mkdir(parents=True)
+    (pkg / "scene.json").write_text(json.dumps({"root_entity": {"material_sidecar": "jump.json"}}))
+    (root / "jump.json").write_text(json.dumps({"source_material_path": "Data/jump_ext.mtl",
+        "authored_material_set": {"attributes": attributes},
+        "submaterials": [{"authored_attributes": [{"name": "Name", "value": n}], "palette_routing": {"material_channel": {"name": c}}}
+                         for n, c in (("Hull", "primary"), ("Trim", "secondary"))]}))
+    rec = {"C": _node("", None, [_node("Paint_Jump_Gold", f"file://./../{paints.PALETTE_DIR}/brand/orig/jump_gold.json")])}
+    monkeypatch.setattr(paints, "_records", lambda inst: tmp_path / "records")
+    monkeypatch.setattr(paints, "_record_json", lambda inst, asset: rec)
+    monkeypatch.setattr(paints, "paint_package", lambda *a: pkg)
+    glb = tmp_path / "jump.glb"
+    mat = lambda name, k, c: {"name": name, "extras": {"source_name": name.split("_mtl_")[1], "palette_tint": k},  # noqa: E731
+                              "pbrMetallicRoughness": {"baseColorFactor": [c, c, c, 1.0]}}
+    models._write_glb(glb, {"asset": {"version": "2.0"}, "materials": [
+        mat("Jump_Ext_mtl_Hull", 1, 1.0), mat("Jump_Ext_mtl_Trim", 2, 1.0),
+        mat("turret_mtl_plate", 1, 1.0), mat("gun_mtl_plate", 1, 0.02)]}, b"")
+
+    def look(paint):
+        out = paints.painted_glb(None, {}, {"record": "Jump", "category": "spaceships"}, glb, paint)
+        return out, [round(m["pbrMetallicRoughness"]["baseColorFactor"][0], 4) for m in models._read_glb(out)[0]["materials"]]
+    return glb, look
+
+
+def test_default_colors_come_from_the_material_when_the_record_names_none(tmp_path, monkeypatch):
+    lin = lambda v: round(paints._linear(v), 4)  # noqa: E731
+    _, look = _jump(tmp_path, monkeypatch, [{"name": "DefaultPalette", "value": "Libs/Foundry/Records/TintPalettes/Brand/ORIG/jump_default"}])
+    assert look("")[1] == [lin(238), lin(53), lin(238), 0.02]            # the gun keeps its own color
+    assert look("Paint_Jump_Gold")[1] == [lin(10), lin(200), lin(10), 0.02]
+
+
+def test_paints_work_on_a_ship_with_no_default_colors_anywhere(tmp_path, monkeypatch):
+    glb, look = _jump(tmp_path, monkeypatch, [])
+    assert look("")[0] == glb                                             # as exported
+    assert look("Paint_Jump_Gold")[1][0] == round(paints._linear(10), 4)

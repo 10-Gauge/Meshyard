@@ -44,6 +44,8 @@ DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
+# what the export gives the paintable parts of a ship whose record names no palette
+UNPAINTED = {ch: [1.0, 1.0, 1.0] for ch in CHANNELS}
 
 
 def _records(install: Install) -> Path:
@@ -259,9 +261,8 @@ def _param(sm: dict, name: str, default: float) -> float:
         return default
 
 
-def livery_sources(pkg: Path, record: str, paint: str) -> tuple[str, dict, dict | None] | None:
-    """(hull material stem, base submaterials, livery submaterials or None when the
-    paint keeps the base material) from a paint package; None if it can't be read."""
+def _hull_sidecar(pkg: Path, record: str) -> Path | None:
+    """The sidecar of the ship's own hull material in its paint package."""
     root = pkg.parent.parent
     # the hull's own material: a special edition (the Guardian MX Wikelo War) wears a
     # different one from its gear and doors, and liveries.json lists them all together
@@ -273,17 +274,34 @@ def livery_sources(pkg: Path, record: str, paint: str) -> tuple[str, dict, dict 
             if any(e.lower() == f"entityclassdefinition.{record.lower()}" for e in lv.get("entity_names") or []):
                 base_rel = (lv.get("material_sidecars") or [None])[0]
                 break
-    if not base_rel:
+    return root / base_rel if base_rel else None
+
+
+def material_palette(pkg: Path, record: str) -> str:
+    """The palette the hull's material file names as its default ("" if none). The 890
+    Jump, Talon and X1 have theirs only there, not in the ship's record."""
+    side = _hull_sidecar(pkg, record)
+    attrs = ((_json(side) if side else {}).get("authored_material_set") or {}).get("attributes") or []
+    path = next((a.get("value") for a in attrs if str(a.get("name")).lower() == "defaultpalette"), None)
+    rel = _rel(path) if isinstance(path, str) else ""
+    return re.sub(r"(\.(json|xml))?$", ".json", rel, count=1) if rel else ""
+
+
+def livery_sources(pkg: Path, record: str, paint: str) -> tuple[str, dict, dict | None] | None:
+    """(hull material stem, base submaterials, livery submaterials or None when the
+    paint keeps the base material) from a paint package; None if it can't be read."""
+    root = pkg.parent.parent
+    side = _hull_sidecar(pkg, record)
+    if side is None:
         return None
-    base_doc = _json(root / base_rel)
-    stem = Path(base_doc.get("source_material_path") or base_rel).stem
+    stem = Path(_json(side).get("source_material_path") or side).stem
     stem = re.sub(r"_TEX\d+\.materials$", "", stem)
-    base = _submaterials(root / base_rel)
+    base = _submaterials(side)
     liv = None
     for v in _json(pkg / "paints.json").get("paint_variants") or []:
         if (v.get("subgeometry_tag") or "").lower() == paint.lower():
             if v.get("exterior_material_sidecar"):
-                liv = _match_livery(_submaterial_list(root / base_rel),
+                liv = _match_livery(_submaterial_list(side),
                                     _submaterial_list(root / v["exterior_material_sidecar"]))
             break
     return stem, base, liv
@@ -865,11 +883,14 @@ def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> byt
 
 
 def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Path | None = None,
-            own_paint: set[str] | None = None) -> tuple[bytes, int]:
+            own_paint: set[str] | None = None, stock: bool | None = None) -> tuple[bytes, int]:
     """Paint a glTF document: hull materials follow the livery's material (its palette
     routing, stencil and textures) when sources are known; other paintable materials
     (gear, attachments in the ship's palette) swap the default colors for the paint's.
-    Returns (binary, materials changed)."""
+    old holds the colors the export gave the ship, stock says this is its default paint
+    (taken from old being new when not given). Returns (binary, materials changed)."""
+    if stock is None:
+        stock = old is new
     stem, base, liv = sources if sources else (None, {}, None)
     prefix = f"{stem.lower()}_mtl_" if stem else None
     changed = 0
@@ -886,7 +907,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             and (sub in base or (liv is not None and sub in liv))
         if not hull:
             k = ex.get("palette_tint")
-            if k not in (1, 2, 3) or old is new:   # the default paint: attachments keep theirs
+            if k not in (1, 2, 3) or old is new:   # already in these colors
                 continue
             ch = CHANNELS[k - 1]
             cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
@@ -899,7 +920,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         # railgun and torpedo rack) take its colors on their plain material, as the game
         # does; the rest (its hangar doors) wear the hull's livery
         sm = liv.get(sub) if liv is not None and mi not in mounted else b
-        borrowed = old is not new and (liv is None or mi in mounted)
+        borrowed = not stock and (liv is None or mi in mounted)
         if sm is None:
             continue
         ch = _channel(sm)
@@ -1026,19 +1047,24 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
     rec = _record_json(install, asset)
     default, paints = _palettes_in(rec or {})
     if not paint or paint == DEFAULT:
-        if not default or not (paints or asset.get("category") in VEHICLES):
+        if not (paints or asset.get("category") in VEHICLES):
             return glb
         try:
             ensure_palettes(install, settings, log)
-            pal = palette_lin(install, default)
-            return _repainted(install, settings, asset, glb, DEFAULT, pal, pal, log) if pal else glb
+            if default:
+                pal = old = palette_lin(install, default)
+            else:       # the export left the ship white: its material may name its colors
+                pkg = paint_package(install, settings, asset, log)
+                rel = material_palette(pkg, asset["record"]) if pkg else ""
+                pal, old = palette_lin(install, rel) if rel else None, UNPAINTED
+            return _repainted(install, settings, asset, glb, DEFAULT, old, pal, log) if pal else glb
         except Exception as e:  # noqa: BLE001  the plain export still shows the ship
             log(f"default paint skipped: {e}")
             return glb
     if paint not in paints:
         raise ValueError(f"{asset.get('record')} has no paint {paint}")
     ensure_palettes(install, settings, log)
-    old, new = palette_lin(install, default) if default else None, palette_lin(install, paints[paint])
+    old, new = palette_lin(install, default) if default else UNPAINTED, palette_lin(install, paints[paint])
     if not old or not new:
         raise ValueError(f"couldn't read the colors of {paint}")
     return _repainted(install, settings, asset, glb, paint, old, new, log)
@@ -1222,7 +1248,8 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
             sharpen_stencils(install, settings, pkg.parent.parent, sources, log)
         doc, bin_, version = models._read_glb(glb)
         own = own_paint_items(install, doc, paint) if sources and sources[2] is not None else set()
-        bin_, n = repaint(doc, bin_, old, new, sources, pkg.parent.parent if pkg else None, own)
+        bin_, n = repaint(doc, bin_, old, new, sources, pkg.parent.parent if pkg else None, own,
+                          stock=paint == DEFAULT)
         if sources and sources[2] is not None:
             names = _activated(sources[1], sources[2])
             geo = _paint_geometry(_record_json(install, asset) or {}, paint) if names else ""
