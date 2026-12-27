@@ -1173,11 +1173,13 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     pbr = doc["materials"][mi]["pbrMetallicRoughness"]
     factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
     same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
-    if same and max(factor) > 1.0 and blendpaint.varied(doc, bin_, mi, sm, root) > blendpaint.ATLAS:
+    fits = same and max(factor) <= 1.1      # (a touch too bright is no reason to lose it)
+    if "baseColorTexture" in pbr and same and not fits \
+            and blendpaint.varied(doc, bin_, mi, sm, root) > blendpaint.ATLAS:
         return False, bin_      # one color would lose the atlas's many (the Hawk's landing gear)
     if "baseColorTexture" in pbr:
-        if same and max(factor) <= 1.0:
-            color = factor
+        if fits:
+            color = [min(c, 1.0) for c in factor]
         else:
             pbr.pop("baseColorTexture")     # too dark to show it, or another skin's
     pbr["baseColorFactor"], pbr["metallicFactor"] = [*color, 1.0], 1.0 if metal else 0.0

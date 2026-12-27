@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from PIL import Image
 
 from scsandbox import blendpaint, models, paints
@@ -116,7 +117,24 @@ def test_an_atlas_too_dark_for_the_new_color_keeps_its_picture(tmp_path):
     bin_ += uv
     doc["meshes"][0]["primitives"].append({**prim, "attributes": {**prim["attributes"], "TEXCOORD_0": 3}})
     assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) > blendpaint.ATLAS
-    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    pbr["baseColorTexture"] = {"index": 0}
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False and "baseColorTexture" in pbr
+    del pbr["baseColorTexture"]         # a print's model has no picture to keep
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
+
+
+def test_a_picture_a_touch_too_dark_stays(tmp_path):
+    sm = _panel(tmp_path)
+    doc, bin_ = _model(200)
+    paint, shine, picture = blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)
+    color = paints._finish_color(paint, shine)
+    for over, kept in ((1.05, True), (1.3, False)):
+        pbr = doc["materials"][0]["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(blendpaint, "layered_look", lambda *a: (paint, shine, [max(color) / over] * 3))
+            assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0]
+        assert ("baseColorTexture" in pbr) is kept and max(pbr["baseColorFactor"]) <= 1.0
 
 
 def test_painting_the_mounted_parts_leaves_the_hulls_pattern():
