@@ -138,8 +138,7 @@ def cmd_print(a, s):
         print(f"Exporting {asset['name']} from {inst.channel} {inst.version}")
         wanted = printprep.PrintOptions.from_settings(s, mode=a.mode, panel_details=details)
         glb = models.glb_for(inst, s, asset, "print" if a.list_thin else printprep.model_variant(wanted))
-        if a.paint:
-            glb = paints.painted_glb(inst, s, asset, glb, a.paint)
+        glb = paints.painted_glb(inst, s, asset, glb, a.paint or paints.DEFAULT)
         stem = asset["name"]
         key = asset["record"]
     overrides = {n: {"action": "remove"} for n in a.remove}

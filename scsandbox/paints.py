@@ -22,7 +22,7 @@ import re
 import struct
 from pathlib import Path
 
-from . import catalog, models, tools
+from . import catalog, models, shipmaterials, tools
 from .installs import Install
 
 PALETTE_DIR = "libs/foundry/records/tintpalettes"
@@ -39,8 +39,12 @@ SHEEN_COLOR = 0.07
 PLAIN_SPEC = (0.065, 0.14)
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
+# how far past its mask's edge a paint goes, as a share of the mask: the picture under it
+# only turns from the panel's own white to dark a little farther out
+MASK_MARGIN = 0.006
+LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 36   # bump to repaint cached painted models
+LIVERY_VERSION = 37   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -71,7 +75,8 @@ def painted_materials(glb: Path) -> set[str]:
     found: set[str] = set()
 
     def look(doc) -> bool:
-        found.update(m.get("name") or "" for m in doc.get("materials", []) if (m.get("extras") or {}).get("palette_tint"))
+        found.update(m.get("name") or "" for m in doc.get("materials", [])
+                     if (m.get("extras") or {}).get("palette_tint") or (m.get("extras") or {}).get("paint"))
         return False    # nothing to change
     models._edit_glb_json(Path(glb), look)
     return found
@@ -122,6 +127,43 @@ def _palettes_in(record: dict) -> tuple[str, dict[str, str]]:
     return default, paints
 
 
+def _swaps_in(record: dict) -> dict[str, tuple[str, str]]:
+    """{paint tag: (material file, palette or "")} of the paints a record lists as whole
+    materials (the 300 series, Apollo, Hermes, PTV), without the look the ship has anyway."""
+    own = _own_material(record)
+    out = {}
+    for tag, (mtl, pal) in shipmaterials.variants(record).items():
+        if pal or mtl.lower() != own or tag == _stock_swap(record, {tag: ""}):
+            out[tag] = (mtl, _rel(pal) if pal else "")
+    return out
+
+
+def _own_material(record: dict) -> str:
+    """The material file the record names for the ship as it comes, lower case ("" if none)."""
+    found: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            geo = o.get("Geometry") or {}
+            if o.get("_Type_") == "SGeometryNodeParams" and not (o.get("Tags") or "").strip() \
+                    and (geo.get("Geometry") or {}).get("path"):
+                found.append((geo.get("Material") or {}).get("path") or "")
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(record)
+    return found[0].replace("\\", "/").lower() if found else ""
+
+
+def _stock_swap(record: dict, swaps: dict) -> str:
+    """The tag of the paint the ship comes with, when it is one of these: the 300i's model
+    names the 315p's material, and only its default paint item makes it white."""
+    item = shipmaterials.worn_paint(record).lower()
+    return next((t for t in swaps if item and item in (t.lower(), "paint_" + t.lower())), "")
+
+
 def _pretty(tag: str) -> str:
     """'Paint_Stingray_Black_Black_Orange' -> 'Black Black Orange' (when no item name)."""
     parts = tag.split("_")[2:] or tag.split("_")[1:]
@@ -135,11 +177,23 @@ def ship_paints(install: Install, settings: dict, asset: dict, log=print) -> lis
     if rec is None:
         return []
     default, paints = _palettes_in(rec)
-    if not paints:
+    swaps = _swaps_in(rec)
+    if not paints and not swaps:
         return []
     ensure_palettes(install, settings, log)
     con = catalog.connect(install)
     out = [{"id": DEFAULT, "name": "Default"}]
+    if swaps:
+        items = shipmaterials.paint_items(install, _records(install))
+        stock = _stock_swap(rec, swaps)
+        fits = (items.get(stock.lower()) or {}).get("fits") or set() if stock else set()
+        for tag, (_, pal) in sorted(swaps.items()):
+            item = items.get(tag.lower()) or {}
+            if tag == stock or tag in paints or pal and not (_records(install) / pal).is_file():
+                continue
+            if item and not fits <= item["fits"]:
+                continue    # another version's paint: the 300i's record lists the 350r's too
+            out.append({"id": tag, "name": item.get("name") or _pretty(tag)})
     for tag in sorted(paints):
         if not (_records(install) / paints[tag]).is_file():
             continue
@@ -256,6 +310,12 @@ def _texture(sm: dict | None, role: str, slot: str) -> str | None:
         if t.get("role") == role and t.get("slot") == slot and t.get("export_path"):
             return t["export_path"]
     return None
+
+
+def _source(sm: dict | None, slot: str = "TexSlot1") -> str:
+    """The game's file for one of a submaterial's textures, lower case."""
+    return next((str(t.get("source_path") or "").replace("\\", "/").lower().removeprefix("data/")
+                 for t in (sm or {}).get("texture_slots") or [] if t.get("slot") == slot), "")
 
 
 def _param(sm: dict, name: str, default: float) -> float:
@@ -608,12 +668,13 @@ def mounted_items(doc: dict) -> set[str]:
             for c in nd.get("children", [])} - {""}
 
 
-def own_paint_items(install: Install, doc: dict, paint: str) -> set[str]:
+def own_paint_items(install: Install, doc: dict, paint: str, swap: bool = False) -> set[str]:
     """The mounted items that skip the hull's livery: everything but the doors (hull
     panels that open: the Idris's hangar doors carry the camo and the shark's mouth),
     and any door whose own record has a geometry entry for this paint. In the game the
     Sharktooth's railgun, torpedo rack and turrets wear their own material in its
-    colors."""
+    colors. With a paint that swaps the material (swap) it's the other way around: an item
+    that lists the paint wears it like the hull."""
     tag = re.compile(r'"Tags"\s*:\s*"(?:[^"]*\s)?' + re.escape(paint) + r'(?:\s[^"]*)?"')
     found = set()
     con = catalog.connect(install)
@@ -621,20 +682,22 @@ def own_paint_items(install: Install, doc: dict, paint: str) -> set[str]:
         for name in mounted_items(doc):
             row = con.execute("SELECT record_path FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1", (name,)).fetchone()
             rel = (row[0] if row else "") or ""
-            if "/doors/" not in rel.replace("\\", "/").lower() and not name.lower().startswith("door_"):
+            door = "/doors/" in rel.replace("\\", "/").lower() or name.lower().startswith("door_")
+            if not door and not swap:
                 found.add(name)
                 continue
             try:
-                if tag.search((_records(install) / rel).read_text(encoding="utf-8")):
-                    found.add(name)
+                listed = bool(rel) and bool(tag.search((_records(install) / rel).read_text(encoding="utf-8")))
             except OSError:
-                pass
+                listed = False
+            if (not door and not listed) if swap else listed:
+                found.add(name)
     finally:
         con.close()
     return found
 
 
-def _split_mounted_materials(doc: dict, prefix: str, items: set[str]) -> set[int]:
+def _split_mounted_materials(doc: dict, prefix: str | tuple[str, ...], items: set[str]) -> set[int]:
     """Give the parts of the named mounted items that use the hull's materials their own
     copies of them, so the hull's livery can skip them. Returns the copies' indices."""
     nodes, meshes, mats = doc.get("nodes", []), doc.get("meshes", []), doc.get("materials", [])
@@ -1026,32 +1089,307 @@ def _drop_material(doc: dict, gone: set[int]) -> None:
                 node.pop(k, None)
 
 
+def _shown(sm: dict) -> str | None:
+    """The package's copy of the texture a panel in an older shader shows."""
+    want = sm["look"]["texture"]
+    return next((t.get("export_path") for t in sm["texture_slots"] if want and t.get("source_path") == want), None)
+
+
+def _average(root: Path | None, rel: str | None) -> list[float]:
+    """An image's average color, linear; white without one."""
+    import numpy as np
+    from PIL import Image
+    if root is None or not rel:
+        return [1.0, 1.0, 1.0]
+    try:
+        with Image.open(root / rel) as img:
+            img.thumbnail((256, 256))
+            a = np.asarray(img.convert("RGB"), float) / 255.0
+    except (OSError, ValueError):
+        return [1.0, 1.0, 1.0]
+    lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+    return [float(v) for v in lin.reshape(-1, 3).mean(axis=0)]
+
+
+def _old_shader_look(doc: dict, bin_: bytes, m: dict, b: dict | None, sm: dict, root: Path | None) -> bytes:
+    """Give a material the look of a paint's panel or decal in one of the older shaders
+    (see shipmaterials._look)."""
+    pbr, look = m["pbrMetallicRoughness"], sm["look"]
+    cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
+    alpha = cur[3] if len(cur) > 3 else 1.0
+    if look["decal"]:
+        if not look["texture"]:     # a decal with no image is one this paint does without
+            pbr["baseColorFactor"] = [*look["color"], 0.0]
+            pbr.pop("baseColorTexture", None)
+            m["alphaMode"] = "BLEND"
+            return bin_
+        tex = _texture(sm, "base_color", "TexSlot1")
+        if tex and tex != _texture(b, "base_color", "TexSlot1") and root is not None and (root / tex).is_file():
+            bin_, ti = _add_texture(doc, bin_, (root / tex).read_bytes())
+            pbr["baseColorTexture"] = {"index": ti, "texCoord": 0}
+        pbr["baseColorFactor"] = [*look["color"], alpha or 1.0]
+        return bin_
+    was = str((m.get("extras") or {}).get("diffuse_tex") or "").replace("\\", "/").lower()
+    color = look["color"]
+    if "baseColorTexture" not in pbr or look["texture"].lower() != was:
+        # no image of its own to show: the panel gets the image's average color instead
+        seen = _average(root, _shown(sm))
+        # (a print's model has no images at all: there a light gray one, the 300 series'
+        # panel relief, is no color of its own, and with it a white ship would print gray)
+        if "baseColorTexture" in pbr or min(seen) < LIGHT_RELIEF or max(seen) - min(seen) > 0.25 * max(seen):
+            color = [c * t for c, t in zip(color, seen)]
+        pbr.pop("baseColorTexture", None)
+    pbr["baseColorFactor"], pbr["metallicFactor"] = [*color, alpha], 0.0
+    pbr.pop("metallicRoughnessTexture", None)
+    return bin_
+
+
+def _coat_cover(coats: list[dict], mask: Path | None):
+    """How much each coat of a masked panel covers, as an image per coat (h, w, coats), or
+    None without a mask. EdgeBlur says how soft the mask's edges are: at 0 the PTV's faint
+    gray lettering is a clean cut, at 1 the mask counts as it is."""
+    import numpy as np
+    from PIL import Image
+    try:
+        with Image.open(mask) as img:
+            chans = img.convert("RGBA").split()     # apart: together, alpha would weigh the colors
+    except (OSError, ValueError, AttributeError):
+        return None
+    size = tuple(min(2048, v) for v in chans[0].size)
+    out = []
+    for c in coats:
+        a = np.asarray(chans[c["channel"]].resize(size, Image.BOX), np.float32) / 255.0
+        out.append(np.clip((a - 0.5 - c["edge"]) / max(c["blur"], 0.02) + 0.5, 0.0, 1.0))
+    return np.stack(out, axis=2)
+
+
+def _grown(marked):
+    """(the marked part of a mask and MASK_MARGIN around it, for every pixel the place its
+    color comes from). The paint past the edge, and on it, where it is half bare already,
+    takes its color from a little inside; it reaches a bit past the margin, as the cut faces
+    do. Marks too thin to have an inside keep their own."""
+    import numpy as np
+    from scipy import ndimage
+    own = tuple(np.indices(marked.shape))
+    core = ndimage.binary_erosion(marked, iterations=2, border_value=1)
+    if not core.any():
+        return marked, own
+    n = max(marked.shape)
+    off = ndimage.distance_transform_edt(~marked)
+    deep, near = ndimage.distance_transform_edt(~core, return_indices=True)
+    take = (off <= (MASK_MARGIN + 0.002) * n) & (deep <= 2 * MASK_MARGIN * n)
+    return off <= MASK_MARGIN * n, tuple(np.where(take, a, b) for a, b in zip(near, own))
+
+
+def _on_mask(marked, uv):
+    """Which of these uv points (..., 2) the mask marks."""
+    import numpy as np
+    h, w = marked.shape
+    at = uv % 1.0
+    return marked[np.minimum((at[..., 1] * h).astype(int), h - 1), np.minimum((at[..., 0] * w).astype(int), w - 1)]
+
+
+def _face_points(n: int):
+    """An even grid of points on a triangle, as weights of its corners."""
+    import numpy as np
+    return np.asarray([(n - a - b, a, b) for a in range(n + 1) for b in range(n + 1 - a)], float) / n
+
+
+def _painted_faces(doc: dict, bin_: bytes, prim: dict, marked):
+    """(the primitive's triangles, which of them the mask paints, which it paints in part),
+    on the second uv set."""
+    import numpy as np
+    uv = np.asarray(models._accessor(doc, bin_, prim["attributes"]["TEXCOORD_1"]), float)
+    idx = np.asarray(models._accessor(doc, bin_, prim["indices"])).ravel() if "indices" in prim else np.arange(len(uv))
+    tris = idx[:len(idx) // 3 * 3].reshape(-1, 3).astype(np.uint32)
+    at = uv[tris]
+    placed = np.ptp(at, axis=1).max(axis=1) > 0     # a face with no uvs of its own isn't on the mask
+    share = _on_mask(marked, np.einsum("pc,fcd->fpd", _face_points(12), at)).mean(axis=1)
+    return tris, placed & _on_mask(marked, at.mean(axis=1)), placed & (share > 0.02) & (share < 0.98)
+
+
+def _cut_on_mask(uv, marked, depth: int = 5):
+    """Cut faces (n, 3, 2: their uvs) along the mask's edges by halving the pieces an edge
+    still runs through. Returns (face each piece is from, its corners as weights of that
+    face's, whether the mask paints it)."""
+    import numpy as np
+    halves = np.asarray([[[1, 0, 0], [.5, .5, 0], [.5, 0, .5]], [[.5, .5, 0], [0, 1, 0], [0, .5, .5]],
+                         [[.5, 0, .5], [0, .5, .5], [0, 0, 1]], [[.5, .5, 0], [0, .5, .5], [.5, 0, .5]]])
+    face, cor = np.arange(len(uv)), np.tile(np.eye(3), (len(uv), 1, 1))
+    done = []
+    for level in range(depth + 1):
+        at = np.einsum("fkc,fcd->fkd", cor, uv[face])
+        hit = _on_mask(marked, np.einsum("pc,fcd->fpd", _face_points(6), at))
+        whole = hit.all(axis=1) | ~hit.any(axis=1) if level < depth else np.ones(len(face), bool)
+        done.append((face[whole], cor[whole], _on_mask(marked, at.mean(axis=1))[whole]))
+        cor = np.einsum("hkc,fcd->fhkd", halves, cor[~whole]).reshape(-1, 3, 3)
+        face = np.repeat(face[~whole], 4)
+    return tuple(np.concatenate(x) for x in zip(*done))
+
+
+def _add_cut_faces(doc: dict, bin_: bytes, prim: dict, tris, marked) -> tuple[bytes, dict | None, dict | None]:
+    """The primitive's faces tris cut along the mask's edges, as two new primitives with
+    their own points: (binary, the painted pieces, the bare ones)."""
+    import numpy as np
+    arrays = {}
+    for key, ai in prim["attributes"].items():
+        a, acc = np.asarray(models._accessor(doc, bin_, ai)), doc["accessors"][ai]
+        arrays[key] = a.astype(float) / (np.iinfo(a.dtype).max if acc.get("normalized") else 1)
+    face, cor, on = _cut_on_mask(arrays["TEXCOORD_1"][tris], marked)
+    out: list[dict | None] = []
+    for pick in (on, ~on):
+        if not pick.any():
+            out.append(None)
+            continue
+        old, w = tris[face[pick]], cor[pick]
+        # one point per place on a face, shared by the pieces around it
+        key = np.column_stack([np.repeat(face[pick], 3), (w.reshape(-1, 3) * 4096).round().astype(int)])
+        _, first, back = np.unique(key, axis=0, return_index=True, return_inverse=True)
+        attrs = {}
+        for name, a in arrays.items():
+            v = np.einsum("fkc,fcd->fkd", w, a[old]).reshape(-1, a.shape[1])[first]
+            if name in ("NORMAL", "TANGENT"):
+                v[:, :3] /= np.maximum(np.linalg.norm(v[:, :3], axis=1, keepdims=True), 1e-9)
+            bin_, attrs[name] = _add_array(doc, bin_, v.astype(np.float32), name == "POSITION")
+        bin_, ia = _add_array(doc, bin_, back.reshape(-1, 1).astype(np.uint32), False, indices=True)
+        out.append({**prim, "attributes": attrs, "indices": ia})
+    return bin_, out[0], out[1]
+
+
+def _bare_tone(doc: dict, bin_: bytes, mesh: dict, prims: list[dict], picture: Path | None) -> None:
+    """Measure again what color a mesh's faces show that a masked paint leaves bare: the one
+    noted for prints (models.add_texture_tones) counts the panels under the paint as well."""
+    import numpy as np
+    from PIL import Image
+    tones = ((doc["materials"][prims[0]["material"]].get("extras") or {}).get(models.TONE)) if prims else None
+    if not isinstance(tones, dict) or picture is None:
+        return
+    try:
+        with Image.open(picture) as img:
+            img = np.asarray(img.convert("RGB"), float) / 255.0
+    except (OSError, ValueError):
+        return
+    colors, areas = [], []
+    for p in prims:
+        at = p["attributes"]
+        if "TEXCOORD_0" not in at or "indices" not in p:
+            continue
+        idx = np.asarray(models._accessor(doc, bin_, p["indices"])).ravel().reshape(-1, 3)
+        pos = np.asarray(models._accessor(doc, bin_, at["POSITION"]), float)[idx]
+        uv = np.einsum("pc,fcd->fpd", _face_points(4), np.asarray(models._accessor(doc, bin_, at["TEXCOORD_0"]), float)[idx]) % 1.0
+        h, w = img.shape[:2]
+        c = img[np.minimum((uv[..., 1] * h).astype(int), h - 1), np.minimum((uv[..., 0] * w).astype(int), w - 1)]
+        colors.append(np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).mean(axis=1))
+        areas.append(np.linalg.norm(np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0]), axis=1))
+    if colors and sum(a.sum() for a in areas) > 0:
+        tones[mesh.get("name") or ""] = [float(v) for v in np.average(np.concatenate(colors), axis=0, weights=np.concatenate(areas))]
+
+
+def _coat_panels(doc: dict, bin_: bytes, panels: list[tuple[int, dict]], root: Path | None,
+                 worn: dict[int, int]) -> tuple[bytes, int]:
+    """Lay masked paint (index, submaterial) on the faces its mask marks, by the second uv
+    set. The same material's other faces (the PTV's bumper, seats and frame) stay bare. A
+    shiny coat is still its own color: the PTV's gunmetal is black under its shine."""
+    import numpy as np
+    done = 0
+    mats = doc["materials"]
+    for mi, sm in panels:
+        look, coat = sm["look"], len(mats)
+        coats = look["coats"]
+        cover = _coat_cover(coats, root / look["mask"] if root is not None and look.get("mask") else None)
+        # (the mask's alpha is wear, all over the panels)
+        solid = [i for i, c in enumerate(coats) if c["channel"] < 3 and c["opacity"] > 0]
+        marked = (cover[..., solid] > 0.5).any(axis=2) if cover is not None and solid else None
+        if marked is not None:
+            marked, nearest = _grown(marked)
+        picture = _shown(sm)
+        picture = root / picture if root is not None and picture else None
+        used = False
+        for mesh in doc.get("meshes", []):
+            for p in list(mesh.get("primitives", [])):
+                if p.get("material") != mi or "TEXCOORD_1" not in (p.get("attributes") or {}):
+                    continue
+                if marked is None:
+                    p["material"], used = coat, True
+                    continue
+                tris, on, part = _painted_faces(doc, bin_, p, marked)
+                if p.get("targets") or any(k.startswith(("JOINTS", "WEIGHTS")) for k in p["attributes"]):
+                    part[:] = False     # moving points stay as they are
+                if not (on | part).any():
+                    continue
+                made = []
+                for mat, t in ((mi, tris[~on & ~part]), (coat, tris[on & ~part])):
+                    if len(t):
+                        bin_, ia = _add_array(doc, bin_, t.reshape(-1, 1), False, indices=True)
+                        made.append({**p, "attributes": dict(p["attributes"]), "indices": ia, "material": mat})
+                if part.any():
+                    # big faces the mask's edge runs through: the PTV's rear deck
+                    bin_, painted, bare = _add_cut_faces(doc, bin_, p, tris[part], marked)
+                    made += [{**q, "material": k} for q, k in ((painted, coat), (bare, mi)) if q]
+                used = used or any(q["material"] == coat for q in made)
+                _bare_tone(doc, bin_, mesh, [q for q in made if q["material"] == mi], picture)
+                at = mesh["primitives"].index(p)
+                mesh["primitives"][at:at + 1] = made
+        if not used:
+            continue
+        m = json.loads(json.dumps(mats[mi]))
+        m["name"] = f"{m.get('name') or ''}_coat"
+        m.setdefault("extras", {})["paint"] = True      # the print tells paint by it
+        m["extras"].pop(models.TONE, None)
+        pbr = m["pbrMetallicRoughness"]
+        pbr.pop("metallicRoughnessTexture", None)
+        under = [c * t for c, t in zip(look["color"], _average(root, _shown(sm)))]
+        main = coats[0]
+        if cover is None:
+            pbr.pop("baseColorTexture", None)
+            pbr["baseColorFactor"] = [*(u + (v - u) * main["opacity"] for u, v in zip(under, main["color"])), 1.0]
+        else:
+            col = np.ones(cover.shape[:2] + (3,), np.float32) * np.asarray(under, np.float32)
+            for i, c in enumerate(coats):
+                k = cover[..., i:i + 1] * c["opacity"]
+                col = col * (1 - k) + np.asarray(c["color"], np.float32) * k
+            if marked is not None:
+                col = col[nearest]      # over the edge the paint goes on as it was
+            main = max(zip(cover.reshape(-1, len(coats)).mean(axis=0), coats), key=lambda x: float(x[0]) * x[1]["opacity"])[1]
+            bin_, ti = _add_texture(doc, bin_, _pattern_png(col, 1.0))
+            pbr["baseColorTexture"], pbr["baseColorFactor"] = {"index": ti, "texCoord": 1}, [1.0] * 4
+            worn[coat] = 1
+        pbr["metallicFactor"], pbr["roughnessFactor"] = 0.0, max(0.2, 1.0 - main["gloss"] / 255.0)
+        mats.append(m)
+        done += 1
+    return bin_, done
+
+
 def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Path | None = None,
             own_paint: set[str] | None = None, stock: bool | None = None,
-            standard: bool = False, mounts: bool = False) -> tuple[bytes, int]:
+            standard: bool = False, mounts: bool = False, also: tuple[str, ...] = ()) -> tuple[bytes, int]:
     """Paint a glTF document: hull materials follow the livery's material (its palette
     routing, stencil and textures) when sources are known; other paintable materials
     (gear, attachments in the ship's palette) swap the default colors for the paint's.
     old holds the colors the export gave the ship, stock says this is its default paint
     (taken from old being new when not given), standard that the livery is the hull's
     standard material taking the place of a special edition's skin, mounts that only the
-    parts in this material are meant. Returns (binary, materials changed)."""
+    parts in this material are meant, also the other material files whose parts wear the
+    livery (the 300i's doors have the 300i's own, its hull the 315p's). Returns (binary,
+    materials changed)."""
     if stock is None:
         stock = old is new
     stem, base, liv = sources if sources else (None, {}, None)
     prefix = f"{stem.lower()}_mtl_" if stem else None
+    prefixes = (prefix, *(f"{s.lower()}_mtl_" for s in also)) if prefix else ()
     changed = 0
     gone: set[int] = set()       # decals only a special edition's skin has
     neutral: dict = {}   # texture index -> its neutral copy
     dark: dict = {}      # color map -> whether it is dark by itself
     drawn: dict[bytes, int] = {}   # stencil image -> its texture index
     worn: dict[int, int] = {}      # material wearing a pattern -> its uv set
-    mounted = _split_mounted_materials(doc, prefix, own_paint or set()) if prefix and liv is not None else set()
+    coated: list[tuple[int, dict]] = []     # panels painted through a mask
+    mounted = _split_mounted_materials(doc, prefixes, own_paint or set()) if prefix and liv is not None else set()
     for mi, m in enumerate(doc.get("materials", [])):
         ex = m.get("extras") or {}
         pbr = m.setdefault("pbrMetallicRoughness", {})
         sub = ex.get("source_name")
-        hull = bool(prefix) and (m.get("name") or "").lower().startswith(prefix) \
+        hull = bool(prefix) and (m.get("name") or "").lower().startswith(prefixes) \
             and (sub in base or (liv is not None and sub in liv))
         if not hull and mounts:
             continue
@@ -1065,6 +1403,8 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 _set_paint(pbr, new[ch], new["spec"][ch])
                 changed += 1
             continue
+        if mi in mounted and not (m.get("name") or "").lower().startswith(prefix):
+            continue
         b = base.get(sub)
         # parts mounted on hardpoints whose own record names this paint (the Idris's
         # railgun and torpedo rack) take its colors on their plain material, as the game
@@ -1072,6 +1412,17 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         sm = liv.get(sub) if liv is not None and mi not in mounted else b
         borrowed = not stock and (liv is None or mi in mounted)
         if sm is None:
+            continue
+        look = sm.get("look")
+        if look and look.get("coats"):
+            coated.append((mi, sm))
+            continue
+        if look:
+            if sm.get("shader_family") == (b or {}).get("shader_family") and not look.get("blend") and _diffuse(sm) == _diffuse(b) \
+                    and _source(sm) == _source(b):
+                continue    # lamps, damage and seams: the paint leaves them alone
+            bin_ = _old_shader_look(doc, bin_, m, b, sm, root)
+            changed += 1
             continue
         ch = _channel(sm)
         touched = False
@@ -1198,6 +1549,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         if not exts:
             m.pop("extensions", None)
         changed += touched
+    if coated:
+        bin_, n = _coat_panels(doc, bin_, coated, root, worn)
+        changed += n
     _name_pattern_uvs(doc, worn)
     if gone:
         _drop_material(doc, gone)
@@ -1211,11 +1565,15 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
     anything else that has paints; the rest, or a failure there, keeps the file itself."""
     rec = _record_json(install, asset)
     default, paints = _palettes_in(rec or {})
+    swaps = _swaps_in(rec or {})
     if not paint or paint == DEFAULT:
-        if not (paints or asset.get("category") in VEHICLES):
+        if not (paints or swaps or asset.get("category") in VEHICLES):
             return glb
         try:
             ensure_palettes(install, settings, log)
+            stock = _stock_swap(rec or {}, swaps)
+            if stock:
+                return _swapped(install, settings, asset, glb, DEFAULT, stock, default, swaps, log)
             if default:
                 pal = old = palette_lin(install, default)
             else:       # the export left the ship white: its material may name its colors
@@ -1226,13 +1584,31 @@ def painted_glb(install: Install, settings: dict, asset: dict, glb: Path, paint:
         except Exception as e:  # noqa: BLE001  the plain export still shows the ship
             log(f"default paint skipped: {e}")
             return glb
-    if paint not in paints:
+    if paint not in paints and paint not in swaps:
         raise ValueError(f"{asset.get('record')} has no paint {paint}")
     ensure_palettes(install, settings, log)
+    if paint not in paints:
+        return _swapped(install, settings, asset, glb, paint, paint, default, swaps, log)
     old, new = palette_lin(install, default) if default else UNPAINTED, palette_lin(install, paints[paint])
     if not old or not new:
         raise ValueError(f"couldn't read the colors of {paint}")
     return _repainted(install, settings, asset, glb, paint, old, new, log)
+
+
+def _swapped(install: Install, settings: dict, asset: dict, glb: Path, paint: str, tag: str, default: str,
+             swaps: dict, log) -> Path:
+    """The model in a paint the record lists as a whole material, a palette or both. paint
+    names the file: the stock look is one of these too on the 300 series."""
+    mtl, rel = swaps[tag]
+    old = palette_lin(install, default) if default else UNPAINTED
+    if not rel and mtl:
+        xml = shipmaterials.file_text(install, settings, mtl, log)
+        named = _rel(shipmaterials.default_palette(xml)) if xml else ""
+        rel = re.sub(r"(\.(json|xml))?$", ".json", named, count=1) if named else ""
+    new = palette_lin(install, rel) if rel else palette_lin(install, default) if default else NO_PALETTE
+    if not old or not new:
+        raise ValueError(f"couldn't read the colors of {tag}")
+    return _repainted(install, settings, asset, glb, paint, old, new, log, tag, swaps)
 
 
 def _paint_geometry(record: dict, paint: str) -> str:
@@ -1402,19 +1778,43 @@ def sharpen_stencils(install: Install, settings: dict, root: Path, sources, log=
     return done
 
 
-def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: str, old: dict, new: dict, log) -> Path:
+def _mark_paint(install: Install, settings: dict, doc: dict, stems: tuple[str, ...], files: list[str], log) -> None:
+    """Note on the hull's materials which ones take the paint, for the print: panels in the
+    older shaders have no palette entry to tell by."""
+    texts = [t for t in (shipmaterials.file_text(install, settings, f, log) for f in dict.fromkeys(files)) if t]
+    names = shipmaterials.paint_names(texts)
+    prefixes = tuple(f"{s.lower()}_mtl_" for s in stems)
+    for m in doc.get("materials", []):
+        if (m.get("name") or "").lower().startswith(prefixes) and (m.get("extras") or {}).get("source_name") in names:
+            m["extras"]["paint"] = True
+
+
+def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: str, old: dict, new: dict, log,
+              tag: str = "", swaps: dict | None = None) -> Path:
     out = glb.with_name(glb.name[:-4] + f".{models._safe(paint).lower()}.l{LIVERY_VERSION}.glb")
     pkg = paint_package(install, settings, asset, log)
     with models._lock(str(out)):   # the viewer and a print may paint the same file at once
         if out.exists() and out.stat().st_mtime >= glb.stat().st_mtime:
             return out
         sources = livery_sources(pkg, asset["record"], paint) if pkg else None
+        mtl = swaps[tag][0] if swaps else ""
+        also: tuple[str, ...] = ()
+        if mtl:
+            # the package knows nothing of this paint: its material comes from the game file
+            base = _submaterial_list(_hull_sidecar(pkg, asset["record"])) if sources else []
+            liv = shipmaterials.livery(install, settings, pkg.parent.parent, mtl, base, log,
+                                       tuple(f for f, _ in swaps.values() if f and f != mtl)) if base else None
+            if not liv:
+                raise ValueError(f"couldn't read the material of {tag}")
+            sources = (*sources[:2], _match_livery(base, liv))
+            stems = {Path(f).stem.lower(): None for f, _ in swaps.values() if f}
+            also = tuple(s for s in stems if s != sources[0].lower())
         if sources:
             sharpen_stencils(install, settings, pkg.parent.parent, sources, log)
         doc, bin_, version = models._read_glb(glb)
         rec = _record_json(install, asset) or {}
         kept, worn, plain, std = [], [], False, None
-        if sources and _names_material(rec, ""):
+        if sources and not swaps and _names_material(rec, ""):
             # a special edition: the hull model's own material, and what the ship wears
             std = standard_material(install, settings, pkg, asset["record"], log)
             if std:
@@ -1423,9 +1823,11 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
                 and not _takes_paint(worn, kept)
         if plain:
             sources = (*sources[:2], _match_livery(worn, kept))
-        own = own_paint_items(install, doc, paint) if sources and sources[2] is not None and not plain else set()
+        own = own_paint_items(install, doc, tag or paint, bool(mtl)) if sources and sources[2] is not None and not plain else set()
         bin_, n = repaint(doc, bin_, old, new, sources, pkg.parent.parent if pkg else None, own,
-                          stock=paint == DEFAULT, standard=plain)
+                          stock=paint == DEFAULT, standard=plain, also=also)
+        if mtl:
+            _mark_paint(install, settings, doc, (sources[0], *also), [f for f, _ in swaps.values() if f], log)
         if kept and old is UNPAINTED:
             # mounted parts in the hull's own material, on a ship without a palette to color
             # them (the Nova's turret): they wear what the hull wears
