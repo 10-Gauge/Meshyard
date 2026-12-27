@@ -42,7 +42,7 @@ SHEEN_COLOR = 0.07
 # the spec color plain paint has anyway: a colored one is a finish of its own above the
 # first value (the Wolf Wikelo War, 0.08 over black, is black with a hint of bronze), a
 # gray one only gloss up to the second (paints named black go up to 0.13)
-PLAIN_SPEC = (0.065, 0.14)
+PLAIN_SPEC = (0.075, 0.14)
 # between these specs a gray one over black goes from only gloss to showing all of itself
 STEEL_SPEC = (0.131, 0.19)
 # the spec color every plain paint has, stencils too
@@ -635,7 +635,9 @@ def _finish_color(color: list[float], spec: list[float]) -> list[float]:
         out = [s + c * dark for c, s in zip(color, spec)]
     elif hi > 0.0:
         colored = min(1.0, (hi - min(spec)) / (0.4 * hi))
-        plain = PLAIN_SPEC[1] + (PLAIN_SPEC[0] - PLAIN_SPEC[1]) * colored
+        # (a pure color shows sooner than a muted one: the Constellation Emerald's green)
+        low = PLAIN_SPEC[0] - 0.01 * _ramp(_saturation(spec), 0.7, 0.85)
+        plain = PLAIN_SPEC[1] + (low - PLAIN_SPEC[1]) * colored
         share = max(0.0, 1.0 - plain / hi) * dark
         # over black there is nothing else to see: just past plain gloss it is bare steel
         # (the gray hull of the Constellation Mk V Centaurus, 0.18)

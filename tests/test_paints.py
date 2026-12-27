@@ -823,6 +823,8 @@ def test_the_tint_says_what_color_a_shiny_paint_is():
     assert 0.1 < steel < 0.18 and 0.05 < gunmetal < steel    # Constellation Mk V Centaurus, X1 Force
     assert look("000000", "656565") == [0.0] * 3             # paints named black
     assert look("2F2F2F", "3F4A56")[2] > 0.1                 # Hornet Silver Bluesilver's patches
+    emerald = look("000000", "1C4E34")                       # Constellation Emerald: dark green, not black
+    assert emerald[1] > 0.01 > emerald[0]
     orange = look("212121", "532F03")                        # Zeus: black under an orange shine
     assert max(orange) < 0.04
 
