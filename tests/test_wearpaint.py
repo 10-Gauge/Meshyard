@@ -71,6 +71,19 @@ def test_each_triangle_takes_the_layer_the_blend_map_puts_there(tmp_path):
         assert np.allclose(np.array(got[i], float) / 255, c, atol=1 / 255)
 
 
+def test_the_metal_fix_leaves_painted_clothes_alone(tmp_path):
+    glb, doc, bin_ = _doc(tmp_path, JACKET)
+    bin_, _ = wearpaint.paint_doc(doc, bin_, _mask)
+    models._write_glb(glb, doc, bin_, 2)
+
+    def shown():
+        d = models._read_glb(glb)[0]
+        return [d["materials"][p["material"]]["pbrMetallicRoughness"] for me in d["meshes"] for p in me["primitives"]]
+    before = shown()
+    models.fix_metal_color(glb)
+    assert shown() == before
+
+
 def test_a_part_with_no_blend_map_keeps_its_color(tmp_path):
     _, doc, bin_ = _doc(tmp_path, JACKET)
     assert wearpaint.paint_doc(doc, bin_, lambda p: None)[1] == 0
