@@ -30,6 +30,13 @@ LANDING_WINGS = re.compile(r"(reliant|corsair)_wings?_(deploy|retract)")
 # wings in, stands the wingtip fins up and turns its tail boom.
 FLIGHT_WINGS = re.compile(r"krig_s65_wing_retract")
 
+# A clip of single landing gear legs, filed under the ship's animations and not named by any
+# of its actions: the Ironclad's ".../landinggear/drak_ironclad_landing_gear_side_01_extend_a.caf",
+# the Intrepid's ".../crus_intrepid_landinggear_rear_left_deploy.caf".
+LEG_CLIP = re.compile(r"(?i)/[^/]*(landing_?gears?|_lg)_([a-z0-9]+_)*?(deploy|retract|extend)(_[a-z0-9]+)?\.caf$")
+# a part of a landing gear, by its own name or one it hangs from
+GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
+
 args = sys.argv[sys.argv.index("--") + 1:]
 out_path = args[0]
 kind = args[1] if len(args) > 1 else "gear"
@@ -63,6 +70,7 @@ try:
     gear_end = {}       # "fragment:i:clip" -> mode that puts the gear down
     shut_end = {}       # "fragment:i:clip" -> mode that ends its action closed/retracted
     gear_clips = set()  # clips the game uses for the landing gear
+    leg_clips = []      # clips of single legs that no landing gear action names
     item_root = {}      # a mounted item's own clip -> the name of that item's root part
     try:
         with open(os.path.join(os.path.dirname(bpy.data.filepath), "scene.json"), encoding="utf-8") as f:
@@ -83,6 +91,8 @@ try:
             if a.get("name") and a["name"] not in names and not frags and \
                     re.search(r"(?i)landing_?gear/.*landing_?gear_(deploy|retract)\.caf$", a["name"]):
                 names.append(a["name"])
+            elif a.get("name") and a["name"] not in names and not frags and LEG_CLIP.search(a["name"]):
+                leg_clips.append(a["name"])
             if not a.get("name") or "landinggear" not in kinds:
                 continue
             gear_clips.add(a["name"])
@@ -298,6 +308,47 @@ try:
 
     gear_parts: set = set()
 
+    def is_leg(o):
+        while o is not None:
+            if GEAR_PART.search(o.name) and "door" not in o.name.lower():
+                return True
+            o = o.parent
+        return False
+
+    legs = [o for o in objs if o.type == "MESH" and is_leg(o)]
+
+    def leg_moves(clips):
+        """How far these clips raise each landing gear leg mesh they move (meters, down is
+        negative): the biggest move any one clip makes."""
+        def lowest():
+            return {o.name: min((o.matrix_world @ Vector(c)).z for c in o.bound_box) for o in legs}
+        reset()
+        bpy.context.view_layer.update()
+        rest, moves = lowest(), {}
+        for n, mode in clips:
+            reset()
+            try:
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                moved = moved_now()
+                for k, z in lowest().items():
+                    if k in moved and abs(z - rest[k]) >= abs(moves.get(k, 0.0)):
+                        moves[k] = z - rest[k]
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+            except Exception:
+                pass
+        reset()
+        return moves
+
+    if kind in ("gear", "landed") and leg_clips:
+        # The landing gear action can play a clip that leaves the legs alone (the Ironclad's
+        # only lifts a dummy, the Intrepid has none): each leg then has clips of its own.
+        named = gear_plan(True) + gear_plan(False)
+        if not leg_moves(named):
+            ground_clips = [(n, mode) for n, mode in gear_plan(False) if "door" not in n.lower()]
+            names += leg_clips
+            if kind == "gear":
+                plan = gear_plan(True)
+
     def gear_hangs_below():
         """In the export, does the gear reach below the rest of the ship? Then the export
         has its gear down, whatever the clips say (the F7C-R Mk II plays the F7A's gear
@@ -339,6 +390,16 @@ try:
                                  or (up == 0 and down > 0 and down_drop > 0.3)):
             plan += gear_plan(False)
             result["gear_down"] = True
+            # The down end can move much more than the up end and still start from legs that
+            # are out: the Clipper and Talon fold their wings as they land. Raising the gear
+            # lifts such legs well clear, and on a ship really exported gear up it doesn't.
+            lifts = leg_moves(gear_plan(True))
+            result["legs_lift"] = len(lifts) * 4 >= len(legs) > 0 and sum(lifts.values()) > 0.1 * len(lifts)
+            result["leg_check"] = [len(legs), len(lifts), round(sum(lifts.values()), 1)]
+        else:
+            # The legs are down already, but the action still shapes the ship for the
+            # ground: the Apollo folds its belly fins and antennas.
+            plan += ground_clips
 
     # Clips overlap (a retract, and extend fragments that also carry the doors), and
     # applying one after another lets a later clip undo an earlier one. Try each alone,

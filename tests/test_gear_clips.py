@@ -1,0 +1,156 @@
+"""Which clips blender/gear_pose.py plays for the landing gear, against a stand-in Blender."""
+
+import json
+import runpy
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "scsandbox" / "blender" / "gear_pose.py"
+
+
+class Vec(tuple):
+    x, y, z = (property(lambda self, i=i: self[i]) for i in range(3))
+
+
+class Mat:
+    """A move without rotation, with what the script reads from a Blender matrix."""
+
+    def __init__(self, xyz):
+        self.translation = Vec(xyz)
+
+    def copy(self):
+        return Mat(self.translation)
+
+    def __getitem__(self, r):
+        return [float(r == c) for c in range(3)] + [self.translation[r]] if r < 3 else [0.0, 0.0, 0.0, 1.0]
+
+    def __matmul__(self, v):
+        return Vec(a + b for a, b in zip(self.translation, v))
+
+
+class Obj(dict):
+    def __init__(self, name, z, half, parent=None, kind="MESH"):
+        super().__init__()
+        self.name, self.parent, self.type, self.rest = name, parent, kind, z
+        self.matrix_world = Mat((0, 0, z))
+        self.bound_box = [(0, 0, -half), (0, 0, half)]
+
+
+def run(tmp_path, monkeypatch, kind, objects, clips, listed):
+    """clips: {name: ({object: z at the first frame}, {object: z at the last frame})}"""
+    root = Obj("package", 0, 0, kind="EMPTY")
+    root["starbreaker_package_root"] = True
+    objects = [root, *objects]
+    by_name = {o.name: o for o in objects}
+
+    def restore(_root):
+        for o in objects:
+            o.matrix_world = Mat((0, 0, o.rest))
+
+    restore(root)
+
+    def play(_context, _root, name, mode):
+        if mode != "none":
+            for n, z in clips[name.split(":")[-1]][mode == "snap_last"].items():
+                by_name[n].matrix_world = Mat((0, 0, z))
+
+    names = []
+    for a in listed:
+        names += [f"fragment:{i}:{a['name']}" for i in range(len(a["fragments"]))]
+    ops = types.SimpleNamespace(_load_package_from_root=lambda r: None, available_package_animation_names=lambda p: names,
+                                apply_animation_mode_to_package_root=play, _restore_bind_pose=restore)
+    (tmp_path / "scene.json").write_text(json.dumps({"root_entity": {"animations": listed + [
+        {"name": n} for n in clips if n.endswith(".caf")]}}))
+
+    class Objects(list):
+        def __getitem__(self, k):
+            return by_name[k] if isinstance(k, str) else list.__getitem__(self, k)
+
+    bpy = types.SimpleNamespace(data=types.SimpleNamespace(objects=Objects(objects), filepath=str(tmp_path / "scene.blend")),
+                                context=types.SimpleNamespace(view_layer=types.SimpleNamespace(update=lambda: None)))
+    monkeypatch.setitem(sys.modules, "bpy", bpy)
+    monkeypatch.setitem(sys.modules, "addon_utils", types.SimpleNamespace(enable=lambda *a, **k: None))
+    monkeypatch.setitem(sys.modules, "mathutils", types.SimpleNamespace(Vector=Vec))
+    monkeypatch.setitem(sys.modules, "starbreaker_addon", types.ModuleType("starbreaker_addon"))
+    monkeypatch.setitem(sys.modules, "starbreaker_addon.runtime", types.SimpleNamespace(package_ops=ops))
+    out = tmp_path / f"{kind}.json"
+    monkeypatch.setattr(sys, "argv", ["blender", "--", str(out), kind])
+    runpy.run_path(str(SCRIPT))
+    result = json.loads(out.read_text())
+    assert result["error"] is None
+    return result
+
+
+def action(name, *tags):
+    return {"name": name, "fragments": [{"fragment": "Landing_Gear", "frag_tags": [t]} for t in tags]}
+
+
+def ship(leg_z):
+    hull = Obj("body", 0, 5)
+    dummy = Obj("body_5_landing_gear_fake_anim", 0, 0, hull, "EMPTY")
+    door = Obj("anim_landing_gear_door_front", -5, 0.1, hull)
+    fin = Obj("belly_fin", -5, 1, hull)
+    legs = [Obj(f"leg_{i}", leg_z, 1, Obj(f"landing_gear_side_{i}", 0, 0, hull, "EMPTY")) for i in range(30)]
+    return [hull, dummy, door, fin, *legs, *(leg.parent for leg in legs)], [leg.name for leg in legs]
+
+
+@pytest.mark.parametrize("folder", ["landinggear/ship_landing_gear_side_01_extend_a.caf", "ship_landinggear_rear_left_deploy.caf"])
+def test_legs_with_their_own_clips_fold_up(tmp_path, monkeypatch, folder):
+    # exported gear down; the ship's action moves a door and a fin, not the legs
+    objects, legs = ship(leg_z=-6)
+    clip = "animations/ships/" + folder
+    clips = {"landing_gear_deploy": ({}, {"belly_fin": -4, "anim_landing_gear_door_front": -5.5}),
+             clip: ({n: -2 for n in legs}, {})}
+    listed = [action("landing_gear_deploy", "Deploy")]
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, listed)
+    assert set(legs) <= set(up["objects"])
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
+    assert not landed.get("gear_down")
+    assert "belly_fin" in landed["objects"] and not set(legs) & set(landed["objects"])
+
+
+def test_ship_exported_gear_up_lands_on_its_legs_own_clips(tmp_path, monkeypatch):
+    # the Ironclad: its action only lifts a dummy, so the app said it had no gear animation
+    objects, legs = ship(leg_z=-2)
+    clips = {"landing_gear_deploy": ({}, {"body_5_landing_gear_fake_anim": 2.8}),
+             "animations/ships/landinggear/ship_landing_gear_side_01_extend.caf": ({}, {n: -6 for n in legs})}
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_deploy", "Deploy")])
+    assert landed["gear_down"] is True
+    assert set(legs) <= set(landed["objects"])
+
+
+def test_leg_clips_are_left_alone_when_the_action_moves_the_legs(tmp_path, monkeypatch):
+    objects, legs = ship(leg_z=-6)
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {}),
+             "animations/ships/ship_landinggear_rear_left_deploy.caf": ({"belly_fin": 9}, {})}
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, [action("landing_gear_deploy", "Deploy")])
+    assert set(up["objects"]) == set(legs)
+
+
+def test_ship_that_folds_as_it_lands_still_raises_legs_that_are_out(tmp_path, monkeypatch):
+    # the Clipper and Talon: landing moves the wings too, far more parts than the legs, which
+    # read as "exported gear up" and left the gear down whatever the switch said
+    objects, legs = ship(leg_z=-6)
+    wings = [Obj(f"wing_{i}", 3, 1) for i in range(200)]
+    clips = {"landing_gear_retract": ({}, {n: -3 for n in legs}),
+             "landing_gear_deploy": ({}, {w.name: 1 for w in wings} | {n: -6.2 for n in legs})}
+    listed = [action("landing_gear_deploy", "Deploy"), action("landing_gear_retract", "Retract")]
+    landed = run(tmp_path, monkeypatch, "landed", objects + wings, clips, listed)
+    assert landed["gear_down"] and landed["legs_lift"]
+    # exported gear up: raising the gear again moves nothing
+    objects, legs = ship(leg_z=-3)
+    clips["landing_gear_deploy"] = ({}, {w.name: 1 for w in wings} | {n: -6 for n in legs})
+    landed = run(tmp_path, monkeypatch, "landed", objects + wings, clips, listed)
+    assert landed["gear_down"] and not landed["legs_lift"]
+
+
+def test_exported_gear_up_needs_legs_that_are_in(tmp_path, monkeypatch):
+    from scsandbox import gear
+    monkeypatch.setattr(gear, "_pose_path", lambda inst, asset, kind="gear": tmp_path / f"{kind}.json")
+    for lift, up in ((False, True), (True, False)):
+        (tmp_path / "landed.json").write_text(json.dumps(
+            {"version": gear.POSE_VERSION, "blender": {"objects": {"a": {}}, "gear_down": True, "legs_lift": lift}}))
+        assert gear.exported_gear_up(None, {}) is up

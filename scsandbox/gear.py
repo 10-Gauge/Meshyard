@@ -34,7 +34,7 @@ import numpy as np
 from . import blendertools, models, tools
 from .installs import Install
 
-POSE_VERSION = 24
+POSE_VERSION = 25
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -465,12 +465,14 @@ def has_shape(install: Install, asset: dict, kind: str) -> bool:
 
 
 def exported_gear_up(install: Install, asset: dict) -> bool:
-    """Whether the ship's export has its gear up (its landed shape puts the gear down)."""
+    """Whether the ship's export has its gear up: its landed shape puts the gear down, and
+    raising the gear wouldn't lift the legs any further."""
     try:
         data = json.loads(_pose_path(install, asset, "landed").read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
-    return data.get("version") == POSE_VERSION and bool((data.get("blender") or {}).get("gear_down"))
+    b = data.get("blender") or {}
+    return data.get("version") == POSE_VERSION and bool(b.get("gear_down")) and not b.get("legs_lift")
 
 
 def landed_unknown(install: Install, asset: dict) -> bool:
