@@ -437,3 +437,50 @@ def test_leg_the_clip_misses_is_hidden_when_its_twin_folds_up(tmp_path):
     gear.apply_pose(glb, out, pose, log=lambda *_: None)
     shown = trimesh.load(out, force="scene").graph.nodes_geometry
     assert left in shown and "ship_right_wing_landinggear.cdf" not in shown
+
+
+def _folding_legs(tmp_path, legs, frame=None):
+    """A ship whose legs all follow the clip; legs: {item name: (x, how far it goes up)}.
+    frame: how low a still part reaches that every leg hangs from."""
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    T = trimesh.transformations.translation_matrix
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    spots = {"Wing_L": [-4, 0, 0], "Wing_R": [4, 0, 0], "Nose": [0, 0, -6], "Tail": [0, 1, 6], "Fin": [0, 2, 5]}
+    for name, p in spots.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=T(p))
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    objects = {}
+    for item, (x, rise) in legs.items():
+        sc.graph.update(frame_to=item, frame_from="Body", matrix=T([x, -2, 0]))
+        top = item
+        if frame is not None:
+            top = f"frame_{item[:-4]}"
+            sc.add_geometry(trimesh.creation.box((0.8, frame, 0.8)), node_name=top, geom_name=top, parent_node_name=item,
+                            transform=T([0, -frame / 2, 0]))
+        foot = trimesh.creation.box((1, 1, 1)).subdivide()
+        sc.add_geometry(foot, node_name=f"foot_{item[:-4]}", geom_name=f"foot_{item}", parent_node_name=top, transform=T([0, -3, 0]))
+        bind = C @ sc.graph.get(f"foot_{item[:-4]}")[0]
+        objects[f"foot_{item[:-4]}"] = {"bind": bind.tolist(), "posed": (T([0, 0, rise]) @ bind).tolist(), "source": ""}
+    glb, out = tmp_path / "ship.glb", tmp_path / "up.glb"
+    sc.export(glb)
+    anchors = {n: (C @ sc.graph.get(n)[0])[:3, 3].tolist() for n in [*spots, *objects]}
+    gear.apply_pose(glb, out, {"blender": {"anchors": anchors, "objects": objects}}, log=lambda *_: None)
+    return set(trimesh.load(out, force="scene").graph.nodes_geometry)
+
+
+def test_leg_folded_lower_than_its_twin_is_hidden_with_it(tmp_path):
+    # the C2, A2 and M2: the rear left leg came out through its shut hatch
+    legs = {"ship_Rear_L_LandingGear.cga": (-3, 1.0), "ship_Rear_R_LandingGear.cga": (3, 1.9)}
+    assert _folding_legs(tmp_path, legs) == {"Body"}
+    legs["ship_Rear_L_LandingGear.cga"] = (-3, 1.8)
+    assert len(_folding_legs(tmp_path, legs)) == 3
+
+
+def test_still_frame_of_a_folding_leg_stays_with_it(tmp_path):
+    # the Cutter's front leg vanished and left an empty bay: its frame doesn't move
+    leg = {"ship_Landinggear_Front.cga": (0, 2.0)}
+    assert len(_folding_legs(tmp_path, leg, frame=1.4)) == 3
+    # a main strut left standing below the folded parts is still hidden
+    leg["ship_Landinggear_Front.cga"] = (0, 3.0)
+    assert _folding_legs(tmp_path, leg, frame=3.0) == {"Body"}

@@ -293,12 +293,12 @@ def _closest(cands: list, dists: list, names: list, wanted: tuple, taken) -> int
 
 
 _SIDES = {"left": "right", "right": "left", "Left": "Right", "Right": "Left",
-          "LEFT": "RIGHT", "RIGHT": "LEFT"}
+          "LEFT": "RIGHT", "RIGHT": "LEFT", "L": "R", "R": "L"}
 
 
 def _mirror_name(name: str) -> str | None:
     """The other side's name for a left or right part, or None for a centered one."""
-    out = re.sub(r"left|right|Left|Right|LEFT|RIGHT", lambda m: _SIDES[m.group(0)], name)
+    out = re.sub(r"left|right|Left|Right|LEFT|RIGHT|(?<=_)[LR](?=_|$)", lambda m: _SIDES[m.group(0)], name)
     return out if out != name else None
 
 
@@ -399,19 +399,57 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             return sum(acc[p["indices"]]["count"] // 3 for p in doc["meshes"][m].get("primitives", [])
                        if isinstance(p.get("indices"), int) and p["indices"] < len(acc))
 
+        up = A[:3, :3] @ np.array([0.0, 0.0, 1.0])
+
+        def bottom(k, at):
+            """How low a part's own mesh reaches when placed at `at` (None without one)."""
+            m, acc, low = nodes[k].get("mesh"), doc.get("accessors", []), None
+            for prim in doc["meshes"][m].get("primitives", []) if m is not None else []:
+                a = acc[prim["attributes"]["POSITION"]]
+                if "min" in a and "max" in a:
+                    z = min(float(up @ (at @ np.array([x, y, z, 1.0]))[:3])
+                            for x in (a["min"][0], a["max"][0]) for y in (a["min"][1], a["max"][1])
+                            for z in (a["min"][2], a["max"][2]))
+                    low = z if low is None else min(low, z)
+            return low
+
+        def leg_parts(item):
+            """Every mesh of the leg: (part, follows the clip, how low it ends up)."""
+            p, out = parent.get(item), []
+            todo = [(item, False, world[p] if p in world else np.eye(4))]
+            while todo:
+                k, follows, base = todo.pop()
+                follows = follows or k in target
+                at = target[k] if k in target else base @ _local(nodes[k])
+                if nodes[k].get("mesh") is not None:
+                    out.append((k, follows, bottom(k, at)))
+                todo += [(c, follows, at) for c in nodes[k].get("children", [])]
+            return out
+
+        def carries_moving(k):
+            todo = list(nodes[k].get("children", []))
+            while todo:
+                c = todo.pop()
+                if c in target:
+                    return True
+                todo += nodes[c].get("children", [])
+            return False
+
         def posable(item):
             # every mesh of the leg follows the clip (the Alpha Wolf's legs are rigid
             # parts): it can be shown folded into its bay instead of hidden
-            total = moved = 0
-            todo = [(item, False)]
-            while todo:
-                k, follows = todo.pop()
-                follows = follows or k in target
-                n = tris(k)
-                total += n
-                moved += n if follows else 0
-                todo += [(c, follows) for c in nodes[k].get("children", [])]
-            return total > 0 and moved >= 0.98 * total
+            parts = leg_parts(item)
+            moved = sum(tris(k) for k, follows, _ in parts if follows)
+            still = sum(tris(k) for k, follows, _ in parts if not follows)
+            if moved and moved >= 0.98 * (moved + still):
+                return True
+            # A frame the folded leg hangs from has no move of its own (the Cutter's front
+            # leg). It mustn't reach below the folded parts, or it's a leg left standing.
+            rest = [(k, low) for k, follows, low in parts if not follows and tris(k)]
+            lows = [low for _, follows, low in parts if follows and low is not None]
+            return moved > still and bool(lows) and all(
+                nodes[k].get("skin") is None and carries_moving(k) and low is not None and low > min(lows) - 0.05
+                for k, low in rest)
 
         boned, hidden_parts = [], set()
         hidden = ({gear_item(k) for k in target} - {None}) if hide_gear else set()
@@ -429,6 +467,17 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
 
         stay = [n.lower() for n in b.get("stay_out") or []]
         hidden = {h for h in hidden if not stays_out(h)}
+        # A folded leg that ends clearly lower than its twin isn't in its bay: the
+        # Starlifter's clip leaves the rear left leg 0.9 m lower, through its shut hatch.
+        # Neither side shows then, like the legs that can't be posed.
+        if hide_gear:
+            lows = {k: min((low for *_, low in leg_parts(k) if low is not None), default=None)
+                    for k in {gear_item(k) for k in target} - {None} - hidden}
+            for k, low in lows.items():
+                twin = _mirror_name(nodes[k].get("name", ""))
+                pair = [t for t in lows if twin and t != k and _key(nodes[t].get("name", "")) == _key(twin)]
+                if any(None not in (low, lows[t]) and lows[t] - low > 0.3 for t in pair):
+                    hidden |= {k, *pair}
         # A leg the clip doesn't reach (the Mk I Hornets' right wing gear is one solid
         # mesh with no bones) goes with its mirror on the other side.
         # The same when the other side folds up instead (the F7C Mk I).

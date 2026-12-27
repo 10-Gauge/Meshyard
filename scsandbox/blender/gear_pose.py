@@ -36,6 +36,8 @@ FLIGHT_WINGS = re.compile(r"krig_s65_wing_retract")
 LEG_CLIP = re.compile(r"(?i)/[^/]*(landing_?gears?|_lg)_([a-z0-9]+_)*?(deploy|retract|extend)(_[a-z0-9]+)?\.caf$")
 # a part of a landing gear, by its own name or one it hangs from
 GEAR_PART = re.compile(r"(?i)landing_?gear|(^|_)lg_")
+# a door or hatch of a landing gear bay (the Starlifter's "Lgear_Hatch_L_03_Geo")
+GEAR_DOOR = re.compile(r"(?i)^(?=.*(door|hatch))(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear))(?!.*(hardpoint_|helper_|anchor))")
 # the ship's own mount for a leg, not a part of it
 GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
@@ -433,17 +435,59 @@ try:
             plan += [c for c in level if c not in plan]
 
     def gear_doors():
-        """The topmost part of each landing gear door."""
-        out = {}
+        """{part: its door} for everything in the landing gear's doors. A door starts at
+        the highest pivot that carries nothing else."""
+        out, other = {}, set()
         for o in objs:
-            chain, top = o, None
-            while chain is not None:
-                if "door" in chain.name.lower() and re.search(r"(?i)landing_?gear|(^|_)lg_", chain.name) \
-                        and not re.search(r"(?i)hardpoint_|helper_|anchor", chain.name):
-                    top = chain
+            chain, door = o, False
+            while chain is not None and not door:
+                door, chain = bool(GEAR_DOOR.search(chain.name)), chain.parent
+            if door:
+                out[o.name] = o
+            elif o.type == "MESH":
+                while o is not None:
+                    other.add(o.name)
+                    o = o.parent
+        tops = {}
+        for o in out.values():
+            top = o
+            while top.parent is not None and top.parent.name in bind and top.parent.name not in other:
+                top = top.parent
+            tops[top.name] = top
+        doors = {}
+        for o in objs:
+            chain = o
+            while chain is not None and chain.name not in tops:
                 chain = chain.parent
-            if top is not None:
-                out[o.name] = top.name
+            if chain is not None:
+                doors[o.name] = chain.name
+        return doors
+
+    def only_gear_doors(parts):
+        """Are these moved parts gear doors and nothing else that shows?"""
+        doors = gear_doors()
+        meshes = {n for n in parts if bpy.data.objects[n].type == "MESH"}
+        return bool(meshes) and meshes <= set(doors)
+
+    def door_clips():
+        """Clips that move nothing but gear doors, whatever they are called: the
+        Starlifter's hatches open in a clip named "CRUS_Starlifter_Turret_Deploy"."""
+        out, seen = [], set()
+        for n in names:
+            stem = re.sub(r"^fragment:\d+:", "", n)
+            if stem in seen or is_gear_clip(n):
+                continue
+            seen.add(stem)
+            for mode in ("snap_first", "snap_last"):
+                reset()
+                try:
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                    if only_gear_doors(moved_now()):
+                        out.append((n, mode))
+                    po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+                except Exception:
+                    pass
+        reset()
         return out
 
     def open_doors():
@@ -452,8 +496,11 @@ try:
         Only the doors: that end can fold the wings too. Each keeps its place on its
         mount as exported."""
         doors, best, shut = gear_doors(), {}, {}
-        for up in (True, False):
-            for n, mode in gear_plan(up):
+        if not doors:
+            return {}
+
+        def measure(clips, up):
+            for n, mode in clips:
                 reset()
                 try:
                     po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
@@ -476,7 +523,15 @@ try:
                     po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
                 except Exception:
                     pass
-        reset()
+            reset()
+
+        measure(gear_plan(True), True)
+        measure(gear_plan(False), False)
+        if not any(far > 0.05 for far, _ in best.values()):
+            # a door clip with one end as exported (shut) opens them at the other
+            clips = door_clips()
+            ends = [re.sub(r"^fragment:\d+:", "", n) for n, _ in clips]
+            measure([c for c, n in zip(clips, ends) if ends.count(n) == 1], False)
         out = {}
         for top, (far, parts) in best.items():
             if far > 0.05 and shut.get(top, 0.0) < 0.25 * far:
@@ -564,6 +619,8 @@ try:
         except Exception as e:  # one bad clip shouldn't stop the others
             result["clips"].append({"name": n, "mode": mode, "error": str(e)})
     reset()
+    if kind.startswith("weapons"):  # not a gear door clip under a weapon's name (the Starlifter)
+        tried = [t for t in tried if not only_gear_doors(t[2])]
     taken = set()
     for n, mode, parts in sorted(tried, key=lambda t: -len(t[2])):
         if parts and not (parts & taken):

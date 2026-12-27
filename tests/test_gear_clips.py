@@ -241,3 +241,18 @@ def test_a_clip_with_the_same_file_name_for_the_hull_is_played_too(tmp_path, mon
     assert set(run(tmp_path, monkeypatch, "gear", objects, clips, apart)["objects"]) == set(legs)
     same = listed(["front_leg.chr", "F7CM.cga"], "f7cm.cga")
     assert run(tmp_path, monkeypatch, "landed", objects, clips, same)["objects"] == {}
+
+
+def test_gear_hatches_open_in_a_clip_with_another_name(tmp_path, monkeypatch):
+    # the C2, A2 and M2: their gear hatches open in a clip tagged as the turret's
+    objects, legs = ship(leg_z=-6)
+    hatch = Obj("Lgear_Hatch_L_03_Geo", -5, 0.1, Obj("Hatch_L_03_pivot", -5, 0, objects[0], "EMPTY"))
+    objects += [hatch, hatch.parent]
+    turret = "Ship_Turret_Deploy"
+    clips = {"landing_gear_extend": ({n: -2 for n in legs}, {n: -6.1 for n in legs}),
+             turret: ({}, {hatch.name: -6, hatch.parent.name: -6})}
+    listed = [action("landing_gear_extend", "Deploy"),
+              {"name": turret, "fragments": [{"fragment": "turret_arms", "frag_tags": ["Deploy"]}]}]
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
+    assert set(landed["objects"]) == {hatch.name, hatch.parent.name}
+    assert run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)["objects"] == {}
