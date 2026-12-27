@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import catalog, models
+from . import catalog, models, variants
 from .installs import Install
 
 # Item types a slot can swap; anything else in the loadout (seats, coolers, mounts,
@@ -183,7 +183,14 @@ def slots(install: Install, asset: dict) -> list[dict]:
         stamp = 0
     key = (str(catalog.build_dir(install)), asset.get("record"), stamp)
     if key not in _slot_cache:
-        _slot_cache[key] = _slots(install, asset)
+        found = _slots(install, asset)
+        # the game keeps some mounts locked and out of sight: what looks like the Glaive's
+        # blade is part of its wing, and the rack there is a stand-in nothing else fits
+        seen = variants.ports(install, asset) if found else {}
+        found = [s for s in found if not (seen or {}).get(s["path"][0]["port"].lower(), {}).get("hidden")]
+        if seen is None:
+            return found
+        _slot_cache[key] = found
     return _slot_cache[key]
 
 
@@ -754,7 +761,7 @@ def fix_wrong_items(doc: dict, bin_: bytes, paths: list[list[dict]], export) -> 
 # power arrays or vents, while the same guns in the rear turret were whole. The missing
 # parts are copied from a whole copy of the item, on the ship or exported on its own.
 
-PARTS_VERSION = 2
+PARTS_VERSION = 3
 _ARMED = {"WeaponGun", "WeaponMount", "Turret", "TurretBase", "MissileLauncher", "BombLauncher",
           "GroundVehicleMissileLauncher"}
 _PARTS = _ARMED | {"WeaponAttachment", "Missile", "Bomb"}
@@ -961,6 +968,79 @@ def drop_doubled(doc: dict, paths: list[list[dict]]) -> list[str]:
     return [nodes[i]["name"] for i in gone]
 
 
+def variant_items(install: Install, asset: dict, changes: dict[str, dict]) -> tuple[list[dict], list[dict]]:
+    """(items on ports the ship's variant switches on, items on ports it switches off). Each
+    is a step (see _slots) with the items the ship hangs on it under "below"."""
+    rec = _read(install, asset.get("record_path") or "")
+    on = {p for p, c in changes.items() if c["was_hidden"] and not c["hidden"]}
+    off = {p for p, c in changes.items() if c["hidden"]}
+    if not rec or not on | off:
+        return [], []
+    con = catalog.connect(install)
+    cache: dict[str, dict | None] = {}
+
+    def step(e: dict, ports: dict, depth: int) -> dict | None:
+        name, r = _lookup(install, con, cache, e)
+        if not name or r is None or _is_vehicle(r) or depth > 6:
+            return None
+        row = con.execute("SELECT geometry FROM assets WHERE record = ? COLLATE NOCASE LIMIT 1",
+                          (_record_name(r) or name,)).fetchone()
+        port = str(e["itemPortName"])
+        inner = _ports(r)
+        return {"port": port, "item": _record_name(r) or name, "named": name, "twice": False, "parts": [],
+                "modeled": bool(row and row[0] and json.loads(row[0])),
+                "below": [s for s in (step(d, inner, depth + 1) for d in (e.get("loadout") or {}).get("entries") or []
+                                      if isinstance(d, dict) and d.get("itemPortName")) if s],
+                **(ports.get(port.lower()) or {"bone": "", "at": None, "turn": None})}
+
+    try:
+        entries = [e for e in _default_entries(rec) if isinstance(e, dict) and e.get("itemPortName")]
+        ports = _ports(rec)
+        added, gone = ([s for s in (step(e, ports, 0) for e in entries if str(e["itemPortName"]).lower() in which) if s]
+                       for which in (on, off))
+    finally:
+        con.close()
+    return added, gone
+
+
+def fix_variant_items(doc: dict, bin_: bytes, added: list[dict], gone: list[dict], export) -> tuple[bytes, list[str], list[str]]:
+    """Hang the items of the ports a variant switches on, with everything the ship hangs on
+    them, and take off the ones it switches off (see variants). `export(item)` returns an
+    item's own GLB. Returns the binary chunk and the names of the items added and removed."""
+    merged: dict[str, dict | None] = {}
+
+    def add(name: str) -> int | None:
+        nonlocal bin_
+        if name.lower() not in merged:
+            glb = export(name)
+            merged[name.lower()] = None
+            if glb is not None:
+                src, src_bin, _ = models._read_glb(glb)
+                bin_, merged[name.lower()] = merge(doc, bin_, src, src_bin)
+        m = merged[name.lower()]
+        return None if m is None else instance(doc, m, name)
+
+    def dress(scene: dict, steps: list[dict]) -> list[str]:
+        """Hang each step's item on its bare port in the scene, then what goes on it."""
+        spots, hung = locate(scene, [[s] for s in steps]), []
+        taken = {i for _, i in spots.values() if i is not None}
+        for s in steps:
+            host, item = spots.get((s["port"],), (None, None))
+            if item is None and host is not None and s["modeled"] and _vacant(doc, host, taken):
+                item = add(s["item"])
+                if item is not None:
+                    _put(doc, host, None, item, _place(s))
+                    hung.append(s["item"])
+            if item is not None and s["below"]:
+                dress({"scenes": [{"nodes": [item]}], "nodes": doc["nodes"]}, s["below"])
+        return hung
+
+    spots = locate(doc, [[s] for s in gone])
+    off = [(s["item"], spots[(s["port"],)][1]) for s in gone if spots.get((s["port"],), (None, None))[1] is not None]
+    _drop(doc, [i for _, i in off])
+    return bin_, dress(doc, added), [name for name, _ in off]
+
+
 def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, variant: str, log=print) -> int:
     """Put back the gun barrels and other default parts the export left off, once per file."""
     mark = glb.with_name(glb.name + ".parts")
@@ -989,9 +1069,16 @@ def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, 
         carried = carried_parts(install, asset)
         paths = [s["path"] for s in slots(install, asset)]
         filled, fixed = [], []
-        doubled = []
-        if carried or any(step["twice"] or step["item"].lower() != step["named"].lower() for p in paths for step in p):
+        doubled, hung, off = [], [], []
+        changes = variants.ports(install, asset, settings, log)
+        added, gone = variant_items(install, asset, changes or {})
+        if carried or added or gone or any(step["twice"] or step["item"].lower() != step["named"].lower() for p in paths for step in p):
             doc, bin_, version = models._read_glb(glb)
+            bin_, hung, off = fix_variant_items(doc, bin_, added, gone, export)
+            if hung:
+                log("put on what this variant adds: " + ", ".join(sorted(set(hung))))
+            if off:
+                log("took off what this variant leaves out: " + ", ".join(sorted(set(off))))
             doubled = drop_doubled(doc, paths)
             bin_, fixed = fix_wrong_items(doc, bin_, paths, export)
             bin_, filled = fill_parts(doc, bin_, carried, export)
@@ -1001,14 +1088,15 @@ def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, 
                 log(f"put back the parts missing from {len(filled)} item(s): " + ", ".join(sorted(set(filled))))
             if doubled:
                 log("dropped the second copy of " + ", ".join(sorted(set(doubled))))
-            if doubled or fixed or filled:
+            if hung or off or doubled or fixed or filled:
                 models._write_glb(glb, doc, bin_, version)
-        mark.write_text(f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}")
+        if changes is not None:
+            mark.write_text(f"{PARTS_VERSION}:{glb.stat().st_mtime_ns}")
     except (OSError, ValueError, KeyError, IndexError) as e:
         glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
         log(f"couldn't check {glb.name} for missing parts: {e}")
         return 0
-    return len(filled) + len(fixed) + len(doubled)
+    return len(filled) + len(fixed) + len(doubled) + len(hung) + len(off)
 
 
 def loadout_glb(install: Install, settings: dict, asset: dict, glb: Path, variant: str,
