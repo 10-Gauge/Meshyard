@@ -130,11 +130,19 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
         return None         # its shine is in a picture we don't have
     w = blend(sm, root, vertex_alpha(doc, bin_, material))
     two = _slot(sm, "TexSlot9")
-    picture = _mean(root, two or _slot(sm, "TexSlot1"))         # the export shows the second one's
+    # an atlas holds many small pictures: only the ones the parts show count (over the whole
+    # sheet, the Hawk's light gray landing gear printed near black)
+    atlas = varied(doc, bin_, material, sm, root) > ATLAS
+
+    def mean(slot: str, missing: float = 1.0) -> list[float]:
+        rel = _slot(sm, slot)
+        return average_seen(doc, bin_, material, root, rel) if atlas and rel else _mean(root, rel, missing)
+
+    picture = mean("TexSlot9" if two else "TexSlot1")           # the export shows the second one's
     mix = lambda a, ta, b, tb: [(1 - w) * x * tx + w * y * ty for x, tx, y, ty in zip(a, ta, b, tb)]  # noqa: E731
-    color = mix(first, _mean(root, _slot(sm, "TexSlot1")), second, _mean(root, two, NO_PICTURE))
-    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, _mean(root, _slot(sm, "TexSlot4")), shine2 or [0.04] * 3,
-                _mean(root, _slot(sm, "TexSlot10")))        # (often white times a dark picture: leather, atlases)
+    color = mix(first, mean("TexSlot1"), second, mean("TexSlot9", NO_PICTURE))
+    # (the second shine is often white times a dark picture: leather, atlases)
+    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, mean("TexSlot4"), shine2 or [0.04] * 3, mean("TexSlot10"))
     return color, shine, picture
 
 

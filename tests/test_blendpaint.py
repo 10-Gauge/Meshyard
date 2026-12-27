@@ -117,6 +117,9 @@ def test_an_atlas_too_dark_for_the_new_color_keeps_its_picture(tmp_path):
     bin_ += uv
     doc["meshes"][0]["primitives"].append({**prim, "attributes": {**prim["attributes"], "TEXCOORD_0": 3}})
     assert blendpaint.varied(doc, bin_, 0, sm, tmp_path) > blendpaint.ATLAS
+    # (one part shows the dark half, the other the light one, not the sheet's average)
+    seen = (paints._linear(10) + paints._linear(120)) / 2
+    assert np.allclose(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[2], seen, atol=2e-3)
     pbr = doc["materials"][0]["pbrMetallicRoughness"]
     pbr["baseColorTexture"] = {"index": 0}
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False and "baseColorTexture" in pbr
