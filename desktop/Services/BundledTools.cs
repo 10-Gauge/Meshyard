@@ -12,7 +12,7 @@ namespace Meshyard.Services;
 /// looks first), and again only when a new app build carries a different version.
 ///
 /// A tool the user has since updated with "Download tools" (its folder has no BUNDLED
-/// marker) is left alone. Each tool is unpacked into a staging folder and swapped in
+/// marker) is left alone, unless this app carries a newer version. Each tool is unpacked into a staging folder and swapped in
 /// whole, so the engine never sees half a tool.
 /// </summary>
 public static class BundledTools
@@ -66,9 +66,17 @@ public static class BundledTools
         var dir = Path.Combine(ToolsDir, tool);
         if (!Directory.Exists(dir)) return true;
         var bundled = Path.Combine(dir, "BUNDLED");
-        if (!File.Exists(bundled)) return false;            // the user's own download: keep it
+        if (!File.Exists(bundled))                          // the user's own download: keep it unless it's older
+        {
+            var own = Path.Combine(dir, "VERSION");
+            return File.Exists(own) && Older(File.ReadAllText(own), version);
+        }
         return File.ReadAllText(bundled).Trim() != version;
     }
+
+    /// <summary>Whether version a ("v0.3.2") comes before b; false when either isn't a plain version number.</summary>
+    static bool Older(string a, string b) =>
+        Version.TryParse(a.Trim().TrimStart('v', 'V'), out var x) && Version.TryParse(b.Trim().TrimStart('v', 'V'), out var y) && x < y;
 
     /// <summary>The zip appended to this exe and its manifest (tool -> version), or null.</summary>
     static ZipArchive? Open(out Dictionary<string, string>? manifest)

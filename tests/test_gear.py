@@ -376,3 +376,34 @@ def test_closing_doors_of_the_same_item_mounted_twice():
     objects = {**a["objects"], **{f"{n}.001": o for n, o in b["objects"].items()}}
     clip = {**a["clips"][0], "parts": sorted(objects)}
     assert gear.keep_mounts({"objects": objects, "clips": [clip]}) == {}
+
+
+def test_clip_files_get_names_blender_can_open(tmp_path):
+    long = "animations/animations_spaceships_ships_drak_ironclad_exterior_landinggear_extend_a.caf.json"
+    (tmp_path / "animations").mkdir()
+    (tmp_path / long).write_text('{"bones": {"a": 1}}')
+    (tmp_path / "animations/door_open.json").write_text("{}")
+    scene = tmp_path / "scene.json"
+    scene.write_text(json.dumps({"root_entity": {"animations": [
+        {"name": "x/extend_a.caf", "sidecar": long}, {"name": "door_open", "sidecar": "animations/door_open.json"},
+        {"name": "again", "sidecar": long}]}}))
+    assert gear.shorten_clip_files(scene) == 1
+    clips = json.loads(scene.read_text())["root_entity"]["animations"]
+    assert [c["name"] for c in clips] == ["x/extend_a.caf", "door_open", "again"]
+    assert clips[0]["sidecar"] == clips[2]["sidecar"] and len(clips[0]["sidecar"]) < 25
+    assert json.loads((tmp_path / clips[0]["sidecar"]).read_text()) == {"bones": {"a": 1}}
+    assert not (tmp_path / long).exists() and clips[1]["sidecar"] == "animations/door_open.json"
+    assert gear.shorten_clip_files(scene) == 0
+
+
+def test_rig_from_another_starbreaker_is_exported_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(gear.tools, "installed_version", lambda t: "v0.4.0")
+    package = tmp_path / "Packages" / "Ship"
+    package.mkdir(parents=True)
+    assert gear._rig_outdated(tmp_path)               # 0.3.2 left nothing behind
+    (package / ".export_stamp.json").write_text("{}")
+    assert not gear._rig_outdated(tmp_path)
+    (tmp_path / "starbreaker.txt").write_text("v0.3.2")
+    assert gear._rig_outdated(tmp_path)
+    (tmp_path / "starbreaker.txt").write_text("v0.4.0")
+    assert not gear._rig_outdated(tmp_path)

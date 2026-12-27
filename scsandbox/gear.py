@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import subprocess
 from pathlib import Path
@@ -124,6 +125,66 @@ def _pose_path(install: Install, asset: dict, kind: str = "gear") -> Path:
     return models.models_dir(install) / f"{models._safe(asset['record'])}.{KINDS[kind][0]}.json"
 
 
+def _long(p: Path) -> str:
+    """p for Windows calls that would refuse a path over 259 characters."""
+    s = os.path.abspath(p)
+    return "\\\\?\\" + s if os.name == "nt" and not s.startswith("\\\\") else s
+
+
+def shorten_clip_files(scene: Path) -> int:
+    """Give an exported package's clip files short names, and point its scene.json at them.
+
+    StarBreaker names a clip's file after the clip's whole game path, which in the data
+    folder of an ordinary Windows user passes 259 characters on some ships. Blender can't
+    open those and skips the clip without a word: the Ironclad's legs never moved.
+    Returns the files renamed."""
+    try:
+        text = Path(_long(scene)).read_text(encoding="utf-8")
+        data = json.loads(text)
+        clips = (data.get("root_entity") or {}).get("animations") or []
+    except (OSError, ValueError, AttributeError):
+        return 0
+    renamed, taken = {}, {str(c.get("sidecar") or "").lower() for c in clips if isinstance(c, dict)}
+    for clip in clips:
+        old = clip.get("sidecar") if isinstance(clip, dict) else None
+        if not isinstance(old, str) or len(old.rsplit("/", 1)[-1]) <= 40:
+            continue
+        if old not in renamed:
+            i = len(renamed)
+            while f"animations/c{i}.json" in taken:
+                i += 1
+            new = f"animations/c{i}.json"
+            if not os.path.exists(_long(scene.parent / old)):
+                continue
+            # copied, not moved: if this stops halfway the old names still work
+            shutil.copyfile(_long(scene.parent / old), _long(scene.parent / new))
+            taken.add(new)
+            renamed[old] = new
+        clip["sidecar"] = renamed[old]
+    if renamed:
+        tmp = scene.with_name("scene.json.part")
+        Path(_long(tmp)).write_text(json.dumps(data), encoding="utf-8")
+        models.replace_file(Path(_long(tmp)), Path(_long(scene)))
+        for old in renamed:
+            try:
+                os.unlink(_long(scene.parent / old))
+            except OSError:
+                pass
+    return len(renamed)
+
+
+def _rig_outdated(out: Path) -> bool:
+    """Whether a rig on disk came from another StarBreaker than the one in use. The clips of
+    0.3.2 don't always fit the ship (it folds the Talon's wings into its legs)."""
+    now = tools.installed_version("starbreaker")
+    if not now:
+        return False
+    try:
+        return (out / "starbreaker.txt").read_text(encoding="utf-8").strip() != now
+    except OSError:  # exported before this was written down; 0.3.2 left no stamp of its own
+        return not any(out.glob("Packages/*/.export_stamp.json")) and now != "v0.3.2"
+
+
 def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str = "gear") -> dict:
     """The ship's pose from Blender: {"blender": {"objects": {name: {bind, posed}}, ...}} (cached)."""
     what = KINDS[kind][2]
@@ -138,12 +199,19 @@ def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str
     out = models.models_dir(install) / f"{models._safe(asset['record'])}.rig"
     with models._lock(str(out)):
         scenes = sorted(out.glob("Packages/**/scene.blend"))
+        if scenes and _rig_outdated(out):
+            log("the ship's rig is from another StarBreaker version, exporting it again")
+            shutil.rmtree(_long(out), ignore_errors=True)
+            scenes = []
         if not scenes:
             log("exporting the ship's rig and animation clips")
             tools.run(settings, "export_entity_rig", install, name=asset["record"], out=str(out))
             scenes = sorted(out.glob("Packages/**/scene.blend"))
+            if scenes:
+                (out / "starbreaker.txt").write_text(tools.installed_version("starbreaker") or "", encoding="utf-8")
         if not scenes:
             raise tools.ToolError(f"StarBreaker wrote no scene.blend under {out}")
+        shorten_clip_files(scenes[0].with_name("scene.json"))
         raw = out / f"{kind}_pose_raw.json"
         log({"gear": "posing the landing gear up", "weapons_out": "deploying the weapons",
              "weapons_in": "stowing the weapons", "landed": "folding the ship into its landed shape",
@@ -250,7 +318,6 @@ def _fit(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
 def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = True, skip: dict | None = None) -> int:
     """Write a copy of glb with the pose's moves applied; returns parts moved. hide_gear:
     hide the gear legs (gear up; see below)."""
-    import shutil
     b = pose["blender"]
     moved_b = b["objects"]
     anchors = b.get("anchors", {})
