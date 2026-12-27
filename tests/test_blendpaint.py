@@ -166,3 +166,23 @@ def test_a_large_part_is_measured_all_over(tmp_path):
     uv = np.array([[0, 0], [1, 0], [0, 1]], np.float32).tobytes()
     bin_ = bin_[:-len(uv)] + uv
     assert abs(blendpaint.average_seen(tmp_path, "half.png", blendpaint.spots(doc, bin_, 0))[0] - 0.25) < 0.02
+
+
+def test_a_dark_second_picture_is_not_brightened(tmp_path):
+    """The Hawk's gun mounts: the mask in the first slot is mid gray, the picture near black."""
+    sm = _panel(tmp_path)
+    Image.new("RGB", (8, 8), (20, 20, 20)).save(tmp_path / "over.png")
+    Image.new("RGB", (8, 8), (180, 180, 180)).save(tmp_path / "bare.png")
+    assert paints._dark_by_itself(sm, tmp_path, {})
+    sm["authored_attributes"][0]["value"] = "%NORMAL_MAP"
+    assert not paints._dark_by_itself(sm, tmp_path, {})
+
+
+def test_a_panel_exported_in_its_shine_color_takes_its_paint(tmp_path):
+    """The Idris's atlas, light brown metal instead of dark brown paint."""
+    sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="0.04,0.04,0.04")
+    doc, bin_ = _model(255)
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    pbr.update(baseColorTexture={"index": 0}, baseColorFactor=[0.9, 0.9, 0.9, 1.0])
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
+    assert "baseColorTexture" in pbr and pbr["baseColorFactor"][0] < 0.3 and pbr["metallicFactor"] == 0.0

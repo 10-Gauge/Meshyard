@@ -118,6 +118,11 @@ def _srgb(c) -> list[float]:
     return [255 * (12.92 * v if v <= 0.0031308 else 1.055 * min(v, 1.0) ** (1 / 2.4) - 0.055) for v in c]
 
 
+def layered(sm: dict | None) -> bool:
+    """Whether a panel is in the older shader with two paints."""
+    return (sm or {}).get("shader_family") == "Illum" and "%BLENDLAYER" in str(_attrs(sm).get("StringGenMask") or "")
+
+
 def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | None) -> tuple[list, list, list] | None:
     """(paint color, shine color, average of the exported picture), all linear, of a panel
     with two layers; None for other panels and those that look as exported."""
@@ -125,8 +130,7 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
     params = sm.get("public_params") or {}
     second, shine2 = _rgb(params.get("BlendLayer2DiffuseColor")), _rgb(params.get("BlendLayer2SpecularColor"))
     first = _rgb(attrs.get("Diffuse"))
-    if root is None or sm.get("shader_family") != "Illum" or "%BLENDLAYER" not in str(attrs.get("StringGenMask") or "") \
-            or first is None or second is None:
+    if root is None or not layered(sm) or first is None or second is None:
         return None
     if any(t.get("slot") == "TexSlot10" and not t.get("export_path") for t in sm.get("texture_slots") or []):
         return None         # its shine is in a picture we don't have

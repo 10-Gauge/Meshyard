@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 41   # bump to repaint cached painted models
+LIVERY_VERSION = 42   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -1076,6 +1076,8 @@ def _dark_by_itself(sm: dict | None, root: Path | None, cache: dict) -> bool:
     layer = ((sm or {}).get("layer_manifest") or [{}])[0]
     rel = next((t["export_path"] for t in layer.get("texture_slots") or []
                 if t.get("role") == "base_color" and t.get("export_path")), None) or _texture(sm, "base_color", "TexSlot1")
+    if blendpaint.layered(sm):
+        rel = _texture_file(sm, "TexSlot9") or rel      # the picture the export shows there
     if root is None or not rel:
         return False
     if rel not in cache:
@@ -1182,14 +1184,14 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     color = _finish_color(paint, shine)
     metal = _metal_paint(paint, shine)
     pbr, ex = doc["materials"][mi]["pbrMetallicRoughness"], doc["materials"][mi].get("extras") or {}
-    if "baseColorTexture" in pbr or ex.get(models.TONE):
-        exported = [c * t for c, t in zip(_diffuse(sm) or [1.0] * 3, picture)]
-    else:       # nothing here tells of the picture: a print would show the bare tint
-        exported = (pbr.get("baseColorFactor") or [1.0] * 3)[:3]
-    if not blendpaint.differs(color, exported):
-        return False, bin_
-    factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
     same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
+    if "baseColorTexture" in pbr or ex.get(models.TONE):
+        # (a panel exported as metal has its shine color on it: the Idris's atlas was too light)
+        tint = pbr.get("baseColorFactor") if same else _diffuse(sm)
+        if not blendpaint.differs(color, [c * t for c, t in zip(tint or [1.0] * 3, picture)]):
+            return False, bin_
+    # (without either nothing here tells of the picture: a print would show the bare tint)
+    factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
     fits = same and max(factor) <= 1.1      # (a touch too bright is no reason to lose it)
     if "baseColorTexture" in pbr and same and not fits \
             and blendpaint.varied(doc, bin_, mi, sm, root) > blendpaint.ATLAS:
