@@ -35,6 +35,8 @@ LUMA = np.array([0.2126, 0.7152, 0.0722])
 # where the head's texture has the mouth and the eyebrows (center, radius; the same on all heads)
 MOUTH = ((0.5, 0.597), (0.075, 0.045))
 BROW = (((0.42, 0.285), (0.075, 0.045)), ((0.58, 0.285), (0.075, 0.045)))
+# plain skin on it: the forehead and both cheeks (x from, to, y from, to)
+FACE = ((0.36, 0.64, 0.13, 0.24), (0.34, 0.42, 0.42, 0.54), (0.58, 0.66, 0.42, 0.54))
 IRIS_UV = 0.23      # radius of the iris in the eye's texture
 CUTOFF = 0.35       # hair is drawn where its opacity image is at least this
 
@@ -99,6 +101,20 @@ def tone_skin(color: np.ndarray, mask: np.ndarray | None, source, final, detail:
     return color + (toned - color) * where
 
 
+def face_tone(image: np.ndarray) -> list[float]:
+    """The color of the plain skin on a head's finished texture."""
+    h, w = image.shape[:2]
+    spots = [image[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)].reshape(-1, 3) for x0, x1, y0, y1 in FACE]
+    return [float(v) for v in np.median(np.concatenate(spots), axis=0)]
+
+
+def join_neck(image: np.ndarray, mask: np.ndarray, was, now) -> np.ndarray:
+    """A head's finished texture with its neck, which is all one tone, in another tone. The
+    mask's green fades from face to neck."""
+    neck = (1.0 - mask[..., 1:2]) * mask[..., :1]
+    return np.clip(image * (1.0 + neck * (np.asarray(now, np.float32) / np.maximum(was, 1e-4) - 1.0)), 0.0, 1.0)
+
+
 def eye_color(rgba: np.ndarray, iris) -> np.ndarray:
     """An eye texture (H x W x 4, linear with its iris mask in alpha) with its iris color."""
     white = (1.0 - rgba[..., 3:]) ** 8
@@ -131,6 +147,12 @@ def head_regions(image: np.ndarray, uv: np.ndarray) -> dict[str, np.ndarray]:
     return {"lips": lips, "brows": brows & ~lips, "skin": ~lips & ~brows}
 
 
+def lip_color(skin, lips) -> np.ndarray:
+    """The lips' color in a print: closer to the skin than they are, so that where no
+    filament suits them they take the skin's, and not a gray that is no farther off."""
+    return np.asarray(skin, float) + 0.4 * (np.asarray(lips, float) - np.asarray(skin, float))
+
+
 def eye_regions(uv: np.ndarray) -> dict[str, np.ndarray]:
     iris = np.linalg.norm(uv - 0.5, axis=1) < IRIS_UV
     return {"iris": iris, "white": ~iris}
@@ -154,11 +176,12 @@ class Looks:
         self.by_name: dict[str, dict] = {}
         self.images: dict[str, tuple[bytes, str]] = {}
 
-    def add(self, name: str, image: str | None = None, color=None, mask: bool = False) -> str:
+    def add(self, name: str, image: str | None = None, color=None, mask: bool = False, note: bool = False) -> str:
         """A material for a part: an image of self.images, the one color (linear) a print
-        gives it, and whether the image's alpha cuts it out."""
+        gives it, whether the image's alpha cuts it out, and whether the image itself has
+        notes for the print."""
         name = f"{name}_{len(self.by_name)}"
-        self.by_name[name] = {"image": image, "color": color, "mask": mask}
+        self.by_name[name] = {"image": image, "color": color, "mask": mask, "print": color is not None and not note}
         return name
 
     def picture(self, key: str, color: np.ndarray, alpha: np.ndarray | None = None) -> str:
@@ -185,7 +208,8 @@ class Looks:
         key = hashlib.md5(data).hexdigest()
         self.images[key] = (data, "image/png")
         mat = mat.copy()
-        mat.baseColorTexture, mat.name = None, self.add(mat.name or "worn", key)
+        mat.baseColorTexture, mat.name = None, self.add(
+            mat.name or "worn", key, [float(v) for v in note[PATTERN_TONE].split()], note=True)
         part.visual.material = mat
 
     def write(self, glb: Path) -> None:
@@ -204,9 +228,11 @@ class Looks:
                 bin_, made[look["image"]] = _add_texture(doc, bin_, data)
                 doc["images"][-1]["mimeType"] = mime
             m.setdefault("pbrMetallicRoughness", {})["baseColorTexture"] = {"index": made[look["image"]]}
+            if look["color"] is not None:
+                m.setdefault("extras", {})[wearpaint.SHOWN] = [round(float(v), 5) for v in look["color"]]
             if look["mask"]:
                 m.update(alphaMode="MASK", alphaCutoff=CUTOFF, doubleSided=True)
-            elif look["color"] is not None:
+            elif look["print"]:
                 m.setdefault("extras", {})[models.TONE] = {"": [round(float(v), 5) for v in look["color"]]}
         models._write_glb(glb, doc, bin_, version)
 
@@ -351,14 +377,17 @@ class Painter:
         source, own = wearpaint._floats(mat["params"].get("SourceAverageColor"), 3), tone(mat)
         if source is None or own is None:
             return color
-        mask = None
-        if "TexSlot7" in mat["textures"]:
-            mask = self.texture(mat["textures"]["TexSlot7"])[..., :3]
-            if mask.shape[:2] != color.shape[:2]:
-                from PIL import Image
-                im = Image.fromarray((mask * 255).astype(np.uint8)).resize(color.shape[1::-1], Image.BILINEAR)
-                mask = np.asarray(im, np.float32) / 255.0
-        return tone_skin(color, mask, source, final or own, wearpaint._number(mat["params"], "SourceDetail", 1.0))
+        return tone_skin(color, self._tone_mask(mat, color.shape), source, final or own, wearpaint._number(mat["params"], "SourceDetail", 1.0))
+
+    def _tone_mask(self, mat: dict, shape) -> np.ndarray | None:
+        if "TexSlot7" not in mat["textures"]:
+            return None
+        mask = self.texture(mat["textures"]["TexSlot7"])[..., :3]
+        if mask.shape[:2] != tuple(shape[:2]):
+            from PIL import Image
+            im = Image.fromarray((mask * 255).astype(np.uint8)).resize(shape[1::-1], Image.BILINEAR)
+            mask = np.asarray(im, np.float32) / 255.0
+        return mask
 
     def _neck_tone(self, color: np.ndarray) -> list[float]:
         """The skin tone of a head that names none: its color along the neck's edge."""
@@ -383,6 +412,8 @@ class Painter:
             area = _areas(part)[faces]
             color = (self.tone if region == "skin" and self.tone
                      else np.average(_look_up(image, uv[faces]), axis=0, weights=area))
+            if region == "lips" and self.tone:
+                color = lip_color(self.tone, color)
             sub.visual.material = _material(self.looks.add(f"{name}_{region}", key, color))
             out.append(sub)
         return out
@@ -392,7 +423,15 @@ class Painter:
         if mat is None:
             return None
         image = self._skin(mat)
-        self.tone = tone(mat) or self._neck_tone(image)
+        named = tone(mat)
+        mask = self._tone_mask(mat, image.shape) if named else None
+        if mask is not None:
+            # some faces miss the tone their material names (Female 21's is far darker), and
+            # the body has to go with the face
+            self.tone = face_tone(image)
+            image = join_neck(image, mask, named, self.tone)
+        else:
+            self.tone = named or self._neck_tone(image)
         return [q for p in parts for q in self._textured(p, "head", "head", image, lambda uv: head_regions(image, uv))]
 
     def eyes(self, parts: list, head: str, body: str) -> list | None:

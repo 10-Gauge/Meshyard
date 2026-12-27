@@ -616,8 +616,10 @@ function tintGlass(root) {
   // materials of one color count together
   const colors = new Map();
   for (const [m, area] of near) {
-    const k = m.color.getHex();
-    colors.set(k, { color: m.color, area: ((colors.get(k) || {}).area || 0) + area });
+    // skin, camo and logos are images on a white material; those say what color they are
+    const color = m.userData.shown_color ? new THREE.Color().fromArray(m.userData.shown_color) : m.color;
+    const k = color.getHex();
+    colors.set(k, { color, area: ((colors.get(k) || {}).area || 0) + area });
   }
   const around = [...colors.values()].filter((x) => x.area >= GLASS_SHARE * total).map((x) => lab(x.color));
   const apart = (color) => { const l = lab(color); return Math.min(...around.map((q) => Math.hypot(l[0] - q[0], l[1] - q[1], l[2] - q[2]))); };

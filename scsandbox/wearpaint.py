@@ -25,12 +25,14 @@ from .installs import Install
 
 VERSION = 4         # bump when these colors change, so painted models are exported again
 METAL_SPEC = 0.2    # a specular color this bright is metal: the color you see
+PLAIN_SPEC = 0.04   # what anything that isn't metal reflects
 # The blend map's red, green and blue place layers 1 to 3 and what they leave is layer 4.
 # Materials that lack a layer show it: their map leaves that layer's channel empty (the
 # Geist armor has no layer 1 and no red). A material with no map is all layer 1.
 LAYERS = ("BaseLayer1", "BaseLayer2", "BaseLayer3", "BaseLayer4")
 IMAGE_PX = 1024     # the size of a decal or pattern image at most...
 IMAGE_M = 0.001     # ...and how much of the model a pixel is worth (meters)
+SHOWN = "shown_color"   # extras: the color (linear) of a part whose image has it, for the viewer's window tint
 GRAIN_M = 0.005     # patches narrower than this are the grain of a fabric: one color in a print
 MIXED = 0.02        # a triangle shows two layers when the second covers this share of the map around it
 SEEN = 0.1          # a decal shows where its sheet is at least this opaque
@@ -83,7 +85,9 @@ def layer_color(layer: dict, palette: dict | None, means: dict | None = None) ->
         entry_spec = _floats((palette.get("resolved_finish") or {}).get("specular"), 3)
         if entry_spec and mode != 1:
             spec, metal = entry_spec, max(entry_spec) >= METAL_SPEC
-    return [min(max(c, 0.0), 1.0) for c in (spec if metal else color)], metal
+    shown = [min(max(c, 0.0), 1.0) for c in (spec if metal else color)]
+    # metal tinted darker than the shine of plain surfaces would swallow all light: glossy black
+    return shown, metal and max(shown) >= PLAIN_SPEC
 
 
 def _semantic(mat: dict) -> dict:
@@ -380,9 +384,10 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
     def pixels(meters: float) -> int:
         return max(64, round(meters / IMAGE_M))
 
-    def dressed(mi: int, image: int, shine: int | None) -> int:
+    def dressed(mi: int, image: int, shine: int | None, color) -> int:
         """The material showing an image of its own colors, and one of what is metal in it."""
         m = copy.deepcopy(mats[mi])
+        m.setdefault("extras", {})[SHOWN] = [round(float(v), 5) for v in color]
         pbr = m["pbrMetallicRoughness"]
         pbr["baseColorFactor"] = [1.0, 1.0, 1.0, pbr["baseColorFactor"][3]]
         pbr["baseColorTexture"] = {"index": image}
@@ -414,7 +419,7 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
             bin_, shine = _add_texture(doc, bin_, noted_png(_picture(metals[look], max(look.shape), px)))
         for k, parts in by_layer.items():
             bin_, t = _add_texture(doc, bin_, noted_png(image, note(tones[k])))
-            i = dressed(parts[0][0]["material"], t, shine)
+            i = dressed(parts[0][0]["material"], t, shine, tones[k])
             for part, _, _ in parts:
                 part["material"] = i
                 part["attributes"] = {**part["attributes"], PATTERN_UV: part["attributes"]["TEXCOORD_0"]}
@@ -425,7 +430,7 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
         bin_, t = _add_texture(doc, bin_, noted_png(image, note(color)))
         if shine is not None:
             bin_, shine = _add_texture(doc, bin_, noted_png(shine))
-        i = dressed(parts[0][0]["material"], t, shine)
+        i = dressed(parts[0][0]["material"], t, shine, color)
         for (part, _, _), uv in zip(parts, uvs):
             bin_, ai = _add_array(doc, bin_, uv, False)
             part["material"] = i

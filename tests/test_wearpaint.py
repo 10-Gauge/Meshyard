@@ -99,8 +99,10 @@ def test_palette_tints_the_layer_by_its_mode():
 def test_a_tint_colors_metal_unless_it_is_for_the_diffuse_only():
     gold = _layer("BaseLayer1", 0, (.8, .45, .18), (.01, .01, .01), (1, 1, 1), mode=2)
     assert wearpaint.layer_color(gold, None) == (pytest.approx([.8, .45, .18]), True)
-    dark = _layer("BaseLayer1", 0, (.03, .03, .03), (.01, .01, .01), (1, 1, 1), mode=0)
-    assert wearpaint.layer_color(dark, None) == (pytest.approx([.03, .03, .03]), True)     # still metal
+    dark = _layer("BaseLayer1", 0, (.1, .1, .1), (.01, .01, .01), (1, 1, 1), mode=0)
+    assert wearpaint.layer_color(dark, None) == (pytest.approx([.1, .1, .1]), True)        # still metal
+    black = _layer("BaseLayer1", 0, (0, 0, 0), (.01, .01, .01), (1, 1, 1), mode=2)
+    assert wearpaint.layer_color(black, None) == ([0, 0, 0], False)                        # but not a black hole
     plain = _layer("BaseLayer1", 0, (.8, .45, .18), (.01, .01, .01), (.6, .6, .6), mode=1)
     assert wearpaint.layer_color(plain, None) == (pytest.approx([.6, .6, .6]), True)
 

@@ -152,6 +152,29 @@ def test_a_skin_texture_takes_on_the_heads_tone():
     assert np.allclose(other[3], out[3], atol=1e-4)
 
 
+def test_the_body_goes_with_a_face_that_misses_its_named_tone(monkeypatch, tmp_path):
+    import numpy as np
+
+    from scsandbox import models, skinpaint
+    monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    face = np.full((100, 100, 4), 1, np.float32)
+    face[..., :3] = skinpaint.srgb(np.full((100, 100, 3), [.3, .15, .08], np.float32))
+    mask = np.ones((100, 100, 4), np.float32)
+    mask[90:, :, 1] = 0                                     # the neck's edge
+    params = {"SourceAverageColor": "0.6,0.4,0.3", "FinalSkinTone": "0.6,0.4,0.3", "SourceDetail": "1"}   # not this face's
+    mat = {"diffuse": [1, 1, 1], "flags": {"TONE_ADJUSTMENT"}, "params": params,
+           "textures": {"TexSlot1": "face_diff.tif", "TexSlot7": "mask.tif"}}
+    p = skinpaint.Painter(None, {})
+    monkeypatch.setattr(p, "texture", lambda path: mask if "mask" in path else face)
+    monkeypatch.setattr(p, "head_material", lambda head: mat)
+    shown = {}
+    monkeypatch.setattr(p, "_textured", lambda part, name, key, image, regions: shown.update(image=image) or [])
+    p.head([None], "x_head.skin")
+    assert np.allclose(p.tone, [.3, .15, .08], atol=.01)            # the face as the game draws it
+    assert np.allclose(shown["image"][95, 50], p.tone, atol=.01)    # and the neck runs into the body
+    assert np.allclose(shown["image"][50, 50], p.tone, atol=.01)
+
+
 def test_eyes_keep_their_white_around_the_iris_color():
     import numpy as np
 
@@ -187,6 +210,16 @@ def test_lips_and_painted_brows_get_a_print_color_of_their_own():
     assert r["lips"][:4].tolist() == [True, False, False, False]
     assert r["brows"][:4].tolist() == [False, True, False, False]
     assert r["skin"][:4].tolist() == [False, False, True, True]
+
+
+def test_lips_print_in_the_skin_color_rather_than_gray():
+    import numpy as np
+
+    from scsandbox import printprep, skinpaint
+    from scsandbox.patterns import srgb
+    skin, lips = np.array([.738, .402, .287]), np.array([.39, .2, .17])
+    lab = printprep._lab(np.array([srgb(skin), srgb([.32, .32, .32]), srgb(skinpaint.lip_color(skin, lips))]))
+    assert np.linalg.norm(lab[2] - lab[0]) < np.linalg.norm(lab[2] - lab[1])
 
 
 def test_default_brows_move_with_the_shape_of_the_head():
