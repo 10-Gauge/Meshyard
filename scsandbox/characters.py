@@ -237,8 +237,8 @@ STANCE_DBAS = ("weapons/stocked/locomotion/stand.dba", "weapons/stocked/locomoti
                "weapons/stocked/locomotion/stand/relaxed.dba",
                "weapons/pistol/locomotion/stand.dba", "weapons/pistol/locomotion/crouch.dba",
                "weapons/shouldered/locomotion/stand.dba", "weapons/shouldered/locomotion/crouch.dba",
-               "weapons/no_weapon/locomotion/stand.dba")
-STANCES_VERSION = 2
+               "weapons/no_weapon/locomotion/stand.dba", "weapons/no_weapon/locomotion/crouch.dba")
+STANCES_VERSION = 3
 
 
 def stance_clips(install: Install, settings: dict, body: str, log=print):
@@ -323,19 +323,36 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
     # gloves on the hips
     if rest_body is None:
         rest_body = next(m for l, _, m in meshes if l == "body").vertices.copy()
-    body_tree = None
+    body_tree, rigged = None, []
     for label, skin, m in meshes:
         r = body_rig if label == "body" else export_rig(install, settings, skin, log)
         copies = _copies(m.vertices, r.count) if r is not None else 0
         if copies:
-            m.vertices = rig.skin(m.vertices, np.tile(r.J, (copies, 1)), np.tile(r.W, (copies, 1)), r.names,
-                                  rig.expand(D, r, body_rig.parent))
+            rigged.append((np.array(m.vertices), np.tile(r.J, (copies, 1)), np.tile(r.W, (copies, 1)), r))
         else:  # weights from the nearest point of the body
             if body_tree is None:
                 body_tree = cKDTree(rest_body)
             _, nn = body_tree.query(m.vertices, workers=-1)
-            m.vertices = rig.skin(m.vertices, body_rig.J[nn], body_rig.W[nn], body_rig.names, D)
+            rigged.append((np.array(m.vertices), body_rig.J[nn], body_rig.W[nn], body_rig))
             log(f"  {label}: weights borrowed from the body")
+
+    def posed(D):
+        return [rig.skin(v, J, W, r.names, D if r is body_rig else rig.expand(D, r, body_rig.parent))
+                for v, J, W, r in rigged]
+    points = posed(D)
+    if weapon is None and pose.endswith("_kneel"):
+        # boots and knee pads differ in thickness: kneel again until the knee, the toes
+        # behind and the sole in front rest on the same ground
+        knee, toes = rig.KNEE_M, 0.0
+        for _ in range(4):
+            sole, low_knee, low_toes = rig.touching(body_rig, D, np.vstack(points))
+            if max(abs(low_knee - sole), abs(low_toes - sole)) < 0.001:
+                break
+            knee, toes = knee + sole - low_knee, toes + sole - low_toes
+            D, _ = rig.build_pose(body_rig, pose, None, back_z, clips=clips, knee=knee, toes=toes)
+            points = posed(D)
+    for (_, _, m), v in zip(meshes, points):
+        m.vertices = v
     if weapon is None:
         return None
     w = weapon.mesh.copy()
@@ -688,7 +705,7 @@ def _plain_paint(m, srgb) -> None:
         baseColorFactor=[*lin, 1.0], metallicFactor=0.0, roughnessFactor=0.7))
 
 
-POSE_VERSION = 23  # bump when pose definitions change, so cached figures are rebuilt
+POSE_VERSION = 24  # bump when pose definitions change, so cached figures are rebuilt
 
 
 def figure_path(install: Install, name: str) -> Path:

@@ -28,6 +28,7 @@ POSES = {
     "ready_kneel": "Kneeling, low ready",
 }
 KNEEL_DROP = 0.47  # how far the hips come down when kneeling (m)
+KNEE_M = 0.07      # height of the joint of a knee that rests on the ground (m)
 # How the game handles each weapon (its record's equipCategory), and so how it's held:
 # stocked = rifles, SMGs, shotguns, snipers, LMGs, grenade launcher, crossbow (stock in
 # the shoulder); pistol (two hands, arms out); shouldered = railgun and rocket launcher
@@ -635,6 +636,7 @@ STANCES = {
     ("shouldered", "kneel"): ("shouldered_alerted_crouch_idle_01", None),
 }
 RELAXED_CLIP = "nw_neutral_stand_idle_to_nw_alerted_stand_idle"   # its first frame: standing idle, no weapon
+KNEEL_CLIP = "nw_neutral_crouch_idle"   # crouched, no weapon
 
 
 def _clip_pose(rig: Rig, clips: Clips, pose: str, weapon: Weapon):
@@ -790,9 +792,54 @@ def _hold(p: Poser, weapon: Weapon, pose: str, y_shift: float) -> np.ndarray:
     return _lowered(w, sh, p.pos("LeftArm") + [0, y_shift, 0])
 
 
-def build_pose(rig: Rig, pose: str, weapon: Weapon | None, back_z: float, clips: "Clips | None" = None):
+def _kneel(rig: Rig, clips: Clips, knee: float, toes: float) -> dict:
+    """Deltas for kneeling without a weapon: the game's own crouch, which keeps its right
+    knee just off the ground, with that knee down. Its foot moves back as far as that takes.
+    knee: how high its joint goes; toes: how much higher the foot is than in the clip."""
+    posed = clips.pose(KNEEL_CLIP, 0.0)
+    p = Poser(rig)
+    hip, bend, ankle = (posed[n][:3, 3] for n in ("RightUpLeg", "RightLeg", "RightFoot"))
+    thigh, shin = np.linalg.norm(bend - hip), np.linalg.norm(ankle - bend)
+    down = np.array([0.4, -1.0, 0])     # and out a little, clear of the other foot
+
+    def bent(back):
+        """(the ankle, the knee at its lowest) with the foot that much farther back."""
+        foot = ankle + [0, toes, back]
+        d = np.linalg.norm(foot - hip)
+        u = (foot - hip) / d
+        x = (thigh ** 2 - shin ** 2 + d * d) / (2 * d)
+        side = down - np.dot(down, u) * u
+        return foot, hip + u * x + side / np.linalg.norm(side) * math.sqrt(max(thigh ** 2 - x * x, 0.0))
+    near, far = 0.0, 0.45
+    for _ in range(20):
+        half = (near + far) / 2
+        near, far = (half, far) if bent(half)[1][1] > knee else (near, half)
+    foot, low = bent(far)
+    p.ik("RightUpLeg", "RightLeg", "RightFoot", foot, pole=down)
+    # the foot stays on its toes and turns with the shin
+    before, after = (ankle - bend) * [1, 0, 1], (foot - low) * [1, 0, 1]
+    p.orient("RightFoot", align(before, after) @ posed["RightFoot"][:3, :3])
+    return p.solve(base=clip_deltas(rig, posed))
+
+
+def touching(rig: Rig, D: dict, points: np.ndarray) -> tuple[float, float, float]:
+    """The lowest of a kneeling figure's points (its height, in meters) at the sole of the
+    front foot, the knee on the ground and the toes behind it."""
+    def low(joint, reach):
+        at = apply(D[joint], rig.rest[joint][:3, 3])
+        near = np.hypot(points[:, 0] - at[0], points[:, 2] - at[2]) < reach
+        near &= points[:, 1] < at[1] + 0.05
+        return float(points[near, 1].min()) if near.any() else 0.0
+    return min(low("LeftFoot", 0.12), low("LeftToeBase", 0.12)), low("RightLeg", 0.12), low("RightToeBase", 0.12)
+
+
+def build_pose(rig: Rig, pose: str, weapon: Weapon | None, back_z: float, clips: "Clips | None" = None,
+               knee: float = KNEE_M, toes: float = 0.0):
     """(deltas per joint, weapon placement or None) for one of POSES. With the game's
-    stance clips (clips), held weapons use the game's own stance for their kind."""
+    stance clips (clips), held weapons use the game's own stance for their kind.
+    knee, toes: for kneeling without a weapon, see _kneel."""
+    if weapon is None and pose.endswith("_kneel") and clips is not None and KNEEL_CLIP in clips.by_name:
+        return _kneel(rig, clips, knee, toes), None
     if (clips is not None and weapon is not None and pose == "ready_stand" and weapon.kind == "stocked"
             and RELAXED_CLIP in clips.by_name):
         # lowered rifle: the game's upright standing idle, the gun across the body
@@ -817,7 +864,7 @@ def build_pose(rig: Rig, pose: str, weapon: Weapon | None, back_z: float, clips:
             return got
     p = Poser(rig)
     kneel = pose.endswith("_kneel")
-    drop = KNEEL_DROP if kneel else 0.0
+    drop = KNEEL_DROP + (KNEE_M - knee) if kneel else 0.0
     root = np.eye(4)
     root[1, 3] = -drop
     lift = 0.06 if kneel else 0.0   # kneeling keeps the torso a little more upright
@@ -827,11 +874,11 @@ def build_pose(rig: Rig, pose: str, weapon: Weapon | None, back_z: float, clips:
         # front foot flat as in the rest pose; back foot on its toes, sole facing back
         flat = p.pos("LeftToeBase") - lf if "LeftToeBase" in rig.rest else np.array([0, -0.4, -1.0])
         p.ik("LeftUpLeg", "LeftLeg", "LeftFoot", [lf[0] - 0.02, lf[1], -0.42], pole=[0, 0.3, -1], end_dir=flat)
-        p.ik("RightUpLeg", "RightLeg", "RightFoot", [rf[0] + 0.02, 0.20, 0.55], pole=[0, -1.0, 0],
+        p.ik("RightUpLeg", "RightLeg", "RightFoot", [rf[0] + 0.02, 0.20 + toes, 0.55], pole=[0, -1.0, 0],
              end_dir=[0, -0.6, 0.8])
         p.turn("Spine1", rot([1, 0, 0], -8))  # lean into the weapon
     relaxed_base = None
-    if (pose == "relaxed" or weapon is None) and clips is not None and RELAXED_CLIP in clips.by_name:
+    if not kneel and (pose == "relaxed" or weapon is None) and clips is not None and RELAXED_CLIP in clips.by_name:
         relaxed_base = clip_deltas(rig, clips.pose(RELAXED_CLIP, 0.0))   # the game's standing idle
     if pose == "relaxed" or weapon is None:
         # arms hanging at the sides, elbows slightly back, hands by the thighs

@@ -146,3 +146,73 @@ def test_weapon_bone_matches_the_game_skeleton():
     """RightWeaponBone sits 9 cm along the hand and 3 cm off it (skeleton values)."""
     assert np.allclose(rig.WEAPON_BONE[:3, 3], [0.09, 0.0, -0.03], atol=1e-6)
     assert np.allclose(rig.WEAPON_BONE[:3, :3] @ rig.WEAPON_BONE[:3, :3].T, np.eye(3), atol=1e-5)
+
+
+class _Legs:
+    """A made-up skeleton 1.7 m tall, standing, facing -Z."""
+    def __init__(self):
+        at = {"Hips": (None, [0, 1.0, 0]), "Spine": ("Hips", [0, 1.1, 0]), "Spine1": ("Spine", [0, 1.2, 0]),
+              "Neck": ("Spine1", [0, 1.5, 0])}
+        for side, s in (("Left", -1), ("Right", 1)):
+            at |= {f"{side}UpLeg": ("Hips", [s * 0.1, 0.95, 0]), f"{side}Leg": (f"{side}UpLeg", [s * 0.1, 0.52, -0.02]),
+                   f"{side}Foot": (f"{side}Leg", [s * 0.1, 0.1, 0]), f"{side}ToeBase": (f"{side}Foot", [s * 0.1, 0.03, -0.13]),
+                   f"{side}Arm": ("Spine1", [s * 0.18, 1.4, 0]), f"{side}ForeArm": (f"{side}Arm", [s * 0.45, 1.4, 0]),
+                   f"{side}Hand": (f"{side}ForeArm", [s * 0.7, 1.4, 0]), f"{side}HandIndex1": (f"{side}Hand", [s * 0.8, 1.4, 0])}
+        self.names, self.parent = list(at), {n: p for n, (p, _) in at.items()}
+        self.rest = {n: trimesh.transformations.translation_matrix(x) for n, (_, x) in at.items()}
+
+
+class _Crouch:
+    """Clips with a standing idle and a crouch that keeps the right knee off the ground."""
+    by_name = {rig.RELAXED_CLIP: 1, rig.KNEEL_CLIP: 1}
+
+    def __init__(self, r):
+        p = rig.Poser(r)
+        drop = trimesh.transformations.translation_matrix([0, -0.6, 0.15])
+        p.ik("LeftUpLeg", "LeftLeg", "LeftFoot", [-0.15, 0.1, -0.2], pole=[0, 0.3, -1])
+        p.ik("RightUpLeg", "RightLeg", "RightFoot", [0.1, 0.19, 0.2], pole=[1, -0.5, -1])
+        D = p.solve(drop)
+        self.poses = {rig.RELAXED_CLIP: dict(r.rest), rig.KNEEL_CLIP: {n: D[n] @ r.rest[n] for n in r.names}}
+
+    def pose(self, clip, t=0.0, lower=None):
+        return {n: m.copy() for n, m in self.poses[clip].items()}
+
+
+def test_kneeling_without_a_weapon_puts_the_knee_on_the_ground():
+    r = _Legs()
+    clips = _Crouch(r)
+    crouch = clips.pose(rig.KNEEL_CLIP)
+    assert crouch["RightLeg"][1, 3] > 0.15                      # the game's own knee is up
+    for pose in ("aim_kneel", "ready_kneel"):
+        for given in (clips, None):                             # with the game's clips and without
+            D, w = rig.build_pose(r, pose, None, 0.15, clips=given)
+            at = {n: rig.apply(D[n], r.rest[n][:3, 3]) for n in r.names}
+            assert w is None
+            assert at["Hips"][1] < 0.6
+            assert abs(at["RightLeg"][1] - rig.KNEE_M) < 0.03
+            assert min(p[1] for p in at.values()) > 0.0
+            assert at["LeftLeg"][1] > 0.4 and abs(at["LeftFoot"][1] - 0.1) < 0.01
+    D, _ = rig.build_pose(r, "aim_kneel", None, 0.15, clips=clips, knee=0.11, toes=0.02)     # thick pads
+    at = {n: rig.apply(D[n], r.rest[n][:3, 3]) for n in r.names}
+    assert np.isclose(at["RightLeg"][1], 0.11, atol=1e-3)
+    assert np.isclose(at["RightFoot"][1], crouch["RightFoot"][1, 3] + 0.02, atol=1e-6)
+    for n in ("LeftFoot", "Neck", "LeftHand"):                  # the rest is the game's own pose
+        assert np.allclose(at[n], crouch[n][:3, 3], atol=1e-6)
+
+
+def test_standing_without_a_weapon_is_the_relaxed_pose():
+    r = _Legs()
+    clips = _Crouch(r)
+    for pose in ("aim_stand", "ready_stand"):
+        D, _ = rig.build_pose(r, pose, None, 0.15, clips=clips)
+        assert all(np.allclose(D[n], np.eye(4), atol=1e-9) for n in r.names)
+
+
+def test_touching_finds_the_lowest_points_of_a_kneeling_figure():
+    r = _Legs()
+    D, _ = rig.build_pose(r, "aim_kneel", None, 0.15, clips=_Crouch(r))
+    at = {n: rig.apply(D[n], r.rest[n][:3, 3]) for n in r.names}
+    points = np.array([at["LeftFoot"] - [0, 0.11, 0], at["RightLeg"] - [0, 0.05, 0], at["RightToeBase"] - [0, 0.02, 0],
+                       at["Neck"]])
+    sole, knee, toes = rig.touching(r, D, points)
+    assert np.allclose([sole, knee, toes], points[:3, 1])
