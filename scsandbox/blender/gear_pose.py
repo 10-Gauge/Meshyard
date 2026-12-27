@@ -339,6 +339,7 @@ try:
         reset()
         return moves
 
+    ground_clips = []   # the landing gear action's clips, when they move the ship but not its legs
     if kind in ("gear", "landed") and leg_clips:
         # The landing gear action can play a clip that leaves the legs alone (the Ironclad's
         # only lifts a dummy, the Intrepid has none): each leg then has clips of its own.

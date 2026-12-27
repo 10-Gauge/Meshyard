@@ -154,3 +154,11 @@ def test_exported_gear_up_needs_legs_that_are_in(tmp_path, monkeypatch):
         (tmp_path / "landed.json").write_text(json.dumps(
             {"version": gear.POSE_VERSION, "blender": {"objects": {"a": {}}, "gear_down": True, "legs_lift": lift}}))
         assert gear.exported_gear_up(None, {}) is up
+
+
+def test_ordinary_ship_exported_gear_down(tmp_path, monkeypatch):
+    objects, legs = ship(leg_z=-6)
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {n: -6.1 for n in legs})}
+    listed = [action("landing_gear_deploy", "Deploy")]
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
+    assert not landed.get("gear_down") and landed["objects"] == {}
