@@ -22,7 +22,7 @@ import re
 import struct
 from pathlib import Path
 
-from . import catalog, models, shipmaterials, tools
+from . import blendpaint, catalog, models, shipmaterials, tools
 from .installs import Install
 
 PALETTE_DIR = "libs/foundry/records/tintpalettes"
@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 39   # bump to repaint cached painted models
+LIVERY_VERSION = 40   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -328,6 +328,10 @@ def _source(sm: dict | None, slot: str = "TexSlot1") -> str:
     """The game's file for one of a submaterial's textures, lower case."""
     return next((str(t.get("source_path") or "").replace("\\", "/").lower().removeprefix("data/")
                  for t in (sm or {}).get("texture_slots") or [] if t.get("slot") == slot), "")
+
+
+def _texture_file(sm: dict | None, slot: str) -> str | None:
+    return next((t.get("export_path") for t in (sm or {}).get("texture_slots") or [] if t.get("slot") == slot), None)
 
 
 def _param(sm: dict, name: str, default: float) -> float:
@@ -1130,6 +1134,52 @@ def _off_skin(m: dict, b: dict | None, sm: dict, ch: str | None) -> dict | None:
     return b
 
 
+def _plain_white(doc: dict, bin_: bytes, m: dict) -> bool:
+    """Whether the export left a material plain white: no color, and an all white picture."""
+    import io
+
+    from PIL import Image
+    pbr, ex = m["pbrMetallicRoughness"], m.get("extras") or {}
+    if min((pbr.get("baseColorFactor") or [1.0] * 3)[:3]) < 0.99 or m.get("alphaMode", "OPAQUE") != "OPAQUE":
+        return False
+    if any(min(c) < 0.95 for c in (ex.get(models.TONE) or {}).values()):
+        return False        # (what a print's model knows of the picture)
+    tex = pbr.get("baseColorTexture")
+    if not tex:
+        return True
+    try:
+        view = doc["bufferViews"][doc["images"][doc["textures"][tex["index"]]["source"]]["bufferView"]]
+        off = view.get("byteOffset", 0)
+        with Image.open(io.BytesIO(bin_[off:off + view["byteLength"]])) as img:
+            return min(lo for lo, _ in img.convert("RGB").getextrema()) >= 250
+    except (KeyError, IndexError, OSError, ValueError):
+        return False
+
+
+def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, root: Path | None) -> tuple[bool, bytes]:
+    """Draw the second paint layer of an older panel (see blendpaint) where it changes the
+    panel's look. The picture stays when it can carry the new color. Returns (done, binary)."""
+    look = blendpaint.layered_look(doc, bin_, mi, sm, root)
+    if look is None:
+        return False, bin_
+    paint, shine, picture = look
+    color = _finish_color(paint, shine)
+    metal = _metal_paint(paint, shine)
+    exported = [c * t for c, t in zip(_diffuse(sm) or [1.0] * 3, picture)]
+    if not blendpaint.differs(color, exported):
+        return False, bin_
+    pbr = doc["materials"][mi]["pbrMetallicRoughness"]
+    if "baseColorTexture" in pbr:
+        factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
+        same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
+        if same and max(factor) <= 1.0:
+            color = factor
+        else:
+            pbr.pop("baseColorTexture")     # too dark to show it, or another skin's
+    pbr["baseColorFactor"], pbr["metallicFactor"] = [*color, 1.0], 1.0 if metal else 0.0
+    return True, bin_
+
+
 def _drop_material(doc: dict, gone: set[int]) -> None:
     """Take the faces in these materials out of the model."""
     empty = set()
@@ -1501,6 +1551,11 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 gone.add(mi)
                 changed += 1
                 continue
+        if ch is None and m.get("alphaMode", "OPAQUE") == "OPAQUE":
+            done, bin_ = _second_layer(doc, bin_, mi, b, sm, root)
+            if done:
+                changed += 1
+                continue
         metal = models.bare_metal_color(sm) if ch is None else None
         spec = metal or (_layer_spec(sm) if ch is None and _bare_metal(sm) else None)
         # no paint color and a map that is dark by itself: that is its color
@@ -1554,6 +1609,19 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 pbr["baseColorFactor"] = [*tint, cur[3] if len(cur) > 3 else 1.0]
                 pbr["metallicFactor"] = 0.0
                 touched = True
+            elif not keep and _plain_white(doc, bin_, m):
+                rel = blendpaint.layer_picture(sm, root)
+                if rel and "baseColorTexture" in pbr:
+                    bin_, ti = _add_texture(doc, bin_, (root / rel).read_bytes())
+                    pbr["baseColorTexture"] = {**pbr["baseColorTexture"], "index": ti}
+                elif rel:       # a print's model has no images: the color the parts show of it
+                    seen = blendpaint.average_seen(doc, bin_, mi, root, rel)
+                    pbr["baseColorFactor"] = [*seen, 1.0]
+                if rel:
+                    ex.pop(models.TONE, None)
+                    if not _bare_metal(sm):
+                        pbr["metallicFactor"] = 0.0
+                    touched = True
         if liv is not None and root is not None:
             # the livery's own color texture, where it differs from the base material's
             tex = _texture(sm, "base_color", "TexSlot1")

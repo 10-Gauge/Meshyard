@@ -1,0 +1,85 @@
+import numpy as np
+from PIL import Image
+
+from scsandbox import blendpaint, models, paints
+
+
+def _panel(tmp_path, **params):
+    """A panel like the Avenger Renegade's: near black under yellow, mixed by a mask."""
+    for name, v in (("bare", 20), ("over", 180), ("mask", 184)):
+        Image.new("RGB", (8, 8), (v, v, v)).save(tmp_path / f"{name}.png")
+    return {"shader_family": "Illum", "texture_slots": [
+        {"slot": "TexSlot1", "role": "base_color", "export_path": "bare.png"},
+        {"slot": "TexSlot9", "role": "alternate_base_color", "export_path": "over.png"},
+        {"slot": "TexSlot12", "role": "unknown", "export_path": "mask.png"}],
+        "authored_attributes": [{"name": "StringGenMask", "value": "%NORMAL_MAP%BLENDLAYER%VERTCOLORS"},
+                                {"name": "Diffuse", "value": "0.17,0.17,0.17"}, {"name": "Specular", "value": "0.076,0.076,0.076"}],
+        "public_params": {"BlendFactor": 3.21, "BlendFalloff": 2, "BlendLayer2DiffuseColor": "0.59,0.258,0.003",
+                          "BlendLayer2SpecularColor": "0.27,0.122,0.0027", **params}}
+
+
+def _model(alpha: int):
+    """Two triangles, one with each half of the vertices."""
+    pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    col = np.array([[255, 0, 200, alpha]] * 3, np.uint8)
+    uv = np.array([[0.1, 0.1]] * 3, np.float32)
+    parts = [a.tobytes() for a in (pos, col, uv)]
+    views, at = [], 0
+    for p in parts:
+        views.append({"buffer": 0, "byteOffset": at, "byteLength": len(p)})
+        at += len(p)
+    acc = [{"bufferView": i, "componentType": c, "count": 3, "type": t}
+           for i, (c, t) in enumerate(((5126, "VEC3"), (5121, "VEC4"), (5126, "VEC2")))]
+    doc = {"accessors": acc, "bufferViews": views, "materials": [
+        {"name": "ship_mtl_panel", "extras": {"source_name": "panel"}, "pbrMetallicRoughness": {
+            "baseColorFactor": [0.17, 0.17, 0.17, 1], "metallicFactor": 1.0}}],
+        "meshes": [{"primitives": [{"material": 0, "attributes": {"POSITION": 0, "COLOR_0": 1, "TEXCOORD_0": 2}}]}]}
+    return doc, b"".join(parts)
+
+
+def test_the_blend_follows_vertex_alpha_and_mask(tmp_path):
+    sm = _panel(tmp_path)
+    doc, bin_ = _model(118)
+    alpha = blendpaint.vertex_alpha(doc, bin_, 0)
+    assert np.allclose(alpha, 118 / 255)
+    want = min(1.0, (118 / 255 * 184 / 255 * 4.21) ** 2)
+    assert abs(blendpaint.blend(sm, tmp_path, alpha) - want) < 1e-6
+    assert blendpaint.blend(sm, tmp_path, np.zeros(4)) == 0.0
+
+
+def test_the_second_layer_colors_the_panel(tmp_path):
+    """The Avenger Renegade's yellow and the Valkyrie CitizenCon's copper were near black."""
+    sm = _panel(tmp_path)
+    pal = {**paints.NO_PALETTE}
+    doc, bin_ = _model(200)
+    paints.repaint(doc, bin_, pal, pal, ("ship", {"panel": sm}, None), tmp_path)
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    r, g, b = pbr["baseColorFactor"][:3]
+    assert r > 0.25 and 0.3 < g / r < 0.6 and b < 0.05 and pbr["metallicFactor"] == 1.0
+    doc, bin_ = _model(0)       # the first layer shows: nothing to add but the near black
+    paints.repaint(doc, bin_, pal, pal, ("ship", {"panel": sm}, None), tmp_path)
+    assert max(doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3]) < 0.1
+
+
+def test_layers_that_look_alike_stay_as_exported(tmp_path):
+    sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="0.04,0.04,0.04")
+    doc, bin_ = _model(255)
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+
+
+def test_a_plain_white_atlas_shows_its_layers_picture(tmp_path):
+    """The Nova's missile launchers were white."""
+    a = np.zeros((8, 8, 3), np.uint8)
+    a[4:] = 255
+    a[:4] = 50
+    Image.fromarray(a).save(tmp_path / "atlas.png")
+    sm = {"shader_family": "HardSurface", "layer_manifest": [{"diffuse_export_path": "atlas.png", "authored_attributes": [
+        {"name": "TintColor", "value": "1,1,1"}, {"name": "PaletteTint", "value": "0"}]}]}
+    doc, bin_ = _model(255)
+    doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = [1, 1, 1, 1]
+    doc["materials"][0]["extras"][models.TONE] = {"": [1.0, 1.0, 1.0]}
+    pal = {**paints.NO_PALETTE}
+    paints.repaint(doc, bin_, pal, pal, ("ship", {"panel": sm}, None), tmp_path)
+    m = doc["materials"][0]
+    assert np.allclose(m["pbrMetallicRoughness"]["baseColorFactor"][:3], paints._linear(50), atol=1e-3)
+    assert models.TONE not in m["extras"] and m["pbrMetallicRoughness"]["metallicFactor"] == 0.0
