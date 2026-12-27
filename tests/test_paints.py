@@ -687,3 +687,20 @@ def test_paints_work_on_a_ship_with_no_default_colors_anywhere(tmp_path, monkeyp
     glb, look = _jump(tmp_path, monkeypatch, [])
     assert look("")[0] == glb                                             # as exported
     assert look("Paint_Jump_Gold")[1][0] == round(paints._linear(10), 4)
+
+
+def test_a_white_layer_tint_leaves_the_panel_its_own_color():
+    """The 890 Jump's dark gray stern panels have their gray in the material, not the layer."""
+    sub = lambda tint: {"layer_manifest": [{"authored_attributes": [  # noqa: E731
+        {"name": "PaletteTint", "value": "0"}, {"name": "TintColor", "value": tint}]}]}
+    pal = _pal([238] * 3, [53] * 3, [91] * 3)
+
+    def shown(base, liv=None, **extras):
+        doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel", **extras},
+                              "pbrMetallicRoughness": {"baseColorFactor": [0.12, 0.12, 0.12, 1]}}]}
+        paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": sub(base)}, {"Panel": sub(liv)} if liv else None))
+        return doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][0]
+    assert shown("1,1,1") == shown("1,1,1", "1,1,1") == 0.12
+    assert shown("0.3,0.3,0.3") == 0.3
+    assert shown("0.3,0.3,0.3", "1,1,1") == 1.0         # a livery that whitens the panel
+    assert shown("1,1,1", palette_tint=2) == 1.0        # exported in a wear layer's paint

@@ -39,7 +39,7 @@ PLAIN_SPEC = (0.065, 0.14)
 # how dark a stencil's marked areas make the paint under them (1 = no change)
 STENCIL_TONE = 0.45
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 34   # bump to repaint cached painted models
+LIVERY_VERSION = 35   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -968,7 +968,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             # no palette entry: the main layer's own tint (a livery may recolor the panel
             # this way; the export sometimes takes a wear layer's palette color instead)
             tint = _layer_tint(sm)
-            if tint and (not keep or ex.get("palette_tint") or tint != _layer_tint(b)):
+            # a white one the livery leaves alone says nothing: the color is the material's
+            # own, as exported (the 890 Jump's dark gray stern panels came out light)
+            blank = tint and min(tint) > 0.99 and tint == _layer_tint(b) and not ex.get("palette_tint")
+            if tint and not blank and (not keep or ex.get("palette_tint") or tint != _layer_tint(b)):
                 cur = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
                 pbr["baseColorFactor"] = [*tint, cur[3] if len(cur) > 3 else 1.0]
                 pbr["metallicFactor"] = 0.0
