@@ -313,3 +313,16 @@ def test_lashes_are_drawn_but_not_printed(monkeypatch, tmp_path):
     assert printprep.OVERLAY_MATERIAL.search(lash.visual.material.name)
     brow, = p._hair([card], "x.mtl", "eyebrows")
     assert not printprep.OVERLAY_MATERIAL.search(brow.visual.material.name)
+
+
+def test_both_sides_of_a_visor_keep_their_normals():
+    import numpy as np
+
+    from scsandbox import skinpaint
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]] * 2, float)
+    n = skinpaint.smooth_normals(v, np.array([[0, 1, 2], [3, 5, 4]]))
+    assert np.allclose(n[:3], [0, 0, 1]) and np.allclose(n[3:], [0, 0, -1])
+    turned = skinpaint.turn_along(n, n, n @ np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]], float))
+    assert np.allclose(np.linalg.norm(turned, axis=1), 1) and np.allclose(turned[0], -turned[3])
+    # nothing known about the turn (a point without triangles): left as it is, never zero
+    assert np.allclose(skinpaint.turn_along(n, n * 0, n * 0), n)

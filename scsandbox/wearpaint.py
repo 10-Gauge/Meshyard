@@ -23,7 +23,7 @@ import numpy as np
 from . import models, tools
 from .installs import Install
 
-VERSION = 4         # bump when these colors change, so painted models are exported again
+VERSION = 5         # bump when these colors change, so painted models are exported again
 METAL_SPEC = 0.2    # a specular color this bright is metal: the color you see
 PLAIN_SPEC = 0.04   # what anything that isn't metal reflects
 # The blend map's red, green and blue place layers 1 to 3 and what they leave is layer 4.
@@ -225,6 +225,16 @@ def _decal_images(sheet: np.ndarray, color: list[float], metal: bool, uvs: list[
     return image, shine, [((uv - np.array([x0 / w, y0 / h])) * scale).astype(np.float32) for uv in moved]
 
 
+def glass_color(mat: dict) -> list[float] | None:
+    """The tint of a visor, which the export leaves white; None for clear glass, one that
+    takes a palette's color, and everything else."""
+    if str((mat.get("extras") or {}).get("shader") or "").lower() != "glasspbr":
+        return None
+    said = {a.get("name"): str(a.get("value") or "") for a in _semantic(mat).get("authored_attributes") or []}
+    tint = _floats(said.get("Diffuse"), 3)
+    return tint if tint and min(tint) < 0.99 and "USE_TINT_PALETTE" not in said.get("StringGenMask", "").upper() else None
+
+
 def hair_color(params: dict) -> list[float]:
     """The middle color of a head of hair from its melanin and dye (the hair shader's
     own formula, taken for the average hair)."""
@@ -326,6 +336,12 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
             pbr = m.setdefault("pbrMetallicRoughness", {})
             alpha = (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]
             pbr["baseColorFactor"] = [*hair_color(_semantic(m).get("public_params") or {}), alpha]
+            painted.add(mi)
+
+        glass = glass_color(m)
+        if glass and min((m.setdefault("pbrMetallicRoughness", {}).get("baseColorFactor") or [1, 1, 1])[:3]) > 0.99:
+            alpha = (m["pbrMetallicRoughness"].get("baseColorFactor") or [1, 1, 1, 1])[3]
+            m["pbrMetallicRoughness"]["baseColorFactor"] = [*glass, alpha]
             painted.add(mi)
 
     for mesh in doc.get("meshes") or []:

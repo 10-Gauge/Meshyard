@@ -558,15 +558,19 @@ def _shows(alpha: np.ndarray, tri: np.ndarray) -> np.ndarray:
 
 
 def smooth_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Vertex normals that carry on over the seams where points of one spot are listed twice."""
+    """Vertex normals that carry on over the seams where points of one spot are listed twice.
+    The two sides of a pane (a visor) share their spots but keep their own."""
     _, spot = np.unique(np.round(vertices, 5), axis=0, return_inverse=True)
     spot = spot.reshape(-1)
     t = vertices[faces]
     n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
-    total = np.zeros((spot.max() + 1, 3))
+    total, size, own = np.zeros((spot.max() + 1, 3)), np.zeros(spot.max() + 1), np.zeros((len(vertices), 3))
     for k in range(3):
         np.add.at(total, spot[faces[:, k]], n)
-    return _unit(total)[spot]
+        np.add.at(size, spot[faces[:, k]], np.linalg.norm(n, axis=1))
+        np.add.at(own, faces[:, k], n)
+    against = np.linalg.norm(total, axis=1) < 0.2 * size
+    return _unit(np.where(against[spot][:, None], own, total[spot]))
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -579,4 +583,5 @@ def turn_along(normals: np.ndarray, before: np.ndarray, after: np.ndarray) -> np
     # Rodrigues' formula for the turn from `before` to `after`; opposite ones are left alone
     k = 1.0 / np.maximum(1.0 + cos, 1e-6)
     out = cos * normals + np.cross(axis, normals) + axis * (axis * normals).sum(axis=1, keepdims=True) * k
-    return _unit(np.where(cos > -0.999, out, normals))
+    known = np.minimum(np.linalg.norm(before, axis=1), np.linalg.norm(after, axis=1))[:, None] > 0.5
+    return _unit(np.where(known & (cos > -0.999), out, normals))

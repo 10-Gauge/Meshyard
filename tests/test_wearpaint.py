@@ -258,3 +258,12 @@ def test_worn_models_with_older_colors_are_made_again(tmp_path, monkeypatch):
     monkeypatch.setattr(wearpaint, "_means_loader", lambda *a: lambda layer: None)
     wearpaint.paint_worn(glb, None, {})
     assert wearpaint.is_current(glb) and not models._old_worn_colors(None, item, glb)
+
+
+def test_a_visor_takes_the_tint_of_its_glass():
+    def glass(diffuse, flags="%REFRACTION"):
+        return {"pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]}, "extras": {"shader": "GlassPBR", "semantic": {
+            "authored_attributes": [{"name": "Diffuse", "value": diffuse}, {"name": "StringGenMask", "value": flags}]}}}
+    doc = {"materials": [glass("0.1,0.2,0.5"), glass("1,1,1"), glass("0.1,0.2,0.5", "%USE_TINT_PALETTE")]}
+    wearpaint.paint_doc(doc, b"", lambda p: None)
+    assert [m["pbrMetallicRoughness"]["baseColorFactor"][:3] for m in doc["materials"]] == [[.1, .2, .5], [1, 1, 1], [1, 1, 1]]
