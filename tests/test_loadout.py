@@ -316,8 +316,10 @@ def test_slots_know_the_bone_and_offset_of_their_port(build):
         {"_Type_": "SItemPortContainerComponentParams", "Ports": [
             {"Name": "turret_upper_left", "AttachmentImplementation": {
                 "_Type_": "SItemPortDefAttachmentImplementationBone", "Helper": {
-                    "Helper": {"Name": "turret_left"}, "Offset": {
-                        "Position": {"x": -0.4, "y": 0, "z": 0}, "Rotation": {"x": 0, "y": 90, "z": 0}}}}}]},
+                    "_Type_": "SItemPortDefHelperNode", "Helper": {
+                        "_Type_": "SItemPortDefHelper", "Name": "turret_left", "Offset": {
+                            "_Type_": "QuatT", "Rotation": {"_Type_": "Ang3", "x": 0, "y": 90, "z": 0},
+                            "Position": {"_Type_": "Vec3", "x": -0.4, "y": 0, "z": 0}}}, "SubHelpers": []}}}]},
         {"_Type_": "SEntityComponentDefaultLoadoutParams", "loadout": {"entries": [
             _entry("turret_upper_left", "BEHR_LaserCannon_S3"), _entry("bare", "BEHR_LaserCannon_S3")]}}]
     docked = {"_RecordName_": "EntityClassDefinition.TEST_Docked", "_RecordValue_": {"Components": [

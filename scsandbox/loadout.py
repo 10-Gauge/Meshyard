@@ -97,11 +97,10 @@ def _ports(record: dict) -> dict[str, dict]:
         for p in (c.get("Ports") if isinstance(c, dict) else None) or []:
             if not isinstance(p, dict) or not p.get("Name"):
                 continue
-            helper = (p.get("AttachmentImplementation") or {}).get("Helper") or {}
-            bone = helper.get("Helper") or {}
-            offset = helper.get("Offset") or {}
+            bone = ((p.get("AttachmentImplementation") or {}).get("Helper") or {}).get("Helper") or {}
+            offset = bone.get("Offset") or {}
             out.setdefault(str(p["Name"]).lower(), {
-                "bone": str(bone.get("Name") or "") if isinstance(bone, dict) else "",
+                "bone": str(bone.get("Name") or ""),
                 "at": _xyz(offset.get("Position")), "turn": _xyz(offset.get("Rotation"))})
     return out
 
