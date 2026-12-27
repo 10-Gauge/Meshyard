@@ -162,3 +162,16 @@ def test_ordinary_ship_exported_gear_down(tmp_path, monkeypatch):
     listed = [action("landing_gear_deploy", "Deploy")]
     landed = run(tmp_path, monkeypatch, "landed", objects, clips, listed)
     assert not landed.get("gear_down") and landed["objects"] == {}
+
+
+def test_a_clip_with_the_same_file_name_from_another_ship_is_not_played(tmp_path, monkeypatch):
+    # the F7A Mk II: an older Hornet's clip shares the name of its own, moves more and
+    # scatters the legs
+    objects, legs = ship(leg_z=-6)
+    old = "animations/ships/f7a/landing_gear_deploy.caf"
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {n: -6.1 for n in legs}),
+             old: ({n: -20 for n in legs} | {"belly_fin": 9}, {n: -20 for n in legs} | {"belly_fin": 9})}
+    listed = [action("landing_gear_deploy", "Deploy"), action(old, "Deploy")]
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, listed)
+    assert set(up["objects"]) == set(legs) and up["objects"][legs[0]]["posed"][2][3] == -2
+    assert not run(tmp_path, monkeypatch, "landed", objects, clips, listed).get("gear_down")

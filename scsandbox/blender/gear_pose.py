@@ -75,6 +75,15 @@ try:
     try:
         with open(os.path.join(os.path.dirname(bpy.data.filepath), "scene.json"), encoding="utf-8") as f:
             listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+        # Two clips can share a file name: the F7A Mk II's own "landing_gear_deploy" and the
+        # old ".../hornet/f7a/landing_gear_deploy.caf" left in its folder. The game's actions
+        # are matched by that name, so both look tagged, but the one listed by its bare name
+        # is the ship's. The other was made for different legs and scatters them.
+        own = {str(a.get("name") or "").lower() for a in listed if a.get("fragments")}
+        stray = {a["name"] for a in listed if "/" in str(a.get("name") or "") and a.get("fragments")
+                 and re.sub(r"\.caf$", "", a["name"].lower().rsplit("/", 1)[-1]) in own}
+        listed = [a for a in listed if a.get("name") not in stray]
+        names = [n for n in names if re.sub(r"^fragment:\d+:", "", n) not in stray]
         for a in listed:
             if str(a.get("name") or "").startswith("item_") and a.get("sources"):
                 path = str(a["sources"][0].get("skeleton_path") or "")
