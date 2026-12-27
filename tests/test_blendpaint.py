@@ -71,7 +71,7 @@ def test_the_second_layers_shine_picture_counts(tmp_path):
     slot = {"slot": "TexSlot10", "role": "unknown", "export_path": "shine.png"}
     sm["texture_slots"].append(slot)
     assert max(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[1]) < 0.05
-    doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+    doc["materials"][0]["pbrMetallicRoughness"].update(baseColorTexture={"index": 0}, metallicFactor=0.0)
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
     slot["export_path"] = None      # a picture that didn't export: leave the panel alone
     assert blendpaint.layered_look(doc, bin_, 0, sm, tmp_path) is None
@@ -81,8 +81,12 @@ def test_layers_that_look_alike_stay_as_exported(tmp_path):
     sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="0.04,0.04,0.04")
     doc, bin_ = _model(255)
     pbr = doc["materials"][0]["pbrMetallicRoughness"]
-    pbr["baseColorTexture"] = {"index": 0}
+    pbr["baseColorTexture"], pbr["metallicFactor"] = {"index": 0}, 0.0
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+    # paint that was exported as metal (the Renegade's black panels) keeps its picture
+    pbr["metallicFactor"] = 1.0
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
+    assert pbr["metallicFactor"] == 0.0 and "baseColorTexture" in pbr and max(pbr["baseColorFactor"]) <= 1.0
     # a print's model without the picture would show the bare tint (the 890's atlas)
     del pbr["baseColorTexture"]
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True

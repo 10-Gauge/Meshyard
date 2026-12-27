@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 42   # bump to repaint cached painted models
+LIVERY_VERSION = 43   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -1185,19 +1185,21 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     metal = _metal_paint(paint, shine)
     pbr, ex = doc["materials"][mi]["pbrMetallicRoughness"], doc["materials"][mi].get("extras") or {}
     same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
+    alike = False
     if "baseColorTexture" in pbr or ex.get(models.TONE):
         # (a panel exported as metal has its shine color on it: the Idris's atlas was too light)
         tint = pbr.get("baseColorFactor") if same else _diffuse(sm)
-        if not blendpaint.differs(color, [c * t for c, t in zip(tint or [1.0] * 3, picture)]):
+        alike = not blendpaint.differs(color, [c * t for c, t in zip(tint or [1.0] * 3, picture)])
+        if alike and metal == (float(pbr.get("metallicFactor", 1.0)) > 0.5):
             return False, bin_
     # (without either nothing here tells of the picture: a print would show the bare tint)
     factor = [c / max(t, 1e-4) for c, t in zip(color, picture)]
     fits = same and max(factor) <= 1.1      # (a touch too bright is no reason to lose it)
-    if "baseColorTexture" in pbr and same and not fits \
+    if "baseColorTexture" in pbr and same and not fits and not alike \
             and blendpaint.varied(doc, bin_, mi, sm, root) > blendpaint.ATLAS:
         return False, bin_      # one color would lose the atlas's many (the Hawk's landing gear)
     if "baseColorTexture" in pbr:
-        if fits:
+        if fits or same and alike:
             color = [min(c, 1.0) for c in factor]
         else:
             pbr.pop("baseColorTexture")     # too dark to show it, or another skin's
