@@ -124,12 +124,15 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
     if root is None or sm.get("shader_family") != "Illum" or "%BLENDLAYER" not in str(attrs.get("StringGenMask") or "") \
             or first is None or second is None:
         return None
+    if any(t.get("slot") == "TexSlot10" and not t.get("export_path") for t in sm.get("texture_slots") or []):
+        return None         # its shine is in a picture we don't have
     w = blend(sm, root, vertex_alpha(doc, bin_, material))
     two = _slot(sm, "TexSlot9")
     picture = _mean(root, two or _slot(sm, "TexSlot1"))         # the export shows the second one's
     mix = lambda a, ta, b, tb: [(1 - w) * x * tx + w * y * ty for x, tx, y, ty in zip(a, ta, b, tb)]  # noqa: E731
     color = mix(first, _mean(root, _slot(sm, "TexSlot1")), second, _mean(root, two, NO_PICTURE))
-    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, _mean(root, _slot(sm, "TexSlot4")), shine2 or [0.04] * 3, [1.0] * 3)
+    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, _mean(root, _slot(sm, "TexSlot4")), shine2 or [0.04] * 3,
+                _mean(root, _slot(sm, "TexSlot10")))        # (often white times a dark picture: leather, atlases)
     return color, shine, picture
 
 

@@ -61,6 +61,20 @@ def test_the_second_layer_colors_the_panel(tmp_path):
     assert max(doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3]) < 0.1
 
 
+def test_the_second_layers_shine_picture_counts(tmp_path):
+    """The Hawk's and Corsair's atlases turned into white chrome."""
+    sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="1,1,1")
+    doc, bin_ = _model(255)
+    assert min(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[1]) > 0.9
+    Image.new("RGB", (8, 8), (40, 40, 40)).save(tmp_path / "shine.png")
+    slot = {"slot": "TexSlot10", "role": "unknown", "export_path": "shine.png"}
+    sm["texture_slots"].append(slot)
+    assert max(blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[1]) < 0.05
+    assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is False
+    slot["export_path"] = None      # a picture that didn't export: leave the panel alone
+    assert blendpaint.layered_look(doc, bin_, 0, sm, tmp_path) is None
+
+
 def test_layers_that_look_alike_stay_as_exported(tmp_path):
     sm = _panel(tmp_path, BlendLayer2DiffuseColor="0.17,0.17,0.17", BlendLayer2SpecularColor="0.04,0.04,0.04")
     doc, bin_ = _model(255)
