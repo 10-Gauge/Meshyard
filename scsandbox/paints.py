@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 45   # bump to repaint cached painted models
+LIVERY_VERSION = 46   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -1230,6 +1230,8 @@ def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, roo
     paint, shine, picture = look
     color = _finish_color(paint, shine)
     metal = _metal_paint(paint, shine)
+    if blendpaint.colored_metal(sm):
+        color, metal = shine, True
     pbr, ex = doc["materials"][mi]["pbrMetallicRoughness"], doc["materials"][mi].get("extras") or {}
     same = all(_texture_file(sm, k) == _texture_file(b, k) for k in ("TexSlot1", "TexSlot9"))
     alike = False

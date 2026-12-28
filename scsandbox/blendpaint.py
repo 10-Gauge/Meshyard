@@ -25,6 +25,11 @@ SPOTS = 20_000
 BRUSHED_SHINE = 0.262
 DULL_SHINE = 0.06       # (the brushed panels that are dark on purpose have more than this)
 LIGHT_PAINT = 0.1
+# bare colored metal: next to no paint, and a shine this bright and this far from gray (0-1).
+# A brighter one counts on its picture: the ROC-DS's wheel rings (0.4) are dark brass.
+BLACK_PAINT = 0.03
+METAL_SHINE = (0.1, 0.3)
+METAL_COLOR = 0.55
 
 
 def _attrs(sm: dict) -> dict:
@@ -138,6 +143,19 @@ def _dulled_metal(sm: dict, paint: list[float], shine: list[float] | None) -> bo
         and max(paint) > LIGHT_PAINT and shine is not None and max(shine) < DULL_SHINE
 
 
+def colored_metal(sm: dict) -> bool:
+    """Whether a panel's second layer is bare colored metal: black paint under a strongly
+    colored shine (the Nox's bronze frame, the Defender's copper). The game shows that
+    shine at full strength, brighter than its picture in TexSlot10 would leave it: with the
+    picture the frame came out near black. Measured against the Nox Kue's silver shells."""
+    params = sm.get("public_params") or {}
+    paint, shine = _rgb(params.get("BlendLayer2DiffuseColor")), _rgb(params.get("BlendLayer2SpecularColor"))
+    if not layered(sm) or paint is None or shine is None or not _slot(sm, "TexSlot10"):
+        return False
+    hi = max(shine)
+    return max(paint) < BLACK_PAINT and METAL_SHINE[0] <= hi < METAL_SHINE[1] and (hi - min(shine)) / hi >= METAL_COLOR
+
+
 def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | None) -> tuple[list, list, list] | None:
     """(paint color, shine color, average of the exported picture), all linear, of a panel
     with two layers; None for other panels and those that look as exported."""
@@ -165,7 +183,8 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
     mix = lambda a, ta, b, tb: [(1 - w) * x * tx + w * y * ty for x, tx, y, ty in zip(a, ta, b, tb)]  # noqa: E731
     color = mix(first, mean("TexSlot1"), second, mean("TexSlot9", NO_PICTURE))
     # (the second shine is often white times a dark picture: leather, atlases)
-    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, mean("TexSlot4"), shine2 or [0.04] * 3, mean("TexSlot10"))
+    shine = mix(_rgb(attrs.get("Specular")) or [0.04] * 3, mean("TexSlot4"), shine2 or [0.04] * 3,
+                [1.0] * 3 if colored_metal(sm) else mean("TexSlot10"))
     return color, shine, picture
 
 

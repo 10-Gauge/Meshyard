@@ -215,3 +215,26 @@ def test_brushed_metal_that_lost_its_shine_is_silver(tmp_path):
     for sm in (shell(BlendLayer2SpecularColor="0.091,0.091,0.091"), shell(BlendLayer2DiffuseColor="0,0,0"), plain):
         pbr = look(sm)
         assert pbr["metallicFactor"] == 0.0 and max(pbr["baseColorFactor"][:3]) < 0.1
+
+
+def test_a_bronze_shine_over_black_is_bronze(tmp_path):
+    """The Nox Kue's frame came out near black: its shine picture took three quarters away."""
+    def look(paint, shine, picture=True):
+        sm = _panel(tmp_path, BlendFactor=10.86, BlendFalloff=1.2, BlendLayer2DiffuseColor=paint, BlendLayer2SpecularColor=shine)
+        sm["authored_attributes"][1:] = [{"name": "Diffuse", "value": "0.004,0.004,0.003"}, {"name": "Specular", "value": "0,0,0"}]
+        if picture:
+            sm["texture_slots"].append({"slot": "TexSlot10", "export_path": "shine.png"})
+        doc, bin_ = _model(100)
+        paints.repaint(doc, bin_, {**paints.NO_PALETTE}, {**paints.NO_PALETTE}, ("ship", {"panel": sm}, None), tmp_path)
+        return blendpaint.colored_metal(sm), doc["materials"][0]["pbrMetallicRoughness"]
+    Image.new("RGB", (8, 8), (133, 133, 133)).save(tmp_path / "shine.png")
+    Image.new("RGB", (8, 8), (30, 30, 30)).save(tmp_path / "over.png")
+    hit, pbr = look("0.025,0.025,0.025", "0.171,0.112,0.063")
+    r, g, b = pbr["baseColorFactor"][:3]
+    assert hit and pbr["metallicFactor"] == 1.0
+    assert 0.12 < r < 0.18 and abs(g / r - 0.65) < 0.02 and abs(b / r - 0.37) < 0.02
+    assert not look("0.025,0.025,0.025", "0.171,0.14,0.12")[0]       # nearly gray
+    assert not look("0.1,0.08,0.06", "0.171,0.112,0.063")[0]         # a paint of its own
+    assert not look("0.025,0.025,0.025", "0.078,0.05,0.02")[0]       # a dull one
+    assert not look("0.025,0.025,0.025", "0.397,0.275,0.171")[0]     # the ROC-DS's wheel rings, dark brass
+    assert not look("0.025,0.025,0.025", "0.171,0.112,0.063", False)[0]
