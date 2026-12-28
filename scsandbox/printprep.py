@@ -617,10 +617,14 @@ class SurfacePaint:
             centers, lab, k = self._reduce(weight, colors)
         else:
             around = self._around_glass(seen, area, points) if points is not None else hull
+            # (at 2 mm a large print shows little more than the window's frame)
+            size = float(np.ptp(points, axis=0).max()) if points is not None else 0.0
+            reach = GLASS_AROUND_SIZE * size
+            wider = self._around_glass(seen, area, points, reach) if reach > GLASS_AROUND_MM else around
             centers, lab, k = self._reduce(hull, colors)
             centers, lab, _ = self._use_slots(centers, lab, hull, 0)       # (the glass comes before free filaments)
             k = len(centers)
-            tone, slot = self._glass_filament(centers, lab, weight, around)
+            tone, slot = self._glass_filament(centers, lab, weight, around, wider)
             if slot is None and k == colors:
                 # no room: the hull makes do with one color less. Where that would cost it its
                 # looks, any of its colors not near the glass will do for the glass
@@ -630,7 +634,7 @@ class SurfacePaint:
                 # two dark greys, three quarters of the ship, came out as one)
                 small = weight[self.glass].sum() < GLASS_WORTH * lost
                 if colors <= 3 or (lost >= HULL_SHARE * hull.sum() and (differ >= GLASS_DE or small)):
-                    slot = self._glass_filament(centers, lab, weight, around, any_color=True)[1]
+                    slot = self._glass_filament(centers, lab, weight, around, wider, any_color=True)[1]
                     if slot is None and small:      # nothing stands out: the one that does most
                         share = np.bincount(lab, weights=around, minlength=k)
                         slot = int(np.argmax(np.linalg.norm(_lab(centers) - _lab(centers[np.argmax(share)]), axis=1)))
@@ -641,7 +645,7 @@ class SurfacePaint:
                     if any(lab[a] != lab[b] and fewer[1][a] == fewer[1][b] for a, b in pairs):
                         fewer = _join(centers, lab, hull, i, j)
                     centers, lab, k = fewer
-                    tone, slot = self._glass_filament(centers, lab, weight, around)
+                    tone, slot = self._glass_filament(centers, lab, weight, around, wider)
             if slot is None:
                 centers, slot, k = np.vstack([centers, tone]), k, k + 1
             lab = np.where(self.glass, slot, lab)
@@ -774,19 +778,20 @@ class SurfacePaint:
         least = int(np.argmin(w))
         return least if w[least] < SPECK_SHARE * weight.sum() else None
 
-    def _around_glass(self, seen, area, points) -> np.ndarray:
-        """The printed area of each source color within GLASS_AROUND_MM of glass."""
+    def _around_glass(self, seen, area, points, reach: float | None = None) -> np.ndarray:
+        """The printed area of each source color within `reach` (GLASS_AROUND_MM) of glass."""
         from scipy.spatial import cKDTree
         pane = self.glass[seen]
-        dist, _ = cKDTree(points[pane]).query(points[~pane], distance_upper_bound=GLASS_AROUND_MM, workers=-1)
+        dist, _ = cKDTree(points[pane]).query(points[~pane], distance_upper_bound=reach or GLASS_AROUND_MM, workers=-1)
         near = np.isfinite(dist)
         return np.bincount(seen[~pane][near], weights=area[~pane][near], minlength=len(self.colors))
 
-    def _glass_filament(self, centers, lab, weight, around, any_color: bool = False):
+    def _glass_filament(self, centers, lab, weight, around, wider, any_color: bool = False):
         """(color for the glass, the hull filament that already serves or None). The ship's
         own glass color when it stands out from what surrounds it, else the first of
         GLASS_COLORS that does. any_color: take the hull filament nearest to it that
-        stands out, or a near black one, whatever its color."""
+        stands out, or a near black one, whatever its color. wider: like around, but farther
+        out on a large print."""
         share = np.bincount(lab, weights=around, minlength=len(centers))
         hull = _lab(centers)
         beside = share >= GLASS_AROUND_SHARE * max(share.sum(), 1e-9)
@@ -801,7 +806,8 @@ class SurfacePaint:
         apart = np.linalg.norm(_lab(tones)[:, None] - hull[None, beside], axis=2).min(axis=1)
         clear = np.nonzero(apart[:-1] >= GLASS_DE)[0]
         pick = int(clear[0]) if len(clear) else int(np.argmax(apart[:-1]))
-        tone = tones[pick if apart[pick] >= GLASS_DE_MIN else int(np.argmax(apart))]
+        pick = pick if apart[pick] >= GLASS_DE_MIN else int(np.argmax(apart))
+        tone = tones[pick]
         # a filament the hull uses elsewhere will do if it is about that color
         alike = np.linalg.norm(hull - _lab(tone), axis=1)
         apart = np.linalg.norm(hull[:, None] - hull[None, beside], axis=2).min(axis=1)
@@ -809,23 +815,28 @@ class SurfacePaint:
             # all of them touch the glass: at least not the one there is most of
             apart = np.linalg.norm(hull - hull[np.argmax(share)], axis=1)
             apart[apart >= GLASS_DE_MIN] += GLASS_DE
+        differ = np.linalg.norm(hull[:, None] - hull[None], axis=2) >= GLASS_DE
+        served = np.where(apart < GLASS_DE, np.inf, alike)
+        best = int(np.argmin(served))
+        gray = max(np.hypot(*hull[best][1:]), np.hypot(*_lab(tone)[1:]) if pick < len(own) else 0) < GLASS_TINT
+        if any_color or (gray and served[best] < GLASS_ALIKE_DE):
+            # nothing reads as a window like the hull's own black: with the frame around it a
+            # canopy is one dark shape, as long as there is another color outside. (Light gray
+            # is about the color of clear glass, and the Apollo Triage's windows went pale with it.)
+            black = np.linalg.norm(hull - _lab(np.array(GLASS_COLORS[0], float)), axis=1)
+            dark = int(np.argmin(black))
+            outside = np.bincount(lab, weights=wider, minlength=len(centers))
+            if black[dark] < GLASS_DE_MIN and differ[dark] @ outside >= GLASS_DARK_SHARE * outside.sum() > 0:
+                return tone, dark
         if any_color:
             # windows in the Apollo's stripe red look wrong: rather a color like glass, though a
             # little of what's around them is about the same
             odd = np.linalg.norm(hull[:, None] - _lab(np.array(GLASS_COLORS, float))[None], axis=2).min(axis=1) > GLASS_ODD_DE
-            clear_of = (np.linalg.norm(hull[:, None] - hull[None], axis=2) >= GLASS_DE) @ share
-            # nothing reads as a window like the hull's own black: with the frame around it a
-            # canopy is one dark shape, as long as there is another color outside
-            black = np.linalg.norm(hull - _lab(np.array(GLASS_COLORS[0], float)), axis=1)
-            dark = int(np.argmin(black))
-            if black[dark] < GLASS_DE_MIN and clear_of[dark] >= GLASS_DARK_SHARE * share.sum() > 0:
-                return tone, dark
+            clear_of = differ @ share
             fit = ~odd & (clear_of >= GLASS_CLEAR_SHARE * share.sum())
             if fit.any() and not (~odd & (apart >= GLASS_DE)).any():
                 return tone, int(np.argmax(np.where(fit, clear_of, -1.0)))
-        alike[apart < GLASS_DE] = np.inf
-        best = int(np.argmin(alike))
-        return tone, best if alike[best] < (np.inf if any_color else GLASS_ALIKE_DE) else None
+        return tone, best if served[best] < (np.inf if any_color else GLASS_ALIKE_DE) else None
 
     def _pattern_pairs(self, weight) -> list[tuple[int, int]]:
         """Pairs of colors that lie side by side in a pattern and can be told apart: a
@@ -914,10 +925,12 @@ GLASS_COLORS = [(28, 32, 38), (74, 104, 132), (150, 190, 215), (200, 140, 50)]  
 GLASS_DE = 25.0
 GLASS_DE_MIN = 15.0      # near enough to that to pass over amber, which looks least like glass
 GLASS_AROUND_MM = 2.0
+GLASS_AROUND_SIZE = 0.02 # ...or, for black windows, within this much of a large print's size
 GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
 GLASS_ODD_DE = 35.0      # a hull color this far from all of GLASS_COLORS looks odd as a window
 GLASS_CLEAR_SHARE = 0.8  # ...so one that shows against this much of the surroundings goes first
+GLASS_TINT = 10.0        # glass and hull colors with less color than this are gray
 GLASS_DARK_SHARE = 0.4   # a black window does with less: frames are black too
 HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
 SPLIT_DE = 11.0          # two colors sharing a filament get one each from this far apart (the PTV's

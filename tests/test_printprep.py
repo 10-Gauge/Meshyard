@@ -1529,6 +1529,59 @@ def test_a_stripe_is_measured_all_along_not_at_a_few_random_spots(monkeypatch):
     assert len(found) == 1
 
 
+def test_light_gray_does_not_make_pale_windows_where_the_hull_has_black():
+    """The Apollo Triage: light gray came close enough to clear glass to serve for it."""
+    import numpy as np
+    from scsandbox import printprep
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors = np.array([[28, 28, 28], [84, 96, 108], [172, 182, 190], [110, 40, 40], [124, 124, 124]], float)
+    black, blue, light, red, glass = range(5)
+    paint.glass = np.arange(5) == glass
+    paint.pattern_colors = []
+    points = np.zeros((5, 3))
+    around = np.array([200, 200, 15, 30, 0], float)
+    paint._around_glass = lambda *a: around
+    area = np.array([4000, 5000, 3000, 1500, 290], float)
+    # a gray like pale blue, and one like the glass itself
+    for hull, gray in (((84, 96, 108), (172, 182, 190)), ((13, 85, 85), (164, 164, 164))):
+        paint.colors[[blue, light]] = hull, gray
+        for colors in (4, 6):
+            paint.choose_filaments(np.arange(5), area, colors, points)
+            assert paint.slot[glass] == paint.slot[black], (gray, colors)
+    # glass with a color of its own keeps a filament like it
+    paint.colors[[blue, light, glass]] = (165, 164, 164), (200, 140, 50), (196, 134, 60)
+    paint.choose_filaments(np.arange(5), area, 4, points)
+    assert paint.slot[glass] == paint.slot[light]
+    # and clear glass a pale blue (the Railen)
+    paint.colors[[blue, light, glass]] = (84, 96, 108), (138, 194, 222), (138, 140, 142)
+    paint.choose_filaments(np.arange(5), area, 6, points)
+    assert paint.slot[glass] == paint.slot[light]
+    # and in a black hull black windows would be lost
+    paint.colors[[blue, light, glass]] = (84, 96, 108), (172, 182, 190), (124, 124, 124)
+    around = np.array([400, 30, 15, 0, 0], float)
+    paint.choose_filaments(np.arange(5), np.array([9000, 2000, 3000, 1500, 290], float), 4, points)
+    assert paint.slot[glass] != paint.slot[black]
+
+
+def test_windows_are_the_same_color_at_every_print_size():
+    """The Apollo Triage's were black at 100 mm and pale at 200: 2 mm around the glass there
+    is little more than its black frame."""
+    import numpy as np
+    from scsandbox import printprep
+    x, y = (v.ravel() for v in np.meshgrid(np.arange(-50, 50, 0.25), np.arange(-15, 15, 0.25)))
+    r = np.hypot(x, y)
+    # glass, its frame, the hull, and light gray far from the glass
+    seen = np.where(r < 4, 3, np.where(r < 5, 0, np.where(x < -30, 2, 1)))
+    for scale in (0.8, 1.0, 1.5, 2.0, 4.0):
+        paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+        paint.colors = np.array([[39, 39, 39], [158, 34, 34], [164, 164, 164], [124, 124, 124]], float)
+        paint.glass = np.arange(4) == 3
+        paint.pattern_colors = []
+        points = np.stack([x, y, np.zeros(len(x))], 1) * scale
+        paint.choose_filaments(seen, np.full(len(x), (0.25 * scale) ** 2), 4, points)
+        assert paint.slot[3] == paint.slot[0], scale
+
+
 def test_two_thin_lines_side_by_side_leave_one():
     """The 300i has a black line beside a gray one under each wing's front edge. The one that
     took over the other's room was taken away after that, and both were gone."""
