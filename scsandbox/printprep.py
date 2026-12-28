@@ -2212,7 +2212,10 @@ def hollow(g: Grid, wall_mm: float, keep_solid: np.ndarray | None = None) -> Non
 # roof, and a layer is about half a nozzle high.
 SOCKET_GAP = 0.21
 SOCKET_GAP_NOZZLES = 0.15
-SOCKET_TIP_R = 0.2      # what is left of the socket's radius at the end of its cone
+LYING_GAP = 0.08        # on top of that for a hole known to print upright (a ship lying flat)
+SOCKET_TIP_R = 0.2      # the flat tip of the cone that roofs a socket (from 0.3 on, some layer
+                        # heights get support under it)
+UPRIGHT_DEG = 40.0      # a hole leaning further than this from upright needs no cone at its end
 SOCKET_RIDGE_CUT = 0.15  # how much of the ridge's tip is cut off flat
 
 
@@ -2231,7 +2234,18 @@ class StandSpec:
     base_r: float
     base_t: float = 4.0
     clearance: float = SOCKET_GAP + SOCKET_GAP_NOZZLES * 0.4
-    cone: float = 0.0       # how far the socket's end runs on to a point
+    # the cone over the socket's end, 45 degrees steep in the print: its point, from the
+    # middle of the socket's mouth (None: a flat end), and the way it points
+    roof: tuple | None = None
+    up: tuple = (0.0, 0.0, 1.0)
+    ridge: tuple = (1.0, 0.0)   # the way the socket's ridges point, seen from below
+
+    @property
+    def reach(self) -> float:
+        """How far the socket goes into the model."""
+        if self.roof is None:
+            return self.peg_depth
+        return self.roof[2] + SOCKET_TIP_R * (math.hypot(self.up[0], self.up[1]) - self.up[2])
     shape: str = "round"   # round | rect
     base_w: float = 0.0     # rect: width (x) and depth (y) of the base
     base_d: float = 0.0
@@ -2252,6 +2266,14 @@ def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
     return [(s.x, s.y, s.top_z, s.mouth_z)] + [tuple(p) for p in s.posts]
 
 
+def print_up(opts: PrintOptions) -> np.ndarray | None:
+    """Which way is up in the print, in the posed model's directions. None when the export
+    doesn't lay the ship out for a printer: it is turned in the slicer then."""
+    if body_tag(opts) != "pieces":
+        return None
+    return split.ship_axes(opts) @ split.pose_rotation(opts.print_pose).T @ np.array([0.0, 0.0, 1.0])
+
+
 def _base_room(opts: PrintOptions) -> tuple[float, float]:
     """How big the base of a stand can get by itself: no bigger than the plate, when the print
     is laid out for a printer. Lettering in its own color needs the prime tower next to it."""
@@ -2270,7 +2292,9 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     post_r = float(np.clip(size * 0.03, 3.0, 8.0))
     peg_r = post_r * 0.55 + 0.05
     peg_depth = float(np.clip(size * 0.05, 4.0, 10.0))
-    clearance = socket_gap(opts.nozzle_mm)
+    up = print_up(opts)
+    lying = up is not None and abs(up[2]) > math.cos(math.radians(UPRIGHT_DEG))
+    clearance = socket_gap(opts.nozzle_mm) + (LYING_GAP if lying else 0.0)
     com = np.array(ndimage.center_of_mass(g.v))
     any_z = g.v.any(axis=2)
     low = np.where(any_z, np.argmax(g.v, axis=2), -1)
@@ -2360,12 +2384,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     lo = g.origin
     hi = g.origin + np.array(g.shape) * g.pitch
     base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
-    # printed at 45 degrees, one side of the cone would be a level ceiling
-    cone = 0.0 if opts.print_pose.endswith("45") else \
-        float(np.clip(fit - peg_depth - 1.0, 0.0, peg_r + clearance - SOCKET_TIP_R))
     spec = StandSpec(x, y, top_z, post_r, peg_r, peg_depth, base_r, mouth_z=mouth_z, clearance=clearance,
-                     cone=cone,
                      posts=[list(p) for p in found[1:]])
+    if up is None or lying:
+        _plan_roof(spec, up if lying else np.array([0.0, 0.0, 1.0]), g, low)
+    elif math.hypot(up[0], up[1]) > 0:
+        spec.ridge = tuple(np.array(up[:2]) / math.hypot(up[0], up[1]))
     spread = max(p[0] for p in found) - min(p[0] for p in found)
     if opts.stand_shape == "rect":
         _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
@@ -2709,7 +2733,10 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
             tip = top + s.peg_depth - 0.4
             pin = Manifold.cylinder(tip - 0.4 - (top - 1), r, quality=seg).translate((0, 0, top - 1))
             point = Manifold.cylinder(0.4, r, r - 0.4, quality=seg).translate((0, 0, tip - 0.4))
-            add(Manifold.batch_hull([pin, point]).translate((px, py, 0)))      # the tip finds the socket
+            pin = Manifold.batch_hull([pin, point])         # the tip finds the socket
+            if s.roof is not None:                          # and stays under the socket's cone
+                pin ^= _under_roof(s).translate((0, 0, top))
+            add(pin.translate((px, py, 0)))
     for item in plate.items if plate else ():
         shape = _outline(item)
         if shape.is_empty():
@@ -2721,6 +2748,17 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
                           [0, math.sin(th), math.cos(th), PLATE_FOOT + v * math.sin(th)]])
         add(Manifold.extrude(shape, TEXT_RELIEF_MM + 0.6).translate((0, 0, -0.6)).transform(frame), item.part)
     return Manifold.batch_boolean(shapes, OpType.Add), part_of
+
+
+def _under_roof(s: StandSpec):
+    """What a pin can fill of the cone over its socket, from the middle of the socket's mouth."""
+    from manifold3d import Manifold
+    far = 4 * (s.peg_depth + s.peg_r) + 10
+    lean, way = math.degrees(math.acos(min(1.0, s.up[2]))), math.degrees(math.atan2(s.up[1], s.up[0]))
+    cone = Manifold.cylinder(far, far, 0.0, quality=_circle_segments(s.peg_r)).translate((0, 0, -far))
+    cone = cone.trim_by_plane((0, 0, -1), max(0.0, SOCKET_TIP_R + s.clearance * (1 - math.sqrt(2))))
+    x, y, z = np.array(s.roof) - np.array(s.up) * s.clearance * math.sqrt(2)
+    return cone.rotate((0, lean, way)).translate((x, y, z))
 
 
 def _solid_mesh(solid) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
@@ -2788,6 +2826,28 @@ def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str],
     return colors, out
 
 
+def _plan_roof(s: StandSpec, up: np.ndarray, g: Grid, low: np.ndarray) -> None:
+    """Put a cone over the end of the socket, upright in the print: high enough to clear the
+    pin where the model has room for it. In a thin model it comes down, and the pin's end is
+    shaped to go into it (_stand_solid)."""
+    r = s.peg_r + s.clearance
+    up = up / np.linalg.norm(up) * (1.0 if up[2] > 0 else -1.0)
+    lean = math.hypot(up[0], up[1])
+    point = np.array([0.0, 0.0, s.peg_depth]) + r * (lean + up[2]) * up
+    # the least height of the model's inside over a socket's mouth, there and at the cone's point
+    room = math.inf
+    for x, y, z, _ in all_posts(s):
+        for at in ((x, y), (x + point[0], y + point[1])):
+            a, b, _ = g.index([*at, z])
+            if low[a, b] >= 0:
+                col = g.v[a, b, low[a, b]:]
+                run = len(col) if col.all() else int(np.argmin(col))
+                room = min(room, g.origin[2] + (low[a, b] + run) * g.pitch - z)
+    room = max(room - 1.0, s.peg_depth)
+    point[2] -= max(0.0, point[2] - SOCKET_TIP_R * up[2] - room)
+    s.roof, s.up = tuple(point), tuple(up)
+
+
 def _ridge_reach(r: float) -> float:
     """How far the ridges of a socket reach from its middle."""
     return max(r, math.sqrt(2) * r - SOCKET_RIDGE_CUT)
@@ -2798,20 +2858,28 @@ def cut_socket(g: Grid, s: StandSpec) -> None:
     surface draws back from a hole in them, which makes the socket too wide for the pin.
 
     The socket prints without support inside, which would keep the pin out: 45 degree ridges
-    toward the nose and the tail are its roof when the ship prints nose up or down, and a
-    cone at its end is its roof when the ship lies flat. At 45 degrees its end stays flat."""
+    are its roof when the ship prints nose up or down, and a cone at its end is its roof
+    when the ship lies flat."""
     r = s.peg_r + s.clearance
     half, reach = r / math.sqrt(2), _ridge_reach(r)
+    (rx, ry), (ux, uy, uz) = s.ridge, s.up
 
-    def socket(X, Y, z, px, py, bottom, top):
-        dx, dy = np.abs(X - px), np.abs(Y - py)
-        ridge = np.maximum(np.maximum((dx + dy) / math.sqrt(2) - r, dy - half), dx - reach)
+    def socket(X, Y, z, px, py, pz, bottom):
+        dx, dy, dz = X - px, Y - py, z - pz
+        a, b = np.abs(dx * rx + dy * ry), np.abs(dy * rx - dx * ry)
+        ridge = np.maximum(np.maximum((a + b) / math.sqrt(2) - r, b - half), a - reach)
         side = np.minimum(np.hypot(dx, dy) - r, ridge)
-        end = np.maximum((side + z - top) / math.sqrt(2), z - top - s.cone)
+        if s.roof is None:
+            end = dz - s.peg_depth
+        else:
+            dx, dy, dz = dx - s.roof[0], dy - s.roof[1], dz - s.roof[2]
+            down = -(dx * ux + dy * uy + dz * uz)
+            out = np.sqrt(np.maximum(dx * dx + dy * dy + dz * dz - down * down, 0.0))
+            end = np.maximum((out - down) / math.sqrt(2), SOCKET_TIP_R - down)
         return np.maximum(np.maximum(side, end), bottom - z)
     for px, py, ptz, pmz in all_posts(s):
         mouth = ptz if pmz is None else min(pmz, ptz)
-        g.cut_sdf.append(partial(socket, px=px, py=py, bottom=mouth - 3.0, top=ptz + s.peg_depth))
+        g.cut_sdf.append(partial(socket, px=px, py=py, pz=ptz, bottom=mouth - 3.0))
 
 
 def socket_reinforcement(g: Grid, s: StandSpec, wall_mm: float) -> np.ndarray:
@@ -2820,7 +2888,7 @@ def socket_reinforcement(g: Grid, s: StandSpec, wall_mm: float) -> np.ndarray:
     keep = np.zeros(g.shape, bool)
     for px, py, ptz, _ in all_posts(s):
         disk = np.hypot(X - px, Y - py) < _ridge_reach(s.peg_r + s.clearance) + wall_mm + 1.0
-        zmask = z < ptz + s.peg_depth + s.cone + wall_mm + 1.0
+        zmask = z < ptz + s.reach + wall_mm + 1.0
         keep |= disk[:, :, None] & zmask[None, None, :]
     return keep
 
@@ -3057,7 +3125,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         spec = plan_stand(g, opts, log) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
-            split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.peg_depth + spec.cone) for x, y, z, _ in all_posts(spec)]
+            split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.reach) for x, y, z, _ in all_posts(spec)]
                            if spec else [], tower, log)
         if spec is not None:
             report["posts"] = len(all_posts(spec))

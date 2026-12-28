@@ -213,27 +213,64 @@ def test_the_socket_leaves_the_pin_a_snug_fit(size, voxel, smooth):
     assert socket.min() > pin.max() + 0.05                  # and it goes in all around
 
 
-def test_the_socket_has_no_flat_roof():
-    # nothing over a hole in the print is flatter than 45 degrees, or the slicer fills it with support
-    hull = trimesh.creation.box((200, 60, 40))
-    g = printprep.Grid(*hull.bounds, 0.25, pad=3)
+def _slab_stand(thick, voxel=0.25, size=200, **opts):
+    """A slab on a stand: spec, model, stand and the socket's distance function, all with the
+    middle of the socket's mouth at 0."""
+    hull = trimesh.creation.box((size, 60, thick))
+    g = printprep.Grid(*hull.bounds, voxel, pad=3)
     g.v[3:-4, 3:-4, 3:-4] = True
-    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg"), log=lambda *_: None)
+    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=size, stand="peg", **opts), log=lambda *_: None)
     printprep.cut_socket(g, s)
     model = g.to_mesh(True, [("hull", hull)], log=lambda *_: None)
-    c = model.triangles_center - [s.x, s.y, s.top_z]
-    inside = (np.hypot(c[:, 0], c[:, 1]) < s.post_r) & (c[:, 2] > 0.5) & (c[:, 2] < s.peg_depth + s.cone + 1)
-    for up in ([0, 0, 1], [1, 0, 0], [-1, 0, 0]):       # flat, nose up, nose down
-        flat = inside & (model.face_normals @ up < -0.85)
-        assert model.area_faces[flat].sum() < (0.6 * s.peg_depth if up[0] else 1.0)     # only the cut off tips
+    model.apply_translation([-s.x, -s.y, -s.top_z])
+    stand = printprep.make_stand_mesh(s, 30, peg=True)
+    stand.apply_translation([-s.x, -s.y, -s.base_t - 30])
+    return s, model, stand, lambda at: g.cut_sdf[0](at[:, 0] + s.x, at[:, 1] + s.y, at[:, 2] + s.top_z)
 
 
-def test_a_socket_printed_at_45_degrees_ends_flat():
-    g = printprep.Grid([0, 0, 0], [200, 60, 40], 0.5, pad=3)
-    g.v[3:-4, 3:-4, 3:-4] = True
-    for pose in ("flat", "nose_up", "nose_up_45", "nose_down_45"):
-        s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg", print_pose=pose), log=lambda *_: None)
-        assert (s.cone == 0) == pose.endswith("45")
+def _level_ceiling(s, model, up):
+    """Area inside the socket that is flatter than 45 degrees and faces down in the print."""
+    c = model.triangles_center
+    inside = (np.hypot(c[:, 0], c[:, 1]) < s.post_r + 1) & (c[:, 2] > 0.5) & (c[:, 2] < min(s.reach + 0.5, model.bounds[1][2] - 0.6))
+    return model.area_faces[inside & (model.face_normals @ up < -0.85)].sum()
+
+
+@pytest.mark.parametrize("thick", [9, 14, 40])
+def test_the_socket_has_no_flat_roof(thick):
+    # or the slicer fills it with support, and the pin doesn't go in
+    s, model, _, _ = _slab_stand(thick)
+    assert _level_ceiling(s, model, np.array([0, 0, 1])) < 0.5
+    for up in ([1, 0, 0], [-1, 0, 0]):                  # nose up, nose down: only the cut off tip
+        assert _level_ceiling(s, model, np.array(up)) < 0.6 * s.peg_depth
+    assert model.is_watertight and model.bounds[1][2] > s.reach + 0.8      # it doesn't come out on top
+
+
+@pytest.mark.parametrize("thick, tilt", [(9, 0), (14, 0), (40, 0), (14, 20), (40, 20)])
+def test_the_pin_goes_all_the_way_into_its_socket(thick, tilt):
+    s, model, stand, socket = _slab_stand(thick, tilt_deg=tilt, pieces="turrets")
+    pin = stand.vertices[stand.vertices[:, 2] > 0.5]
+    assert len(pin) and pin[:, 2].max() > 0.6 * min(s.peg_depth, thick - 1)
+    points = np.vstack([pin, trimesh.sample.sample_surface(stand, 40000, seed=1)[0]])
+    points = points[points[:, 2] > 0.5]
+    assert socket(points).max() < -0.95 * s.clearance       # that far from the socket's walls
+    # and the model has its walls where the socket says
+    v = model.vertices[(np.hypot(*model.vertices[:, :2].T) < s.post_r) & (model.vertices[:, 2] > 0.5)
+                       & (model.vertices[:, 2] < min(s.reach + 0.5, model.bounds[1][2] - 0.6))]
+    assert len(v) > 100 and np.quantile(np.abs(socket(v)), 0.98) < 0.06
+
+
+def test_the_socket_suits_the_way_the_ship_prints():
+    def plan(**opts):
+        return _slab_stand(40, 0.5, **opts)[0]
+    loose = plan()                                      # turned in the slicer: any way up
+    assert loose.roof and loose.clearance == printprep.socket_gap(0.4)
+    flat = plan(pieces="turrets")                       # upright holes print tighter
+    assert flat.roof and flat.clearance > loose.clearance
+    leaning = plan(pieces="turrets", tilt_deg=20)       # the roof stands upright in the print
+    assert leaning.up[2] == pytest.approx(np.cos(np.radians(20)))
+    for pose in ("nose_up", "nose_up_45", "nose_down_45"):
+        s = plan(pieces="turrets", print_pose=pose)
+        assert s.roof is None and s.clearance == loose.clearance
 
 
 def test_a_bigger_nozzle_gets_more_play():
