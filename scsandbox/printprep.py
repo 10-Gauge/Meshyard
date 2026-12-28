@@ -786,7 +786,7 @@ class SurfacePaint:
         """(color for the glass, the hull filament that already serves or None). The ship's
         own glass color when it stands out from what surrounds it, else the first of
         GLASS_COLORS that does. any_color: take the hull filament nearest to it that
-        stands out, whatever its color."""
+        stands out, or a near black one, whatever its color."""
         share = np.bincount(lab, weights=around, minlength=len(centers))
         hull = _lab(centers)
         beside = share >= GLASS_AROUND_SHARE * max(share.sum(), 1e-9)
@@ -814,6 +814,12 @@ class SurfacePaint:
             # little of what's around them is about the same
             odd = np.linalg.norm(hull[:, None] - _lab(np.array(GLASS_COLORS, float))[None], axis=2).min(axis=1) > GLASS_ODD_DE
             clear_of = (np.linalg.norm(hull[:, None] - hull[None], axis=2) >= GLASS_DE) @ share
+            # nothing reads as a window like the hull's own black: with the frame around it a
+            # canopy is one dark shape, as long as there is another color outside
+            black = np.linalg.norm(hull - _lab(np.array(GLASS_COLORS[0], float)), axis=1)
+            dark = int(np.argmin(black))
+            if black[dark] < GLASS_DE_MIN and clear_of[dark] >= GLASS_DARK_SHARE * share.sum() > 0:
+                return tone, dark
             fit = ~odd & (clear_of >= GLASS_CLEAR_SHARE * share.sum())
             if fit.any() and not (~odd & (apart >= GLASS_DE)).any():
                 return tone, int(np.argmax(np.where(fit, clear_of, -1.0)))
@@ -912,6 +918,7 @@ GLASS_AROUND_SHARE = 0.1
 GLASS_ALIKE_DE = 20.0    # a hull filament this close to the glass color can serve for both
 GLASS_ODD_DE = 35.0      # a hull color this far from all of GLASS_COLORS looks odd as a window
 GLASS_CLEAR_SHARE = 0.8  # ...so one that shows against this much of the surroundings goes first
+GLASS_DARK_SHARE = 0.4   # a black window does with less: frames are black too
 HULL_SHARE = 0.05        # a hull color covering this much isn't given up for glass while another way is left
 SPLIT_DE = 11.0          # two colors sharing a filament get one each from this far apart (the PTV's
                          # brown seats and green hull are 11.7, grays that pass for one color 10)

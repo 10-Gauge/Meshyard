@@ -55,8 +55,9 @@ PRINT_WIDTHS = 2.5
 CROWDED = 0.8
 # Anything else narrower than the smallest paint detail goes, the narrowest first (shares of it).
 NARROW = 0.4, 0.6, 0.8, 0.95
-# A stripe's width is the middle one of the widths at this many spots along it.
-WIDTH_SPOTS = 96
+# A stripe's width is the middle one of the widths at up to this many spots along it. (From 96
+# of them the frame of the Apollo's roof window counted as a stripe or not by which came first.)
+WIDTH_SPOTS = 2000
 # The wider spots (three quarters of the way up) may be this many times the thinner ones.
 UNEVEN = 3.0
 # Stripes of one color this close in length and in width are copies of one part (a bomb's

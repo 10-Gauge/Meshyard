@@ -1411,6 +1411,31 @@ def test_specks_give_their_filament_to_a_color_the_model_shows_more_of():
     assert len({paint.slot[i] for i in (green, bolt, light)}) == 3
 
 
+def test_a_stripe_is_measured_all_along_not_at_a_few_random_spots(monkeypatch):
+    """The Apollo's roof window: its thin frame was a stripe or not depending on which spots
+    were picked, and the window came out whole or in pieces."""
+    import numpy as np
+    from scsandbox import paintcut
+    nx, ny, step = 1201, 81, 0.05
+    x, y = np.meshgrid(np.arange(nx) * step, np.arange(ny) * step, indexing="ij")
+    V = np.stack([x.ravel(), y.ravel(), np.zeros(nx * ny)], axis=1)
+    N = np.tile([0.0, 0.0, 1.0], (len(V), 1))
+    i = np.arange(nx * ny).reshape(nx, ny)
+    edges = np.vstack([np.stack([i[:-1].ravel(), i[1:].ravel()], 1), np.stack([i[:, :-1].ravel(), i[:, 1:].ravel()], 1),
+                       np.stack([i[:-1, :-1].ravel(), i[1:, 1:].ravel()], 1)])
+    wide = 0.205 + 0.05 * np.sin(np.arange(121) * 2.4)      # a hair over the limit in the middle
+
+    def color_at(p, n):
+        w = wide[np.clip((p[:, 0] / 0.5).astype(int), 0, 120)]
+        return (np.abs(p[:, 1] - 2.0) < w / 2).astype(int)
+    rng, found = np.random.default_rng, set()
+    for seed in range(6):
+        monkeypatch.setattr(np.random, "default_rng", lambda *a, seed=seed: rng(seed))
+        lab, _, _ = paintcut._whole_lines(V, N, edges, color_at(V, N), color_at, 1.0, 1.0)
+        found.add(int(lab.sum()))
+    assert len(found) == 1
+
+
 def test_an_accent_color_goes_before_a_second_dark_gray():
     """The Apollo Lifeline: its red stripes printed in dark brown at 4 and 5 colors, while
     two dark grays had a filament each."""
@@ -1431,7 +1456,11 @@ def test_an_accent_color_goes_before_a_second_dark_gray():
     paint.choose_filaments(np.arange(9), area, 4, points)
     assert len(paint.hexes) == 4 and list(paint.slot).count(paint.slot[red]) == 1
     assert len({paint.slot[i] for i in (black, teal, light, red)}) == 4
-    assert paint.slot[glass] == paint.slot[teal]            # no red windows, nor dark ones in a dark hull
+    assert paint.slot[glass] == paint.slot[black]           # dark windows, not red or teal ones
+    # where nearly all around the windows is dark they'd be lost in it
+    around = np.array([145, 355, 182, 243, 26, 109, 45, 21, 0], float)
+    paint.choose_filaments(np.arange(9), area, 4, points)
+    assert paint.slot[glass] != paint.slot[black]
     # a pattern keeps both of its dark grays
     paint.pattern_colors = [[black, gray, gray2]]
     paint.choose_filaments(np.arange(9), area, 5, points)
