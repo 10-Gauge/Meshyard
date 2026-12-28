@@ -1038,7 +1038,8 @@ def fix_variant_items(doc: dict, bin_: bytes, added: list[dict], gone: list[dict
     spots = locate(doc, [[s] for s in gone])
     off = [(s["item"], spots[(s["port"],)][1]) for s in gone if spots.get((s["port"],), (None, None))[1] is not None]
     _drop(doc, [i for _, i in off])
-    return bin_, dress(doc, added), [name for name, _ in off]
+    hung = dress(doc, added)   # this extends bin_
+    return bin_, hung, [name for name, _ in off]
 
 
 def fix_missing_parts(glb: Path, install: Install, settings: dict, asset: dict, variant: str, log=print) -> int:

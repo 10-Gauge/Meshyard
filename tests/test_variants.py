@@ -4,9 +4,10 @@ import json
 import xml.etree.ElementTree as ET
 
 import pytest
+import trimesh
 
 from scsandbox import catalog, installs, loadout, models, tools, variants
-from tests.test_loadout import ROOT, Z_UP, _entry, _item, _nodes
+from tests.test_loadout import ROOT, Z_UP, _entry, _item, _item_glb, _nodes
 
 SHIP = """<Vehicle name="TEST_Base" id="modVehicle">
   <Parts id="xmlParts"><Part name="TEST_Base"><Parts><Part name="Tail"><Parts>
@@ -108,7 +109,8 @@ def _file(path, *tree):
 def test_the_parts_a_variant_adds_are_put_on_with_their_guns(steel, tmp_path, monkeypatch):
     inst, asset, runs = steel
     parts = {"TEST_Tail": _file(tmp_path / "tail.glb", ("CryEngine_Z_up", {"matrix": Z_UP}, ("mount", ("hardpoint_weapon_01",)))),
-             "TEST_Gun": _file(tmp_path / "gun.glb", ("CryEngine_Z_up", {"matrix": Z_UP}, ("barrel",)))}
+             "TEST_Gun": tmp_path / "gun.glb"}
+    _item_glb(parts["TEST_Gun"])   # one with a real mesh
     monkeypatch.setattr(models, "glb_for", lambda i, s, a, variant, log=print: parts[a["record"]])
     ship = _file(tmp_path / "ship.glb", ("ship", ("hardpoint_tail_turret",), ("hardpoint_cap", ("TEST_Cap", ("cap",))),
                                          ("hardpoint_tube",)))
@@ -120,7 +122,11 @@ def test_the_parts_a_variant_adds_are_put_on_with_their_guns(steel, tmp_path, mo
     slots = loadout.slots(inst, asset)
     assert [s["id"] for s in slots] == ["hardpoint_tail_turret/turret_left"]
     host, gun = loadout.locate(doc, [slots[0]["path"]])[("hardpoint_tail_turret", "turret_left")]
-    assert doc["nodes"][host]["name"] == "hardpoint_weapon_01" and names(gun) == ["barrel"]
+    assert doc["nodes"][host]["name"] == "hardpoint_weapon_01" and names(gun) == ["behr_barrel"]
+    # and its mesh came along whole
+    _, bin_, _ = models._read_glb(ship)
+    assert len(bin_) >= doc["buffers"][0]["byteLength"] > 0
+    assert trimesh.load(ship, force="scene").extents.max() == pytest.approx(4)
     # once per file, and the vehicle files are read once
     (tmp_path / "ship.glb.parts").unlink()
     assert loadout.fix_missing_parts(ship, inst, {}, asset, "preview", log=lambda *_: None) == 0
