@@ -339,6 +339,8 @@ def _part_color(geom, mat_name: str, look=None) -> tuple[int, int, int]:
 # within this of the least (mm, print scale), and no farther away than OVER_MAX_MM.
 OVER_TOLERANCE_MM = 0.02
 OVER_MAX_MM = 1.5
+# How deep under the print's skin the surface that shows there may be, below the nearest one (mm).
+LOOK_IN_MM = 0.7
 # A pattern whose patches are narrower than this on average (mm, print scale) is too fine
 # to print. A camo mixes big and small patches, so its big ones still show down to here.
 PATTERN_MIN_MM = 0.6
@@ -428,6 +430,8 @@ class SurfacePaint:
         self.ids = np.arange(len(self.pts))       # the samples it looks in
         self._tree = self._worn_tree = None
         self.slot = None      # filament index (0-based) of each distinct source color
+        self.odd = np.zeros(len(self.colors), bool)     # those that print as quite another color
+        self.around = None    # what shows beside parts in those: see blended
         self.hexes: list[str] = []
 
     def only(self, takes) -> "SurfacePaint":
@@ -470,16 +474,97 @@ class SurfacePaint:
             return idx[np.arange(len(idx)), near]
         return self._in_steps(look, points, normals)
 
-    def _pick_exact(self, points, normals, k: int = 16):
-        idx = self._candidates(points, k)
-        out = self.color_of[idx[:, 0]]
+    def _pick_exact(self, points, normals):
+        sample, spot = self._what_shows(points, normals, True)
+        return self._color_on(self.face_of[sample], spot, self.color_of[sample])
+
+    def _what_shows(self, points, normals, inside: bool, k: int = 16):
+        """(a sample of the surface that shows at each point, the spot on it). inside: a panel's
+        pattern counts, not only that it has one."""
+        ids, tree = self.ids, self.tree
+        k = min(k, len(ids))
+        far, near = (x.reshape(-1, k) for x in tree.query(points, k=k))
+        deep = tree.query(points - LOOK_IN_MM / 2 * normals, k=min(8, len(ids)))[1].reshape(len(points), -1)
+        idx = ids[np.hstack([near, deep])]
         # in the middle of a color, all the surfaces around have that one: no need to tell
         # which of them it is
-        some = np.flatnonzero((self.color_of[idx] != out[:, None]).any(axis=1) | self._wears_pattern(idx))
+        kind = self.color_of[idx] if self.slot is None else self.look(idx)
+        if self.around is not None:
+            kind[self.odd[self.color_of[idx]]] = -1
+        sample, spot = idx[:, 0].copy(), points.copy()
+        some = (kind != kind[:, :1]).any(axis=1)
+        if inside:
+            some |= self._wears_pattern(idx)
+        some = np.flatnonzero(some)
         if len(some):
-            faces, hit, sample = self._surface_under(points[some], normals[some], idx=idx[some])
-            out[some] = self._color_on(faces, hit, self.color_of[sample])
-        return out
+            faces, spot[some] = self._seen_from_outside(points[some], normals[some], idx[some], far[some, 0])
+            sample[some] = self._sample_of_face(faces)
+        if self.around is not None:
+            some = np.flatnonzero(self.odd[self.color_of[sample]])
+            if len(some):
+                sample[some] = self._beside(points[some], normals[some])
+                spot[some] = self.pts[sample[some]]
+        return sample, spot
+
+    def _seen_from_outside(self, points, normals, idx, near):
+        """(source triangle, the spot on it) that one sees looking straight in at each point. The
+        print's skin lies a bit outside of the model and rounds it off: by what is nearest, the
+        plates beside a slot got wider and the slot too narrow. idx: samples near each point,
+        near: how far the nearest one is."""
+        out, hit = np.full(len(points), -1, np.int64), np.zeros(points.shape)
+        rows = np.arange(len(points))
+        for more in ((), (0.15, -0.2, -0.75)):
+            P, N = points[rows], normals[rows]
+            look = idx[rows]
+            if more:
+                look = np.hstack([look] + [self._candidates(P + s * N, 12) for s in more])
+            faces, side, high = self._on_the_way_in(P, N, look)
+            ok = np.isfinite(side) & (high < LOOK_IN_MM / 2) & (-high < near[rows, None] + LOOK_IN_MM / 2) & (-high < 2 * LOOK_IN_MM)
+            side = np.where(ok, side, np.inf)
+            least = side.min(axis=1)
+            top = np.argmax(np.where(ok & (side <= least[:, None] + OVER_TOLERANCE_MM), high, -np.inf), axis=1)
+            at = np.arange(len(rows))
+            done = least <= (OVER_TOLERANCE_MM if not more else LOOK_IN_MM)
+            out[rows[done]] = faces[at, top][done]
+            hit[rows[done]] = (P + high[at, top][:, None] * N)[done]
+            rows = rows[~done]
+            if not len(rows):
+                return out, hit
+        out[rows], hit[rows], _ = self._surface_under(points[rows], normals[rows], idx=idx[rows])
+        return out, hit
+
+    def _on_the_way_in(self, points, normals, idx):
+        """For the source triangles of the samples idx (a row for each point): how far each lies
+        beside the line through the point along its normal (0 where that goes through it, inf for
+        one seen edge-on), and how high above the point it is there. (triangles, that, that)"""
+        faces = np.sort(self.face_of[idx], axis=1)
+        new = np.ones(faces.shape, bool)
+        new[:, 1:] = faces[:, 1:] != faces[:, :-1]
+        row, col = np.nonzero(new)          # most triangles have several of the samples
+        x_way = np.cross(normals, np.where(np.abs(normals[:, :1]) < 0.7, [[1.0, 0, 0]], [[0, 1.0, 0]]))
+        x_way /= np.maximum(np.linalg.norm(x_way, axis=1), 1e-12)[:, None]
+        y_way = np.cross(normals, x_way)
+        t = self.tris[faces[row, col]] - points[row][:, None]
+        x, y, h = (np.einsum("ijk,ik->ij", t, way[row]) for way in (x_way, y_way, normals))
+        i, j = [1, 2, 0], [2, 0, 1]
+        part = x[:, i] * y[:, j] - x[:, j] * y[:, i]        # (twice the area of each corner's share)
+        size = part.sum(axis=1)
+        full = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+        flat = np.abs(size) > 0.15 * full
+        inside = flat & (part * np.sign(size)[:, None] >= 0).all(axis=1)
+        side, high = np.full(faces.shape, np.inf), np.full(faces.shape, -np.inf)
+        s = np.where(inside, 0.0, np.inf)
+        z = (part * h).sum(axis=1) / np.where(inside, size, 1.0)
+        o = np.nonzero(flat & ~inside)[0]
+        if len(o):
+            dx, dy = x[o][:, i] - x[o], y[o][:, i] - y[o]
+            along = np.clip(-(x[o] * dx + y[o] * dy) / np.maximum(dx ** 2 + dy ** 2, 1e-18), 0, 1)
+            d = np.hypot(x[o] + along * dx, y[o] + along * dy)
+            best = np.argmin(d, axis=1), np.arange(len(o))
+            s[o] = d[best[1], best[0]]
+            z[o] = (h[o] + along * (h[o][:, i] - h[o]))[best[1], best[0]]
+        side[row, col], high[row, col] = s, z
+        return faces, side, high
 
     def _wears_pattern(self, idx) -> np.ndarray:
         """Which rows have a sample on a patterned panel among them."""
@@ -547,15 +632,7 @@ class SurfacePaint:
 
     def region(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Like filament, but one number past the last filament on every patterned panel."""
-        def look(p, n):
-            idx = self._candidates(p)
-            seen = self.look(idx)
-            out = seen[:, 0]
-            some = np.flatnonzero((seen != out[:, None]).any(axis=1))
-            if len(some):
-                out[some] = self.look(self._surface_under(p[some], n[some], idx=idx[some])[2])
-            return out
-        return self._in_steps(look, points, normals)
+        return self._in_steps(lambda p, n: self.look(self._what_shows(p, n, False)[0]), points, normals)
 
     def look(self, sample: np.ndarray) -> np.ndarray:
         """Filament of each sample, or one number past the last on a patterned panel."""
@@ -649,8 +726,16 @@ class SurfacePaint:
             if slot is None:
                 centers, slot, k = np.vstack([centers, tone]), k, k + 1
             lab = np.where(self.glass, slot, lab)
-        centers, lab, slot = self._use_slots(centers, lab, hull if glass else weight, colors, slot if glass else None)
+        for _ in range(3):
+            centers, lab, slot = self._use_slots(centers, lab, hull if glass else weight, colors, slot if glass else None)
+            k = len(centers)
+            centers, lab, slot = self._unmixed(centers, lab, hull if glass else weight, slot)
+            if len(centers) == k:
+                break           # (else there is a filament to spare again)
         k = len(centers)
+        centers, lab, slot = self._colors_first(centers, lab, hull, slot if glass else None)
+        k = len(centers)
+        centers, self.odd = self._untinted(centers, lab, hull)
         order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
         rank = np.empty(k, int)
         rank[order] = np.arange(k)
@@ -744,6 +829,76 @@ class SurfacePaint:
                 centers = np.vstack([centers, new[1:]])
             centers[f], centers[spare] = new
             lab[moved] = spare
+        return centers, lab, glass_slot
+
+    def _unmixed(self, centers, lab, weight, glass_slot):
+        """Colors in a filament that is off in hue go to one of their own kind, if there is one
+        about as light: the Redeemer's black guns had one together with its dark red trim, and
+        its turrets came out dark red. What a filament has most of stays in it. Returns
+        (centers, labels, glass slot)."""
+        L, lab, centers = _lab(self.colors), lab.copy(), centers.copy()
+        on = np.nonzero((weight > 0) & ~self.glass)[0]
+        on = np.setdiff1d(on, np.concatenate([np.asarray(p, int) for p in self.pattern_colors] or [[]]))
+        used = np.unique(lab[on])
+        for _ in range(8):
+            F = _lab(self._untinted(centers, lab, weight)[0])
+            off = np.hypot(*(L[on, None] - F[None])[..., 1:].T).T          # color, filament
+            light = np.abs(L[on, None, 0] - F[None, :, 0])
+            now = off[np.arange(len(on)), lab[on]]
+            fits = (now >= TINT_DE)[:, None] & (off < now[:, None] / 2) & (light < SHADE_L) & np.isin(np.arange(len(F)), used)
+            far = np.where(fits, np.hypot(off, light), np.inf)
+            move = np.isfinite(far.min(axis=1)) if len(on) else np.zeros(0, bool)
+            for f in np.unique(lab[on[move]]):
+                ids = np.nonzero(lab[on] == f)[0]
+                hue = L[on[ids], 1:]
+                alike = np.hypot(*(hue[:, None] - hue[None]).T) < TINT_DE
+                move[ids[alike[np.argmax(alike @ weight[on[ids]])]]] = False
+            if not move.any():
+                break
+            lab[on[move]] = far.argmin(axis=1)[move]
+            for f in used:
+                w = np.where(lab == f, weight, 0.0)
+                if w.sum() > 0:
+                    centers[f] = np.average(self.colors, axis=0, weights=w)
+        rest = np.union1d(np.unique(lab[weight > 0]), [] if glass_slot is None else [glass_slot]).astype(int)
+        if len(rest) == len(centers):
+            return centers, lab, glass_slot
+        d = np.linalg.norm(_lab(centers)[:, None] - _lab(centers[rest])[None], axis=2)
+        to = d.argmin(axis=1)
+        return centers[rest], to[lab], None if glass_slot is None else int(to[glass_slot])
+
+    def _colors_first(self, centers, lab, weight, glass_slot):
+        """A color that no filament comes near takes the one of a mere shade, if that is close
+        to another one (SHADES_DE) or there is little of it (HULL_SHARE), and less is lost by
+        it: the Colossus bomb has red ribs and two dark grays, and at four colors the ribs came
+        out black. Returns (centers, labels, glass slot)."""
+        L, total = _lab(self.colors), weight.sum()
+        for _ in range(len(centers)):
+            some = np.nonzero(self._other_colors(centers, lab, weight, all_of_it=True))[0]
+            if not len(some):
+                break
+            F, w = _lab(centers), np.bincount(lab, weights=weight, minlength=len(centers))
+            alike = np.linalg.norm(L[some, None] - L[None, some], axis=2) < OTHER_DE
+            # (one sees a wrong color sooner than a wrong shade)
+            worth = (alike @ weight[some]) * (2 * _apart(L[some], F[lab[some]])) ** 2
+            kin = some[alike[np.argmax(worth)]]
+            gap = _apart(F[:, None], F[None])
+            shade = (np.hypot(*(F[:, None] - F[None])[..., 1:].T) < TINT_DE) & (w[:, None] <= w[None]) & (w[:, None] > 0)
+            shade &= (gap < SHADES_DE) | (w[:, None] < HULL_SHARE * total)
+            lost = gap ** 2 * w[:, None] * w[None] / np.maximum(w[:, None] + w[None], 1e-9)
+            lost[~shade | np.eye(len(F), dtype=bool)] = np.inf
+            if glass_slot is not None:
+                lost[glass_slot] = lost[:, glass_slot] = np.inf
+            for a, b in self._pattern_pairs(weight):
+                lost[lab[a], lab[b]] = lost[lab[b], lab[a]] = np.inf
+            i, j = np.unravel_index(np.argmin(lost), lost.shape)
+            if lost[i, j] >= worth.max():
+                break
+            centers, lab, k = _join(centers, lab, weight, i, j)
+            if glass_slot is not None:
+                glass_slot -= glass_slot > max(i, j)
+            centers = np.vstack([centers, np.average(self.colors[kin], axis=0, weights=weight[kin])])
+            lab[kin] = k
         return centers, lab, glass_slot
 
     def _swap_shades(self, centers, lab, weight, f: int, moved, new, glass_slot):
@@ -845,6 +1000,57 @@ class SurfacePaint:
         return [(a, b) for ids in self.pattern_colors for i, a in enumerate(ids) for b in ids[:i]
                 if weight[a] > 0 and weight[b] > 0 and np.linalg.norm(L[a] - L[b]) >= PATTERN_COLOR_DE]
 
+    def _untinted(self, centers, lab, weight):
+        """(the filament colors without the tint of small parts in quite another color, which
+        source colors those are)."""
+        centers, odd = centers.copy(), self._other_colors(centers, lab, weight)
+        for f in np.unique(lab[odd]):
+            w = np.where((lab == f) & ~odd, weight, 0.0)
+            if w.sum() > 0:
+                centers[f] = np.average(self.colors, axis=0, weights=w)
+        return centers, odd
+
+    def _other_colors(self, centers, lab, weight, all_of_it: bool = False) -> np.ndarray:
+        """Which source colors print as quite another color, for want of a filament. What there
+        is a lot of only counts with all_of_it: it makes the ship's looks, in whatever comes
+        nearest."""
+        L = _lab(self.colors)
+        odd = (np.hypot(*(L - _lab(centers)[lab])[:, 1:].T) >= OTHER_DE) & (weight > 0)
+        for ids in self.pattern_colors:
+            odd[ids] = False
+        if all_of_it:
+            return odd
+        some = np.nonzero(odd)[0]
+        alike = np.linalg.norm(L[some, None] - L[None, some], axis=2) < OTHER_DE
+        odd[some] = alike @ weight[some] < HULL_SHARE * weight.sum()
+        return odd
+
+    def blended(self, mesh, seen) -> "SurfacePaint":
+        """The same paint for one shape of a print, where small parts that would come out in
+        quite another color take the color around them: the Gladius has a red hose on its green
+        side, and with four filaments it was tan. seen: the sample each face of the mesh shows."""
+        from scipy.spatial import cKDTree
+        rest = np.flatnonzero(~self.odd[self.color_of[seen]])
+        if len(rest) in (0, len(seen)):
+            return self
+        view = copy.copy(self)
+        view.around = cKDTree(mesh.triangles_center[rest]), np.asarray(mesh.face_normals)[rest], seen[rest]
+        return view
+
+    def _beside(self, points, normals) -> np.ndarray:
+        """The sample that shows nearest to each point on the print, small parts of quite
+        another color aside. What faces the other way (the far side of a wing) doesn't count."""
+        tree, facing, sample = self.around
+        out, rows = np.zeros(len(points), np.int64), np.arange(len(points))
+        for k in (8, 64, 512):
+            i = tree.query(points[rows], k=min(k, tree.n))[1].reshape(len(rows), -1)
+            ok = np.einsum("ij,ikj->ik", normals[rows], facing[i]) > -0.2
+            out[rows] = sample[i[np.arange(len(rows)), ok.argmax(axis=1)]]
+            rows = rows[~ok.any(axis=1)]
+            if not len(rows):
+                break
+        return out
+
     def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
         """Filament index (0-based) of each point, measured exactly."""
         return self.slot[self.nearest(points, normals, exact=True)]
@@ -894,8 +1100,10 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
     figure = figureprint.keep_features(paint, colors, lambda n: paint.choose_filaments(paint.color_of[np.concatenate(seen)], area, n, points), log)
     k = len(paint.hexes)
     out, labels = [], []
-    for sp, (mesh, _) in zip(looks, meshes):
-        sp.slot, sp.hexes = paint.slot, paint.hexes
+    for sp, (mesh, _), sample in zip(looks, meshes, seen):
+        sp.slot, sp.hexes, sp.odd = paint.slot, paint.hexes, paint.odd
+        if not figure:
+            sp = sp.blended(mesh, sample)
         if (sp.worn[sp.face_of[sp.ids]] >= 0).any():
             # the panels in a camo count as one color first, so that their outlines come out
             # as smooth as any other paint line; then the camo is cut inside them
@@ -907,6 +1115,9 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
         out.append(m)
         labels.append((faces + 1).astype(np.int32))
     log(f"  painted in {k} color(s): {', '.join(paint.hexes)}")
+    if paint.odd.any() and not figure:
+        few = ["#%02X%02X%02X" % tuple(int(round(v)) for v in c) for c in paint.colors[paint.odd]]
+        log(f"  small parts in {', '.join(few[:6])}{' and more' if len(few) > 6 else ''} take the color around them: more colors would show theirs")
     if paint.glass_filament is not None:
         log(f"  windows and other glass in {paint.hexes[paint.glass_filament]}")
     return out, labels, paint.hexes
@@ -939,6 +1150,9 @@ ACCENT_DE = 25.0         # a color this far from the one it shares a filament wi
 SHADES_DE = 15.0         # ...and gets the filament of one of two shades nearer to each other than this
 SLOT_DE = 8.0            # a color given a filament of its own is at least this far from the others
 SPECK_SHARE = 0.01       # a filament for less than this can go to a color the hull shows more of
+TINT_DE = 10.0           # a color in a filament this far off in hue or depth (a and b of Lab) goes...
+SHADE_L = 25.0           # ...to one of its own kind that isn't lighter or darker than it by more than this
+OTHER_DE = 20.0          # this far off it is another color, not another shade: small parts blend in instead
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up
 GLASS_WORTH = 0.04       # glass covering less than this much of a hull color never costs the hull that color

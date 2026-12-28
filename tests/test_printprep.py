@@ -715,7 +715,7 @@ def test_paint_lines_are_cut_smooth_through_the_triangles():
     assert np.ptp(after) < 0.3 and abs(np.median(after) - 15) < 0.3
 
 
-LIGHT, RED, TURNED = (220, 220, 220), (160, 40, 30), 0.3
+LIGHT, RED, BLUE, TURNED = (220, 220, 220), (160, 40, 30), (40, 60, 200), 0.3
 
 
 def _painted_plate(*flat, nozzle=0.4):
@@ -761,15 +761,22 @@ def test_thin_ribs_are_painted_whole_or_not_at_all():
     assert _painted_plate((_rib(0.05), LIGHT))(LIGHT).max() == 0
 
 
-def test_of_two_ribs_without_room_for_both_the_larger_stays():
-    widths = _painted_plate((_rib(0.35, 0.3), LIGHT), (_rib(0.25, -0.25), RED))
-    assert widths(LIGHT).min() > 0.8 and widths(RED).max() == 0
-    # with room for both, both stay whole
-    widths = _painted_plate((_rib(0.35, 0.8), LIGHT), (_rib(0.25, -0.8), RED))
+def test_ribs_side_by_side_move_apart_where_there_is_room():
+    widths = _painted_plate((_rib(0.35, 0.25), LIGHT), (_rib(0.3, -0.15), RED))
     assert widths(LIGHT).min() > 0.8 and widths(RED).min() > 0.8
+    # of three the one in the middle can't: one beside it makes room
+    widths = _painted_plate((_rib(0.35, 0.45), LIGHT), (_rib(0.4, 0.0), RED), (_rib(0.3, -0.45), BLUE))
+    assert widths(LIGHT).min() > 0.8 and widths(RED).min() > 0.8 and widths(BLUE).max() == 0
+
+
+def test_of_two_ribs_without_room_for_both_the_larger_stays():
+    # a stripe on either side of them that is just wide enough itself
+    widths = _painted_plate((_rib(0.35, 0.25), LIGHT), (_rib(0.3, -0.15), RED), (_rib(1.1, 1.0), BLUE), (_rib(1.1, -0.9), BLUE))
+    assert widths(LIGHT).min() > 0.5 and widths(RED).max() == 0 and widths(BLUE).min() > 2.2
     # one that is wide here and thin there gives way to an even one, though it is the larger
-    widths = _painted_plate((_rib(0.25, 0.45, x1=0), LIGHT), (_rib(0.75, 0.45, x0=0), LIGHT), (_rib(0.35, -0.15), RED))
-    assert widths(RED).min() > 0.6 and widths(LIGHT).max() == 0
+    widths = _painted_plate((_rib(0.25, 0.45, x1=0), LIGHT), (_rib(0.75, 0.45, x0=0), LIGHT), (_rib(0.35, -0.15), RED),
+                            (_rib(1.1, 1.4), BLUE), (_rib(1.1, -0.9), BLUE))
+    assert widths(RED).min() > 0.8 and widths(LIGHT).max() == 0 and widths(BLUE).min() > 2.2
 
 
 def test_a_rib_is_widened_where_there_is_room():
@@ -1689,8 +1696,9 @@ def test_two_thin_lines_side_by_side_leave_one():
         assert m.area_faces[lab > 0].sum() > 0.5 * 60, (black, gray)
 
 
-def _painted_sheet(color_at, middle=None):
-    """How much of a 24 x 24 mm sheet is painted (1) in each half of it, as (y > 0, y < 0)."""
+def _painted_sheet(color_at, middle=None, only=lambda x, y: True):
+    """How much of a 24 x 24 mm sheet is painted (1) in each half of it, as (y > 0, y < 0).
+    only(x, y): count what is there."""
     at = np.linspace(-12, 12, 54)
     i = np.arange(54 * 54).reshape(54, 54)
     a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
@@ -1698,7 +1706,28 @@ def _painted_sheet(color_at, middle=None):
                             np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
     m, lab = paintcut.cut_paint_lines(sheet, lambda p, n: color_at(p[:, 0], p[:, 1]).astype(int), 2, detail_mm=1.0,
                                       log=lambda *_: None, middle=middle)
-    return [m.area_faces[(lab == 1) & (m.triangles_center[:, 1] * s > 0)].sum() for s in (1, -1)]
+    x, y, _ = m.triangles_center.T
+    return [m.area_faces[(lab == 1) & (y * s > 0) & only(x, y)].sum() for s in (1, -1)]
+
+
+def test_the_narrow_end_of_a_patch_is_widened_or_ends():
+    """The gray slots in the Alpha Wolf's tail get narrower toward one end. That end was cut off,
+    however little it was short of a printed line."""
+    def tail(width):
+        return _painted_sheet(lambda x, y: ((np.abs(x) < 3) & (y > -8) & (y < 0)) | ((np.abs(x - 0.1) < width / 2) & (y >= 0) & (y < 3)),
+                              only=lambda x, y: y > 0.5)[0]
+    assert tail(0.35) == 0
+    for width in (0.6, 0.8, 1.1):
+        assert 0.8 < tail(width) / (2.5 * max(width, 1)) < 1.25, width
+
+
+def test_a_patch_of_paint_keeps_its_corners():
+    painted = []
+    for x0, y0 in ((-3, 2.6), (3.1, 2.6), (-3, 7.7), (3.1, 7.7)):
+        # what is there within 0.7 mm of the corner: a quarter of a disc, less what is rounded off
+        near = _painted_sheet(lambda x, y: (x > -3) & (x < 3.1) & (y > 2.6) & (y < 7.7), only=lambda x, y: np.hypot(x - x0, y - y0) < 0.7)[0]
+        painted.append(near / (np.pi * 0.7 ** 2 / 4))
+    assert min(painted) > 0.75 and max(painted) < 1.35
 
 
 def test_a_dot_of_paint_keeps_its_size():
@@ -1759,6 +1788,79 @@ def test_an_accent_color_goes_before_a_second_dark_gray():
     paint.pattern_colors = [[black, gray, gray2]]
     paint.choose_filaments(np.arange(9), area, 5, points)
     assert paint.slot[black] != paint.slot[gray2]
+
+
+def _palette(shares: dict, colors: int):
+    """The filaments a model gets with these colors: {(r, g, b): how much of it, in percent}."""
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors, paint.glass, paint.pattern_colors = np.array(list(shares), float), np.zeros(len(shares), bool), []
+    paint.choose_filaments(np.arange(len(shares)), np.array(list(shares.values()), float), colors)
+    return paint, dict(zip(shares, paint.slot))
+
+
+def test_black_guns_and_dark_red_trim_do_not_share_a_filament():
+    """The Redeemer has about as much of the one as of the other, and its turrets came out dark
+    red. The hull's dark gray is close to black, so at four colors that is what the guns get."""
+    red, black, brass = (61, 13, 13), [(0, 0, 0), (2, 2, 2), (8, 8, 8), (24, 24, 24)], (174, 112, 50)
+    shares = {(46, 46, 46): 42.24, (61, 59, 59): 24.92, (38, 38, 38): 22.85, **dict(zip(black, (0.15, 0.75, 0.43, 0.21))), red: 1.98,
+              (140, 140, 140): 2.37, brass: 0.53, (180, 180, 180): 1.5, (231, 231, 231): 0.54}
+    def rgb(hexcolor):
+        return [int(hexcolor[i:i + 2], 16) for i in (1, 3, 5)]
+    for colors in (3, 4, 5, 6):
+        paint, slot = _palette(shares, colors)
+        assert len(paint.hexes) == colors and paint.hexes[slot[red]] == "#3D0D0D" and list(paint.slot).count(slot[red]) == 1
+        for c in black:
+            assert max(rgb(paint.hexes[slot[c]])) < 56 and np.ptp(rgb(paint.hexes[slot[c]])) < 3
+        # a little brass without a filament doesn't tint the gray one it falls to
+        assert paint.colors[paint.odd].tolist() == ([list(brass)] if colors == 3 else [])
+        assert colors > 3 or np.ptp(rgb(paint.hexes[slot[brass]])) < 3
+
+
+def test_a_bright_accent_goes_before_a_second_dark_gray():
+    """The Colossus bomb: its red ribs are a hundredth of it, and came out black at four colors."""
+    red, dark, black = (196, 0, 0), (54, 54, 54), (27, 27, 27)
+    shares = {(204, 204, 204): 52.86, (138, 140, 142): 15.5, (160, 160, 160): 14.14, dark: 10.97, black: 5.55, red: 0.98}
+    paint, slot = _palette(shares, 4)
+    assert paint.hexes[slot[red]] == "#C40000" and slot[dark] == slot[black] and not paint.odd.any()
+    # with three there is none to spare: it is a small part in another color
+    paint, slot = _palette(shares, 3)
+    assert paint.colors[paint.odd].tolist() == [list(red)]
+
+
+def test_a_small_part_without_a_filament_takes_the_color_around_it():
+    """The Gladius has a red hose on its green side. At four colors it came out tan."""
+    def box(extents, at, rgb):
+        m = trimesh.creation.box(extents)
+        m.apply_translation(at)
+        m.metadata["rgb"] = rgb
+        return m
+    green, white, orange = (60, 90, 60), (235, 235, 235), (230, 120, 30)
+    # a thin wing, white below, with an orange square on the green side
+    parts = [("top", box([40, 20, 0.5], [0, 0, 0.25], green)), ("below", box([40, 20, 0.5], [0, 0, -0.25], white)),
+             ("lamp", box([6, 6, 0.4], [5, 2, 0.4], orange))]
+    v, f = trimesh.remesh.subdivide_to_size(*_box_arrays([40.3, 20.3, 1.4]), max_edge=0.8)
+    for colors in (2, 3):
+        m, faces, hexes = printprep.paint_mesh(trimesh.Trimesh(v, f), parts, colors, log=lambda *_: None, detail_mm=1.0)
+        shown = {h: m.area_faces[(faces == i + 1) & (m.face_normals[:, 2] > 0.9)].sum() for i, h in enumerate(hexes)}
+        assert sorted(hexes) == sorted(["#3C5A3C", "#EBEBEB", "#E6781E"][:colors])
+        assert shown["#EBEBEB"] == 0 and (35 < shown["#E6781E"] < 41 if colors == 3 else shown["#3C5A3C"] > 800)
+
+
+def test_a_slot_between_plates_is_as_wide_as_on_the_model():
+    """The print's skin lies a bit outside of the model. By the surface nearest to it the plates
+    beside a slot got wider, and the slots in the Alpha Wolf's tail too narrow to print."""
+    parts = []
+    for y, width, top, rgb in ((0, 9, -0.25, (150, 150, 150)), (2.2, 3, 0, (30, 30, 30)), (-2.2, 3, 0, (30, 30, 30))):
+        m = trimesh.creation.box([20, width, 1])
+        m.apply_translation([0, y, top - 0.5])
+        m.metadata["rgb"] = rgb
+        parts.append(("plate", m))
+    paint = printprep.SurfacePaint(parts)
+    paint.choose_filaments(np.arange(2), np.ones(2), 2)
+    y = np.linspace(-2, 2, 801)
+    for skin in (0.05, 0.15):
+        seen = paint.filament(np.stack([0 * y, y, 0 * y + skin], 1), np.tile([0, 0, 1.0], (len(y), 1)))
+        assert abs(4 * (seen == paint.hexes.index("#969696")).mean() - 1.4) < 0.15, skin
 
 
 def test_filament_colors_do_not_hang_on_one_lucky_start():
