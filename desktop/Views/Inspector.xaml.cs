@@ -225,6 +225,9 @@ public sealed partial class Inspector : UserControl
         SizeBox.Header = t.IsFigure ? "Height (mm)" : "Longest side (mm)";
         _realM = null;
         UpdateScaleInfo();
+        // a figure has neither: these hide what the last ship left there
+        _ = LoadPaints(t);
+        _ = LoadLoadout(t);
         if (t.IsFigure)
         {
             // figures: size is the height; finer detail and a stand under the feet suit them
@@ -239,11 +242,10 @@ public sealed partial class Inspector : UserControl
             _loadSeq++;
             _ = _state!.Viewer.Show(_state.Api.Url(t.FigureUrl!));
             _ = Measure(t, "preview");
+            RefreshPeg(0);  // the new pose came without the last one's stand marker
         }
         else
         {
-            _ = LoadPaints(t);
-            _ = LoadLoadout(t);
             _ = LoadModel("preview");
         }
     }
