@@ -501,7 +501,7 @@ public sealed partial class Inspector : UserControl
     // stays at 1:500.
 
     /// <summary>The model's real size in meters, from the file the viewer just loaded.</summary>
-    async Task Measure(Target t, string variant)
+    async Task Measure(Target t, string variant, bool again = true)
     {
         var s = _state!;
         try
@@ -514,7 +514,13 @@ public sealed partial class Inspector : UserControl
             _realM = dims;
             SyncSize();
         }
-        catch { /* the fields still work, just without the conversion */ }
+        catch
+        {
+            // the fields still work, just without the conversion; one more try gets it
+            if (!again) return;
+            await Task.Delay(2000);
+            if (s.Selected == t && _realM == null) await Measure(t, variant, false);
+        }
     }
 
     double LongestM => _realM?.Max() ?? 0;

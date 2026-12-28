@@ -86,6 +86,7 @@ export function createViewer(el, { onMessage } = {}) {
     loadSeq++;
     if (current) { scene.remove(current); current = null; }
     loading = false; pendingPeg = null; peg = null;
+    renderer.shadowMap.needsUpdate = true;  // or the model's shadow stays behind
     redraw();
   }
 
