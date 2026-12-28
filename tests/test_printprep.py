@@ -1696,10 +1696,10 @@ def test_two_thin_lines_side_by_side_leave_one():
         assert m.area_faces[lab > 0].sum() > 0.5 * 60, (black, gray)
 
 
-def _painted_sheet(color_at, middle=None, only=lambda x, y: True):
-    """How much of a 24 x 24 mm sheet is painted (1) in each half of it, as (y > 0, y < 0).
-    only(x, y): count what is there."""
-    at = np.linspace(-12, 12, 54)
+def _painted_sheet(color_at, middle=None, only=lambda x, y: True, size=24):
+    """How much of a square sheet is painted (1) in each half of it, as (y > 0, y < 0).
+    only(x, y): count what is there. size: how long its sides are (mm)."""
+    at = np.linspace(-size / 2, size / 2, 54)
     i = np.arange(54 * 54).reshape(54, 54)
     a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
     sheet = trimesh.Trimesh(np.stack([np.repeat(at, 54), np.tile(at, 54), np.zeros(54 * 54)], 1),
@@ -1719,6 +1719,16 @@ def test_the_narrow_end_of_a_patch_is_widened_or_ends():
     assert tail(0.35) == 0
     for width in (0.6, 0.8, 1.1):
         assert 0.8 < tail(width) / (2.5 * max(width, 1)) < 1.25, width
+
+
+def test_small_panels_in_a_thin_frame_keep_their_color():
+    """The Storm has two gray lamps side by side in a thin black frame. Widened to what a nozzle
+    can print, the frame left too little of them, and they came out black."""
+    def lamp(x, y):
+        return (np.abs(np.abs(x) - 0.975) < 0.775) & (np.abs(y) < 1.5)
+    for size in (10.6, 11.3, 12):
+        black = _painted_sheet(lambda x, y: (np.abs(x) < 2.15) & (np.abs(y) < 1.9) & ~lamp(x, y), only=lamp, size=size)
+        assert sum(black) < 0.1 * 9.3, size
 
 
 def test_a_patch_of_paint_keeps_its_corners():
@@ -1840,10 +1850,14 @@ def test_a_small_part_without_a_filament_takes_the_color_around_it():
              ("lamp", box([6, 6, 0.4], [5, 2, 0.4], orange))]
     v, f = trimesh.remesh.subdivide_to_size(*_box_arrays([40.3, 20.3, 1.4]), max_edge=0.8)
     for colors in (2, 3):
-        m, faces, hexes = printprep.paint_mesh(trimesh.Trimesh(v, f), parts, colors, log=lambda *_: None, detail_mm=1.0)
+        told = {}
+        (m,), (faces,), hexes = printprep.paint_meshes([(trimesh.Trimesh(v, f), None)], parts, colors, log=lambda *_: None,
+                                                       detail_mm=1.0, report=told)
         shown = {h: m.area_faces[(faces == i + 1) & (m.face_normals[:, 2] > 0.9)].sum() for i, h in enumerate(hexes)}
         assert sorted(hexes) == sorted(["#3C5A3C", "#EBEBEB", "#E6781E"][:colors])
         assert shown["#EBEBEB"] == 0 and (35 < shown["#E6781E"] < 41 if colors == 3 else shown["#3C5A3C"] > 800)
+        # and the app can say which ones more filaments would bring back
+        assert told["blended"] == (["Orange #E6781E"] if colors == 2 else [])
 
 
 def test_a_slot_between_plates_is_as_wide_as_on_the_model():

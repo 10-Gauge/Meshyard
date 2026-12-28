@@ -1081,11 +1081,12 @@ def paint_mesh(mesh: trimesh.Trimesh, parts, colors: int, log=print, detail_mm: 
 
 
 def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: float = 0.0, nozzle_mm: float = 0.4,
-                 middle=None):
+                 middle=None, report: dict | None = None):
     """paint_mesh for the shapes of a model in pieces, in the same filaments: [(mesh, takes)],
     where takes(part, points) says which points on the model's surface a shape shows (None:
-    all of them). middle: see voxelize. Returns (cut meshes, filament numbers per face of
-    each, filament colors)."""
+    all of them). middle: see voxelize. report: gets the colors that small parts would have
+    with more filaments ("blended"). Returns (cut meshes, filament numbers per face of each,
+    filament colors)."""
     from .paintcut import cut_paint_lines, cut_pattern
     paint = SurfacePaint(parts)
     looks = [paint.only(takes) if takes is not None else paint for _, takes in meshes]
@@ -1115,12 +1116,25 @@ def paint_meshes(meshes: list[tuple], parts, colors: int, log=print, detail_mm: 
         out.append(m)
         labels.append((faces + 1).astype(np.int32))
     log(f"  painted in {k} color(s): {', '.join(paint.hexes)}")
-    if paint.odd.any() and not figure:
-        few = ["#%02X%02X%02X" % tuple(int(round(v)) for v in c) for c in paint.colors[paint.odd]]
-        log(f"  small parts in {', '.join(few[:6])}{' and more' if len(few) > 6 else ''} take the color around them: more colors would show theirs")
+    few = [] if figure else _blended_names(paint, np.bincount(paint.color_of[np.concatenate(seen)], area, len(paint.colors)))
+    if few:
+        log(f"  small parts in {', '.join(few)} take the color around them: more colors would show theirs")
+    if report is not None:
+        report["blended"] = few
     if paint.glass_filament is not None:
         log(f"  windows and other glass in {paint.hexes[paint.glass_filament]}")
     return out, labels, paint.hexes
+
+
+def _blended_names(paint, size) -> list[str]:
+    """The colors of small parts that take the one around them, most of it first: the name of
+    the nearest spool and the color itself. size: how much of each source color there is (mm^2)."""
+    out = {}
+    for i in np.argsort(-size):
+        if paint.odd[i] and size[i] >= BLENDED_MIN_MM2:
+            color = "#%02X%02X%02X" % tuple(int(round(v)) for v in paint.colors[i])
+            out.setdefault(closest_filament(color), color)
+    return [f"{name} {color}" for name, color in out.items()]
 
 
 # Filament colors closer than this (CIE76 delta E) are merged into one
@@ -1153,6 +1167,7 @@ SPECK_SHARE = 0.01       # a filament for less than this can go to a color the h
 TINT_DE = 10.0           # a color in a filament this far off in hue or depth (a and b of Lab) goes...
 SHADE_L = 25.0           # ...to one of its own kind that isn't lighter or darker than it by more than this
 OTHER_DE = 20.0          # this far off it is another color, not another shade: small parts blend in instead
+BLENDED_MIN_MM2 = 2.0    # ...and with this much of it all together that is worth telling
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up
 GLASS_WORTH = 0.04       # glass covering less than this much of a hull color never costs the hull that color
@@ -3439,7 +3454,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         if opts.paint_colors > 0 and fmt == "3mf":
             meshes, labels, hexes = paint_meshes([(m, None if len(shapes) == 1 else shape.takes) for m, shape in zip(meshes, shapes)],
                                                  figureprint.prepare(parts, opts.nozzle_mm, log, opts.paint_detail_mm) if opts.figure else parts,
-                                                 opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle)
+                                                 opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle, report)
         meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log)
         mesh = meshes[0]
         bodies[0] = ("model", mesh)

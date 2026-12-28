@@ -547,6 +547,11 @@ $("b-print").onclick = async () => {
           c.append(` ${i + 1} `, sw, name ? ` ${name}` : ` ${hex}`);
         });
         box.append(c);
+        if (r.blended && r.blended.length) {
+          const d = document.createElement("div");
+          d.textContent = "Small parts blended into the color around them, more colors would show them: " + r.blended.join("; ") + ".";
+          box.append(d);
+        }
       }
       showFiles(box, r.downloads);
     }, (err) => { $("p-result").textContent = err.split("\n").slice(-3).join(" "); });

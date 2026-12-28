@@ -864,6 +864,7 @@ public sealed partial class Inspector : UserControl
                 var names = r.Items("color_names").Select(c => c.GetValue<string>()).ToList();
                 parts.Add((project.Length > 0 ? "colors " : "painted for Bambu Studio (import it into a project with Ctrl+I to match the colors to your filaments), colors ") + string.Join(", ", colors.Select((c, i) =>
                     i < names.Count ? $"{i + 1} {c} ({names[i]})" : $"{i + 1} {c}")));
+                Tell("small parts blended into the color around them, more colors would show them", "blended");
             }
             var files = r.Items("files").Select(f => f.GetValue<string>()).ToList();
             ShowResult(PrintResult, InfoBarSeverity.Success, $"{size} mm ({r.Str("scale")})", string.Join(" · ", parts), files);
