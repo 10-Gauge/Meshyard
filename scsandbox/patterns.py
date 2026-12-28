@@ -102,8 +102,9 @@ def of_part(geom) -> Pattern | None:
     return Pattern(img, np.ones(3) if f is None else np.asarray(f[:3], float) / 255.0, float(note[PATTERN_TILING]))
 
 
-def flat_colors(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(color number per pixel, the colors) of an image made of flat patches. The blends
+def flat_colors(rgb: np.ndarray, least: float = MIN_SHARE) -> tuple[np.ndarray, np.ndarray]:
+    """(color number per pixel, the colors) of an image made of flat patches, each covering
+    at least a share of it. The blends
     along the patches' soft edges belong to the nearest patch: black fading into tan
     passes through a camo's green."""
     from scipy.ndimage import distance_transform_edt
@@ -119,7 +120,7 @@ def flat_colors(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     while left.any() and len(colors) < MAX_COLORS:
         i = int(np.argmax(np.where(left, counts, -1)))
         same = left & (np.linalg.norm(table - table[i], axis=1) <= SAME_RGB)
-        if colors and counts[same].sum() < MIN_SHARE * counts.sum():
+        if colors and counts[same].sum() < least * counts.sum():
             left &= ~same
             continue
         colors.append(table[i])

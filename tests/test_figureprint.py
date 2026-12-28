@@ -149,3 +149,51 @@ def test_two_tones_in_a_thin_letter_become_one():
         d.rectangle([10 * px, 15 * px, 10.8 * px, 19 * px], fill=(110, 40, 150))
     out = figureprint.bolder_marks([_cloth(draw, 20.0)], 0.4)[0][1]
     assert len(out.metadata["pattern"].colors) == 2
+
+
+def test_a_badge_keeps_its_colors_however_large_its_sheet_is():
+    def draw(d, px, ink):       # a badge 2 mm wide on a sheet of 60, next to nothing of it
+        d.rectangle([0, 0, 60 * px, 60 * px], fill=(20, 200, 20))
+        d.rectangle([10 * px, 10 * px, 12 * px, 12 * px], fill=(150, 150, 150))
+        d.rectangle([10.5 * px, 10.5 * px, 11.5 * px, 11.5 * px], fill=(30, 30, 30))
+    name, m = _cloth(draw, 60.0, 1200)
+    m.vertices[:] = m.vertices / 30 * 4                         # that part of it, 8 mm wide
+    uv = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], float) / 30 + 1 / 6
+    m.vertex_attributes[patterns.UV] = uv.astype(np.float32)
+    assert len(m.metadata["pattern"].colors) == 1               # (too rare on the whole sheet)
+    out = figureprint.bolder_marks([(name, m)], 0.4)[0][1].metadata["pattern"]
+    count = np.bincount(out.labels.ravel())
+    big = out.colors[count > 0.0002 * count.sum()]              # (but for the pixels along its edge)
+    assert {tuple(c) for c in big.astype(int)} == {(150, 150, 150), (30, 30, 30)}
+
+
+def test_shades_of_one_leather_become_one_color_and_a_camo_stays():
+    leather = np.array([[55, 35, 22], [68, 50, 29], [81, 64, 35]], float)
+    one = figureprint._shades(leather, np.array([2.0, 1, 1]))
+    assert len(np.unique(one, axis=0)) == 1 and np.allclose(one[0], [64.75, 46, 27])
+    for camo in ([[13, 12, 9], [47, 45, 27], [46, 58, 37]], [[180, 150, 110], [120, 90, 60], [70, 50, 35]],
+                 [[47, 46, 47], [6, 6, 6], [26, 26, 26]]):
+        assert np.array_equal(figureprint._shades(np.array(camo, float), np.ones(3)), camo)
+
+
+def test_small_print_goes_and_the_mark_around_it_stays():
+    ink = np.zeros((200, 200), bool)
+    ink[20:120, 20:120] = True                                  # an emblem
+    for x in range(20, 120, 12):
+        ink[140:160, x:x + 3] = True                            # letters with thin strokes
+    left = figureprint._without_small_print(ink, 10.0)
+    assert left[20:120, 20:120].all() and not left[130:].any()
+
+
+def test_a_logo_has_no_seams_where_its_triangles_meet():
+    name, m = _cloth(lambda d, px, ink: d.rectangle([10 * px, 10 * px, 30 * px, 30 * px], fill=ink))
+    n = 40                                                      # the same cloth in many small triangles
+    x, z = np.meshgrid(np.linspace(0, 40, n), np.linspace(0, 40, n))
+    k = np.arange(n * n).reshape(n, n)
+    a, b, c, d = k[:-1, :-1].ravel(), k[:-1, 1:].ravel(), k[1:, 1:].ravel(), k[1:, :-1].ravel()
+    fine = trimesh.Trimesh(np.stack([x, 0 * x, z], -1).reshape(-1, 3), np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
+    fine.vertex_attributes[patterns.UV] = np.stack([x / 40, 1 - z / 40], -1).reshape(-1, 2).astype(np.float32)
+    fine.metadata.update(m.metadata)
+    out = figureprint.bolder_marks([(name, fine)], 0.4)[0][1]
+    assert _ink(out) == pytest.approx(_ink(m), rel=0.01)
+    assert figureprint._shape(out.metadata["pattern"].labels != 0) in {(1, 0), (1, 1)}

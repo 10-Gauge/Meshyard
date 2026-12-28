@@ -232,6 +232,11 @@ MARK_REACH = 1.5        # marks no farther apart than this many strokes belong t
 STROKE_AT = 70          # percentile of the widths along a mark's strokes that counts: their ends are thin
 ONE_COLOR = 2.0         # marks with strokes thinner than this many of those get one color
 LARGE_MM2 = 300.0       # more than this isn't a mark but what the cloth looks like
+EDGE_PX = 6             # as far as a part may run over the edge of its picture
+SMALL_PRINT = 8.0       # pieces of a mark under this many squared strokes have to be printable on their own
+SHADE_DE = 20.0         # colors this close and of the same hue (radians) are shades of one
+SHADE_HUE = 0.48
+SHADE_CHROMA = 6.0      # grays have no hue to tell by: they stay
 SPOTS_MM2 = 25          # points looked at per mm2 to tell where a mark is
 MARK_PX = 0.08          # at most this many mm per pixel while working
 
@@ -239,6 +244,7 @@ MARK_PX = 0.08          # at most this many mm per pixel while working
 def bolder_marks(parts: list, nozzle_mm: float, log=print) -> list:
     """The parts with the marks on their clothes whole, bold enough to print, or gone."""
     wide = MARK_LINES * nozzle_mm
+    parts = _shown_only(parts)
     worn: dict = {}
     for _, m in parts:
         p = m.metadata.get("pattern")
@@ -285,6 +291,78 @@ class _Drawn(patterns.Pattern):
         self.key = (*of.key, "marks")
 
 
+class _Shown(patterns.Pattern):
+    """A picture going by what its parts show of it: a badge is a speck on the sheet it
+    comes from, and its colors were passed over as too rare."""
+
+    def __init__(self, p, uvs: np.ndarray):
+        super().__init__(p.image, p.factor, p.tiling)
+        self.key = (*p.key, "shown")
+        self.uvs = uvs          # of the triangles showing it (N x 3 x 2)
+
+    def _read(self):
+        if self._found is None:
+            from PIL import Image, ImageDraw
+            from scipy.ndimage import distance_transform_edt
+            rgb = np.array(self.image.convert("RGB"))
+            h, w = rgb.shape[:2]
+            mask = Image.new("1", (w, h))
+            draw = ImageDraw.Draw(mask)
+            tri = np.nan_to_num(self.uvs.astype(float))
+            tri = (tri - np.floor(tri.mean(axis=1, keepdims=True))) * (w, h)
+            over = (tri.min(axis=(1, 2)) < -EDGE_PX) | (tri - (w, h) > EDGE_PX).any(axis=(1, 2))
+            for one in tri[~over]:
+                draw.polygon([tuple(c) for c in one], fill=1)
+            shown = np.asarray(mask) if not over.any() else np.ones((h, w), bool)
+            codes, count = np.unique(rgb[shown] @ np.array([65536, 256, 1]), return_counts=True)
+            most = int(codes[np.argmax(count)])
+            # the pixels along the parts' edges carry on what is beside them, or the seams of a
+            # logo would show; the rest of the sheet doesn't count
+            away, at = distance_transform_edt(~shown, return_indices=True)
+            rgb = rgb[at[0], at[1]]
+            rgb[away > EDGE_PX] = most >> 16, most >> 8 & 255, most & 255
+            labels, colors = patterns.flat_colors(rgb, patterns.MIN_SHARE * float(shown.mean()))
+            self._found = labels, np.round(patterns.srgb(patterns._linear(colors) * self.factor))
+        return self._found
+
+
+def _shown_only(parts: list) -> list:
+    """The parts with pictures that go by what is shown of them."""
+    worn: dict = {}
+    for _, m in parts:
+        p = m.metadata.get("pattern")
+        if p is not None and patterns.UV in m.vertex_attributes and p.tiling == 1.0 and not IRIS.search(m.metadata.get("material") or ""):
+            worn.setdefault(p.key, (p, []))[1].append(m.vertex_attributes[patterns.UV][m.faces])
+    made = {key: _Shown(p, np.concatenate(uvs)) for key, (p, uvs) in worn.items()}
+    out = []
+    for name, m in parts:
+        p = m.metadata.get("pattern")
+        if p is not None and p.key in made:
+            m = m.copy()
+            m.metadata["pattern"] = made[p.key]
+        out.append((name, m))
+    return out
+
+
+def _shades(colors: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    """The colors of a picture with shades of one color made the same, also over steps in
+    between: the light and dark of a worn leather are no pattern, and came out as blotches of
+    two filaments. The colors of a camo are farther apart, or differ in hue."""
+    from scipy.sparse.csgraph import connected_components
+
+    from .printprep import _apart, _lab
+    lab = _lab(colors)
+    hue = np.arctan2(lab[:, 2], lab[:, 1])
+    turn = np.abs((hue[:, None] - hue[None] + np.pi) % (2 * np.pi) - np.pi)
+    tinted = np.hypot(lab[:, 1], lab[:, 2]) >= SHADE_CHROMA
+    alike = (_apart(lab[:, None], lab[None]) <= SHADE_DE) & (turn <= SHADE_HUE) & tinted[:, None] & tinted[None]
+    which = connected_components(alike, directed=False)[1]
+    out = np.array(colors, float)
+    for k in np.unique(which):
+        out[which == k] = np.average(out[which == k], axis=0, weights=np.maximum(np.asarray(weight, float)[which == k], 1e-9))
+    return out
+
+
 class _Sheet:
     """One picture on the clothes and the marks in it."""
 
@@ -312,8 +390,9 @@ class _Sheet:
                 self.marks.append(_Mark(self, box, drawn[box] & (groups[box] == k), on))
 
     def result(self):
-        used, labels = np.unique(self.labels, return_inverse=True)
-        return _Drawn(self.pattern, labels.reshape(self.labels.shape).astype(np.uint8), self.pattern.colors[used])
+        used, labels, count = np.unique(self.labels, return_inverse=True, return_counts=True)
+        colors, same = np.unique(np.round(_shades(self.pattern.colors[used], count)), axis=0, return_inverse=True)
+        return _Drawn(self.pattern, same.reshape(-1)[labels].reshape(self.labels.shape).astype(np.uint8), colors)
 
 
 class _Mark:
@@ -389,8 +468,8 @@ def _decide(marks: list, wide: float) -> str:
     one_color = stroke < ONE_COLOR * wide       # (two tones in a thin letter come out as bits of each)
     open_ = lambda shapes: all(_gap(b) * m.sheet.mm >= GAP_SHARE * wide for m, b in zip(marks, shapes))
     if inked >= wide * wide and (stroke >= 0.95 * wide or stroke >= FINE_FROM * wide and open_([m.ink for m in marks])):
-        for m in marks:
-            m.draw(m.ink, one_color)
+        for m in marks:         # (without the small print in a badge)
+            m.draw(_without_small_print(m.ink, wide / m.sheet.mm), one_color)
         return ""
     if stroke >= THICKEN_FROM * wide and inked >= wide * wide:
         shapes = [m.bold((wide - stroke) / 2) for m in marks]
@@ -407,6 +486,21 @@ def _without_specks(ink: np.ndarray, least: float) -> np.ndarray:
     from scipy.ndimage import label
     pieces, _ = label(ink, np.ones((3, 3)))
     return ink & (np.bincount(pieces.ravel()) >= least)[pieces]
+
+
+def _without_small_print(ink: np.ndarray, wide: float) -> np.ndarray:
+    """A mark without its pieces that are specks, or small with strokes too thin to print
+    (the letters on a badge). wide: what a stroke should be, in pixels."""
+    from scipy.ndimage import find_objects, label
+    pieces, n = label(ink, np.ones((3, 3)))
+    if n < 2:
+        return ink
+    size, keep = np.bincount(pieces.ravel()), np.ones(n + 1, bool)
+    for k, box in enumerate(find_objects(pieces), 1):
+        if size[k] < SMALL_PRINT * wide * wide:
+            strokes = _strokes(pieces[box] == k)
+            keep[k] = size[k] >= wide * wide and len(strokes) > 0 and np.percentile(strokes, STROKE_AT) >= FINE_FROM * wide
+    return ink & keep[pieces]
 
 
 def _strokes(ink: np.ndarray) -> np.ndarray:
