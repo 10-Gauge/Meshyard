@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 46   # bump to repaint cached painted models
+LIVERY_VERSION = 47   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -251,6 +251,7 @@ def palette_lin(install: Install, rel: str) -> dict | None:
         out["spec"][ch] = [_linear(int(sc.get(c, 0))) for c in "rgb"]
     out["glass"] = [_linear(v) for v in p["glass"]]
     out["decal"] = [[_linear(v) for v in rgb] for rgb in p["decal"]]
+    out["emblem"] = str(root.get("decalTexture") or "")
     return out
 
 
@@ -1177,6 +1178,162 @@ def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> byt
     return bin_
 
 
+def _tiled(pbr: dict, scale: float) -> None:
+    """Repeat a material's picture this many times instead of what the export says."""
+    t = {**pbr["baseColorTexture"]}
+    exts = {k: v for k, v in (t.pop("extensions", None) or {}).items() if k != "KHR_texture_transform"}
+    if abs(scale - 1.0) > 1e-6:
+        exts["KHR_texture_transform"] = {"scale": [scale, scale]}
+    pbr["baseColorTexture"] = {**t, "extensions": exts} if exts else t
+
+
+def _glossy_paint(doc: dict, bin_: bytes, mi: int, sm: dict, root: Path | None) -> tuple[bool, bytes]:
+    """Give a glossy painted part that the game's files mark as metal its picture and color
+    back (see blendpaint.glossy_paint). Returns (done, binary)."""
+    look = blendpaint.glossy_paint(sm) if root is not None and _channel(sm) is None \
+        and _bare_metal(sm) and not _filler_metal(sm) else None
+    if look is None:
+        return False, bin_
+    color, rel, scale = look
+    if rel and not (root / rel).is_file():
+        return False, bin_
+    m = doc["materials"][mi]
+    pbr = m["pbrMetallicRoughness"]
+    if rel and "baseColorTexture" in pbr:
+        # (the export's copy is darkened already)
+        bin_, ti = _add_texture(doc, bin_, (root / rel).read_bytes())
+        pbr["baseColorTexture"] = {**pbr["baseColorTexture"], "index": ti}
+        _tiled(pbr, scale)
+        if scale != 1.0:
+            _use_extension(doc, "KHR_texture_transform")
+    else:
+        pbr.pop("baseColorTexture", None)
+        if rel:         # a print's model has no images: the color the parts show of it
+            at = blendpaint.spots(doc, bin_, mi)
+            seen = blendpaint.average_seen(root, rel, None if at is None else at * scale)
+            color = [c * v for c, v in zip(color, seen)]
+    (m.get("extras") or {}).pop(models.TONE, None)
+    pbr["baseColorFactor"], pbr["metallicFactor"] = [*color, 1.0], 0.0
+    pbr.pop("metallicRoughnessTexture", None)
+    return True, bin_
+
+
+def _mounted_gloss(doc: dict, bin_: bytes, root: Path, hull: tuple[str, ...]) -> tuple[bytes, int]:
+    """_glossy_paint for the parts in other material files than the hull's (the ROC-DS
+    wears some of the ROC's)."""
+    files: dict[str, Path] = {}
+    for f in sorted(root.rglob("*.materials.json")):
+        files.setdefault(re.sub(r"_TEX\d+\.materials$", "", f.stem, flags=re.I).lower(), f)
+    subs: dict[str, dict] = {}
+    n = 0
+    for mi, m in enumerate(doc.get("materials", [])):
+        stem = (m.get("name") or "").lower().split("_mtl_")[0]
+        sub = (m.get("extras") or {}).get("source_name")
+        if stem in hull or stem not in files or m.get("alphaMode", "OPAQUE") != "OPAQUE":
+            continue
+        if stem not in subs:
+            subs[stem] = _submaterials(files[stem])
+        sm = subs[stem].get(sub)
+        if sm:
+            done, bin_ = _glossy_paint(doc, bin_, mi, sm, root)
+            n += done
+    return bin_, n
+
+
+# the picture an emblem decal asks for: the palette's own
+PALETTE_EMBLEM = "$tintpalettedecal"
+EMBLEM_PX = 1024
+
+
+def _emblem_file(pkg: Path, source: str) -> str | None:
+    """A palette's emblem picture in the paint package, by the game's name for it."""
+    want = source.replace("\\", "/").lower().removeprefix("data/")
+    if not want:
+        return None
+    for p in _json(pkg / "palettes.json").get("palettes") or []:
+        d = p.get("decal") or {}
+        if str(d.get("source_path") or "").replace("\\", "/").lower().removeprefix("data/") == want and d.get("export_path"):
+            return d["export_path"]
+    return None
+
+
+def emblem_png(mask_png: Path, colors: list[list[float]], light: float = 1.0) -> bytes | None:
+    """An emblem in the palette's three decal colors (linear), see-through around it. As in
+    the game a channel counts above half, red over green over blue (the Freelancer's logo
+    fills all three and is dark, its red color)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    try:
+        with Image.open(mask_png) as img:
+            a = np.asarray(img.convert("RGB")) > 127
+    except (OSError, ValueError):
+        return None
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    # cut at full size, then shrunk: the other way around thin lines get lost
+    h, w = r.shape
+    k = min(1.0, EMBLEM_PX / max(h, w))
+    size = (max(1, round(w * k)), max(1, round(h * k)))
+    parts = [Image.fromarray(x.astype("uint8") * 255).resize(size, Image.BOX) for x in (r, g & ~r, b & ~r & ~g)]
+    share = np.stack([np.asarray(p, np.float32) / 255.0 for p in parts], axis=2)
+    alpha = share.sum(axis=2, keepdims=True)
+    if not alpha.any():
+        return None
+    look = np.clip(np.asarray(colors, np.float32) * light, 0, 1)
+    main = look[int(share.sum(axis=(0, 1)).argmax())]       # around it: no light rim
+    col = np.where(alpha > 0, share @ look / np.maximum(alpha, 1e-6), main)
+    srgb = np.where(col <= 0.0031308, col * 12.92, 1.055 * np.power(col, 1 / 2.4) - 0.055)
+    buf = io.BytesIO()
+    Image.fromarray((np.clip(np.concatenate([srgb, alpha], axis=2), 0, 1) * 255).round().astype("uint8"), "RGBA").save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _wants_emblem(m: dict) -> bool:
+    own = (m.get("extras") or {}).get("semantic") or {}
+    return own.get("shader_family") == "MeshDecal" and any(
+        t.get("slot") == "TexSlot7" and PALETTE_EMBLEM in (str(t.get(k)).lower() for k in ("path", "source_path"))
+        for t in own.get("texture_slots") or [])
+
+
+def draw_emblems(doc: dict, bin_: bytes, picture: Path, colors: list[list[float]], subs: dict) -> tuple[bytes, int]:
+    """Draw the palette's emblem on the decals that ask for it: the export leaves them plain
+    white, and the viewer hides those. subs holds the hull's submaterials by name."""
+    drawn: dict[float, int | None] = {}
+    n = 0
+    for m in doc.get("materials", []):
+        pbr = m.get("pbrMetallicRoughness") or {}
+        if "baseColorTexture" not in pbr or not _wants_emblem(m):
+            continue
+        ex = m["extras"]
+        sm = subs.get(ex.get("source_name")) or {}
+        own = ex["semantic"]
+        # some versions of the shader brighten it; others only mottle it with a noise picture
+        graph = (sm.get("shader_graph") or {}).get("textures")
+        light = 1.0 + _param(own, "StencilDiffuseBreakup", 0.0) if graph and "StencilBreakup" not in graph else 1.0
+        if light not in drawn:
+            png = emblem_png(picture, colors, light)
+            drawn[light] = None
+            if png:
+                bin_, drawn[light] = _add_texture(doc, bin_, png)
+        if drawn[light] is None:
+            continue
+        try:
+            opacity = float(ex.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        pbr["baseColorTexture"] = {"index": drawn[light], "texCoord": 0}
+        pbr["baseColorFactor"] = [1.0, 1.0, 1.0, max(0.0, min(1.0, opacity * _param(own, "StencilOpacity", 1.0)))]
+        tiling = _param(own, "StencilTiling", 1.0) or 1.0
+        if tiling != 1.0:
+            _tiled(pbr, tiling)
+            _use_extension(doc, "KHR_texture_transform")
+        m["alphaMode"] = "BLEND"
+        ex["emblem"] = True         # the viewer shows it
+        n += 1
+    return bin_, n
+
+
 def _off_skin(m: dict, b: dict | None, sm: dict, ch: str | None) -> dict | None:
     """Take a special edition's skin off a material that gets the standard one: its own
     texture where the standard panel is plain paint, and its color. Returns the
@@ -1632,6 +1789,8 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 continue
         if ch is None and m.get("alphaMode", "OPAQUE") == "OPAQUE":
             done, bin_ = _second_layer(doc, bin_, mi, b, sm, root)
+            if not done:
+                done, bin_ = _glossy_paint(doc, bin_, mi, sm, root)
             if done:
                 changed += 1
                 continue
@@ -1970,31 +2129,33 @@ STENCIL_MIN_PX = 1024
 def sharpen_stencils(install: Install, settings: dict, root: Path, sources, log=print) -> int:
     """Swap the package's small stencil images for the full-size ones decoded from the
     game files. Returns how many were replaced."""
-    from PIL import Image
     _, base, liv = sources
     paths = {_texture(sm, "stencil", "TexSlot7") for sm in [*base.values(), *(liv or {}).values()]}
-    done = 0
-    for rel in sorted(p for p in paths if p):
-        png = root / rel
-        try:
-            if not png.is_file() or Image.open(png).width >= STENCIL_MIN_PX:
-                continue
-        except OSError:
-            continue
-        dds = re.sub(r"_TEX\d+\.png$", ".dds", rel, flags=re.I)
-        if dds == rel:
-            continue
-        tmp = png.with_name(png.stem + ".full.png")
-        try:
-            tools.run(settings, "decode_stencil", install, input=dds.replace("/", "\\"), out=str(tmp))
-            if Image.open(tmp).width > Image.open(png).width:
-                tmp.replace(png)
-                done += 1
-        except (tools.ToolError, OSError) as e:
-            log(f"kept the small stencil {Path(rel).name}: {e}")
-        finally:
-            tmp.unlink(missing_ok=True)
-    return done
+    return sum(_sharpen(install, settings, root, rel, log) for rel in sorted(p for p in paths if p))
+
+
+def _sharpen(install: Install, settings: dict, root: Path, rel: str, log) -> bool:
+    from PIL import Image
+    png = root / rel
+    try:
+        if not png.is_file() or Image.open(png).width >= STENCIL_MIN_PX:
+            return False
+    except OSError:
+        return False
+    dds = re.sub(r"_TEX\d+\.png$", ".dds", rel, flags=re.I)
+    if dds == rel:
+        return False
+    tmp = png.with_name(png.stem + ".full.png")
+    try:
+        tools.run(settings, "decode_stencil", install, input=dds.replace("/", "\\"), out=str(tmp))
+        if Image.open(tmp).width > Image.open(png).width:
+            tmp.replace(png)
+            return True
+    except (tools.ToolError, OSError) as e:
+        log(f"kept the small stencil {Path(rel).name}: {e}")
+    finally:
+        tmp.unlink(missing_ok=True)
+    return False
 
 
 def _mark_paint(install: Install, settings: dict, doc: dict, stems: tuple[str, ...], files: list[str], log) -> None:
@@ -2055,6 +2216,15 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
             stem = re.sub(r"_TEX\d+\.materials$", "", std.stem)
             bin_, k = repaint(doc, bin_, old, new, (stem, dict(kept), skin), pkg.parent.parent, stock=True, mounts=True)
             n += k
+        if sources:
+            root = pkg.parent.parent
+            bin_, k = _mounted_gloss(doc, bin_, root, (sources[0].lower(), *also))
+            n += k
+            emblem = _emblem_file(pkg, new.get("emblem") or "") if any(map(_wants_emblem, doc.get("materials", []))) else None
+            if emblem:
+                _sharpen(install, settings, root, emblem, log)
+                bin_, k = draw_emblems(doc, bin_, root / emblem, new["decal"], {**sources[1], **(sources[2] or {})})
+                n += k
         if sources and sources[2] is not None and not plain:
             names = _activated(sources[1], sources[2])
             geo = _paint_geometry(_record_json(install, asset) or {}, paint) if names else ""

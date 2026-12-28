@@ -30,6 +30,9 @@ LIGHT_PAINT = 0.1
 BLACK_PAINT = 0.03
 METAL_SHINE = (0.1, 0.3)
 METAL_COLOR = 0.55
+# a layer marked as metal whose shine in the shader is no brighter than this (linear) is
+# glossy paint (the brightest such is 0.12, the dullest real metal 0.15)
+GLOSS = 0.14
 
 
 def _attrs(sm: dict) -> dict:
@@ -154,6 +157,27 @@ def colored_metal(sm: dict) -> bool:
         return False
     hi = max(shine)
     return max(paint) < BLACK_PAINT and METAL_SHINE[0] <= hi < METAL_SHINE[1] and (hi - min(shine)) / hi >= METAL_COLOR
+
+
+def glossy_paint(sm: dict) -> tuple[list[float], str | None, float] | None:
+    """(color, its picture's file, how often that repeats) of a panel whose main layer is
+    marked as metal while its shine in the shader is only gloss (the ROC-DS's red gas
+    bottle, white as bare metal); None for others. The shader's own two colors count, stored
+    as square roots. Its picture repeats by the layer's tiling, not the material's."""
+    values = (sm.get("shader_graph") or {}).get("values") or {}
+    color, shine = _rgb(values.get("Primary Diff")), _rgb(values.get("Primary Spec"))
+    if sm.get("shader_family") != "HardSurface" or color is None or shine is None \
+            or max(shine) ** 2 > GLOSS or models.bare_metal_color(sm):
+        return None
+    layer = (sm.get("layer_manifest") or [{}])[0]
+    own = {a.get("name"): a.get("value") for a in (layer.get("resolved_material") or {}).get("authored_public_params") or []}
+    scale = 1.0
+    for v in (_attrs(layer).get("UVTiling"), own.get("LayerTiling")):
+        try:
+            scale *= float(v) or 1.0
+        except (TypeError, ValueError):
+            pass
+    return [min(1.0, c * c) for c in color], layer.get("diffuse_export_path"), scale
 
 
 def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | None) -> tuple[list, list, list] | None:

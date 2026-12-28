@@ -503,6 +503,7 @@ const FLARE = /decal_?glow|glow_?decal|headlights?_glow/i;
 // Decals the export can't fill in: stencils (painted logos and serials, which come out
 // as plain white squares) and text the game draws at run time (the ship's name).
 function blank(m) {
+  if (m.userData.emblem) return false;   // the palette's emblem, drawn with the paint
   const attrs = (m.userData.semantic && m.userData.semantic.authored_attributes) || [];
   const gen = (attrs.find((a) => a.name === "StringGenMask") || {}).value || "";
   // the HUD the game projects in front of the pilot: only its pixel grid comes through

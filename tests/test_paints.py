@@ -2,6 +2,7 @@ import io
 import json
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from scsandbox import models, paints, printprep
@@ -986,3 +987,90 @@ def test_a_ship_without_a_palette_takes_the_stock_one(monkeypatch):
     assert abs(wheel - 0.162) < 1e-6 and abs(skirt - 0.133) < 1e-6 and abs(rubber - 0.0075) < 1e-6 and abs(trim - 0.016) < 1e-6
     monkeypatch.setattr(paints, "palette_lin", lambda install, rel: None)
     assert paints._no_palette(None) is paints.NO_PALETTE
+
+
+def _red_bottle(shine=0.298, **layer):
+    return {"shader_family": "HardSurface",
+            "shader_graph": {"values": {"Primary Diff": [0.7] * 3, "Primary Spec": [shine] * 3}},
+            "layer_manifest": [{"layer_snapshot": {"metallic": 1, "diffuse": [0.56] * 3, "specular": [0.617] * 3},
+                                "authored_attributes": [{"name": "PaletteTint", "value": "0"}, {"name": "UVTiling", "value": "2"},
+                                                        {"name": "TintColor", "value": "0.888,0.888,0.888"}],
+                                "resolved_material": {"authored_public_params": [{"name": "LayerTiling", "value": "3"}]},
+                                "diffuse_export_path": "atlas.png", **layer}]}
+
+
+def test_glossy_paint_marked_as_metal_keeps_its_picture(tmp_path):
+    Image.new("RGB", (8, 8), (115, 45, 41)).save(tmp_path / "atlas.png")
+    pal = _pal([255, 255, 255], [0, 0, 0], [0, 0, 0])
+
+    def look(sm, **pbr):
+        doc, bin_ = _png_doc([[[255] * 3] * 4] * 4)
+        doc["materials"] = [{"name": "roc_mtl_atlas_020", "extras": {"source_name": "atlas"}, "pbrMetallicRoughness": {
+            "baseColorFactor": [1, 1, 1, 1], "metallicFactor": 1.0, **pbr}}]
+        paints.repaint(doc, bin_, pal, pal, ("roc", {"atlas": sm}, None), tmp_path)
+        return doc["materials"][0]["pbrMetallicRoughness"]
+    shown = {"baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [0.5, 0.5]}}}}
+    bottle = look(_red_bottle(), **shown)
+    assert bottle["metallicFactor"] == 0.0 and bottle["baseColorFactor"][:3] == pytest.approx([0.49] * 3)
+    # the layer's own picture, repeated by the layer's tiling
+    assert bottle["baseColorTexture"] == {"index": 1, "extensions": {"KHR_texture_transform": {"scale": [6.0, 6.0]}}}
+    # a print's model has no pictures: their average color
+    plain = look(_red_bottle())
+    assert "baseColorTexture" not in plain and plain["baseColorFactor"][0] == pytest.approx(0.49 * paints._linear(115), rel=0.01)
+    # a real metal's shine stays metal
+    assert look(_red_bottle(shine=0.4), **shown)["metallicFactor"] == 1.0
+
+
+def test_glossy_paint_on_parts_of_another_material_file(tmp_path):
+    Image.new("RGB", (8, 8), (115, 45, 41)).save(tmp_path / "atlas.png")
+    sm = {**_red_bottle(), "authored_attributes": [{"name": "Name", "value": "atlas"}]}
+    (tmp_path / "GRIN_roc_TEX3.materials.json").write_text(json.dumps({"submaterials": [sm]}))
+    mat = lambda name: {"name": name, "extras": {"source_name": "atlas"}, "pbrMetallicRoughness": {"metallicFactor": 1.0}}  # noqa: E731
+    doc = {"materials": [mat("grin_roc_mtl_atlas_1"), mat("hull_mtl_atlas_2"), mat("other_mtl_atlas_3")]}
+    _, n = paints._mounted_gloss(doc, b"", tmp_path, ("hull",))
+    assert n == 1 and [m["pbrMetallicRoughness"]["metallicFactor"] for m in doc["materials"]] == [0.0, 1.0, 1.0]
+
+
+def _emblem(**ex):
+    return {"name": "roc_mtl_livery_1", "alphaMode": "BLEND",
+            "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1], "baseColorTexture": {"index": 0}},
+            "extras": {"source_name": "livery", "semantic": {
+                "shader_family": "MeshDecal", "public_params": {"StencilDiffuseBreakup": 0.5, "StencilOpacity": 1},
+                "texture_slots": [{"slot": "TexSlot7", "path": "$TintPaletteDecal"}]}, **ex}}
+
+
+def test_the_palettes_emblem_is_drawn_in_its_decal_colors(tmp_path):
+    mask = np.zeros((4, 4, 4), np.uint8)
+    mask[0] = 255           # all three channels: red wins
+    mask[1] = (0, 255, 255, 0)
+    mask[2] = (120, 0, 0, 255)      # just below half: nothing
+    Image.fromarray(mask).save(tmp_path / "emblem.png")
+    colors = [[0.1] * 3, [0.4, 0.0, 0.0], [1.0] * 3]
+
+    def draw(textures):
+        doc, bin_ = _png_doc([[[255] * 3] * 4] * 4)
+        plain = _emblem()
+        plain["extras"]["semantic"]["texture_slots"] = []
+        doc["materials"] = [_emblem(opacity=0.74), plain]
+        bin_, n = paints.draw_emblems(doc, bin_, tmp_path / "emblem.png", colors,
+                                      {"livery": {"shader_graph": {"textures": textures}}})
+        assert n == 1 and "emblem" not in plain["extras"]
+        m = doc["materials"][0]
+        assert m["extras"]["emblem"] and m["pbrMetallicRoughness"]["baseColorFactor"] == [1, 1, 1, 0.74]
+        view = doc["bufferViews"][doc["images"][1]["bufferView"]]
+        img = Image.open(io.BytesIO(bin_[view["byteOffset"]:view["byteOffset"] + view["byteLength"]]))
+        return np.asarray(img, float) / 255
+    a = draw({"StencilMap": "$TintPaletteDecal"})
+    assert list(a[:, 0, 3]) == [1, 1, 0, 0]
+    assert paints._linear(round(a[0, 0, 0] * 255)) == pytest.approx(0.15, abs=0.01)
+    assert paints._linear(round(a[1, 0, 0] * 255)) == pytest.approx(0.6, abs=0.01) and a[1, 0, 1] == 0
+    # a version of the shader that mottles instead of brightening
+    a = draw({"StencilMap": "$TintPaletteDecal", "StencilBreakup": "noise"})
+    assert paints._linear(round(a[0, 0, 0] * 255)) == pytest.approx(0.1, abs=0.01)
+
+
+def test_the_emblem_is_found_by_the_games_name_for_it(tmp_path):
+    decal = {"source_path": "Textures/Emblems/grin.tif", "export_path": "Data/Textures/emblems/grin_TEX3.png"}
+    (tmp_path / "palettes.json").write_text(json.dumps({"palettes": [{"decal": None}, {"decal": decal}]}))
+    assert paints._emblem_file(tmp_path, "textures/emblems/GRIN.tif") == decal["export_path"]
+    assert paints._emblem_file(tmp_path, "") is None and paints._emblem_file(tmp_path, "textures/other.tif") is None
