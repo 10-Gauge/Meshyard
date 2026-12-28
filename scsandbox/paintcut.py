@@ -62,7 +62,11 @@ WIDTH_SHARE = 0.15
 UNEVEN = 4.0
 # An end of it that is too thin for that is left out when the rest is this many times as wide
 # as it has to be.
-RUNS_OUT = 2.0
+RUNS_OUT = 1.5
+# ...and it is too thin where more than this share of the spots around are. A stretch that is less
+# than this many times as wide doesn't end that.
+HAIRLINE = 0.75
+STILL_THIN = 1.25
 # Stripes of one color are copies of one part (a bomb's four fins, a gun in two places) and
 # are all treated alike when none of these is more than so many times larger on one of them:
 # how far it reaches from its middle, its area, and its width at the thinner spots, at the
@@ -79,6 +83,8 @@ HIDES = 1.1
 # In the color of the ground around it a stripe leaves nothing to see of either: that one goes
 # sooner.
 HIDES_GROUND = 0.75
+# Copies of a stripe go together, except for one that hides this many times more than allowed.
+NO_COPY = 1.5
 # A patch painted differently on the left and on the right of a ship is made alike when the
 # model has the same colors there on both sides, on at least this much of the patch: around
 # each spot no color has a share that differs by more than this.
@@ -338,22 +344,20 @@ def _usual_widths(wide, piece, count, most: float):
     return out
 
 
-def _hairline_ends(V, edges, patch, alike, mid, wide, least: float, short: float, middle=None):
+def _hairline_ends(V, N, edges, lab, thin, patch, alike, mid, wide, least: float, short: float, middle=None):
     """The vertices where a stripe runs out into a hairline: one end of it, thinner than `least`
-    for more than `short` mm. patch: the stripe each vertex is on, alike: a number it shares
-    with its mirror image, mid: vertices all over the stripes to look at, wide: the width there,
-    middle: as for _whole_lines."""
+    for more than `short` mm. thin, patch: the vertices on stripes and which one each is on,
+    alike: a number it shares with its mirror image, mid: vertices all over the stripes to look
+    at, wide: the width there, middle: as for _whole_lines."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
     out = np.zeros(len(V), bool)
     if not (wide < least).any():
         return out
-    some = np.nonzero(np.isin(patch, np.unique(patch[mid])))[0]
+    some = np.nonzero(thin & np.isin(patch, np.unique(patch[mid])))[0]
     number = np.full(len(V), -1)
     number[some] = np.arange(len(some))
-    e = number[edges[patch[edges[:, 0]] == patch[edges[:, 1]]]]
-    e = e[(e >= 0).all(axis=1)]
     # a stripe and its mirror image lie on top of each other here, and the others far apart
     side, at = np.zeros(len(V)), V
     if middle is not None:
@@ -361,33 +365,62 @@ def _hairline_ends(V, edges, patch, alike, mid, wide, least: float, short: float
         side = np.minimum((V - spot) @ across, 0)
         at = V - 2 * np.outer(side, across)
     at = np.c_[at, 1e3 * alike]
-    # each vertex is as wide as the nearest spot measured on the same stripe
-    hair = wide[cKDTree(at[mid]).query(at[some], workers=-1)[1]] < least
+    # it is one there when hardly a spot near it is wider: on a ledge the width comes out too small
+    # here and there
+    d, i = cKDTree(at[mid]).query(at[some], k=min(16, len(mid)), workers=-1)
+    d, i = d.reshape(len(some), -1), i.reshape(len(some), -1)
+    near = d <= np.maximum(d[:, :1], short / 3)
+    hair, still = ((near & (wide[i] < w)).sum(axis=1) > HAIRLINE * near.sum(axis=1) for w in (least, STILL_THIN * least))
+    a, b = edges[lab[edges[:, 0]] == lab[edges[:, 1]]].T
+    e = np.stack([number[a], number[b]], axis=1)
+    e = e[(e >= 0).all(axis=1)]
+    # the line goes on past a gap that is closed once it is widened: from each patch to the next
+    # where they are closest
+    tree, k = cKDTree(np.c_[V[some], 1e3 * lab[some]]), min(VOTE_K, len(some))
+
+    def next_patch(rows):
+        d, j = (x.reshape(-1, k) for x in tree.query(tree.data[rows], k=k, distance_upper_bound=short, workers=-1))
+        j = np.minimum(j, len(some) - 1)
+        ok = np.isfinite(d) & (patch[some[j]] != patch[some[rows]][:, None]) & \
+            (np.einsum("ij,ikj->ik", N[some[rows]], N[some[j]]) > 0.5)
+        return np.where(ok.any(axis=1), j[np.arange(len(rows)), ok.argmax(axis=1)], -1)
+    i = np.nonzero(hair)[0]
+    j = next_patch(i)
+    i, j = i[j >= 0], j[j >= 0]
+    back = next_patch(j) == i
+    e = np.vstack([e, np.stack([i[back], j[back]], axis=1)])
+    twins = np.zeros((0, 2), np.int64)
+    if middle is not None:          # what is in one piece on the left may be broken on the right
+        left = (side[some] < 0) * 1e3
+        far, twin = cKDTree(np.c_[at[some], left]).query(np.c_[at[some], 1e3 - left], workers=-1, distance_upper_bound=1.5 * LINE_EDGE_MM)
+        found = np.nonzero(np.isfinite(far))[0]
+        twins = np.stack([found, twin[found]], axis=1)
+    link = np.vstack([e, twins])
 
     def parts():
-        link = e[hair[e[:, 0]] == hair[e[:, 1]]]
-        count, part = connected_components(sp.coo_matrix((np.ones(len(link)), link.T), shape=(len(some),) * 2), directed=False)
-        return part, _extent(V[some], np.ones(len(some), bool), part, count)
+        l = link[hair[link[:, 0]] == hair[link[:, 1]]]
+        count, part = connected_components(sp.coo_matrix((np.ones(len(l)), l.T), shape=(len(some),) * 2), directed=False)
+        return part, _extent(at[some, :3], np.ones(len(some), bool), part, count)
     part, size = parts()
-    hair |= size[part] < short              # a wider spot here and there doesn't end a hairline
+    # a wider spot here and there doesn't end a hairline, and neither does one that is hardly wider
+    hair |= (size[part] < short) | (np.bincount(part, ~still, len(size)) == 0)[part]
     part, size = parts()
     # an end hangs on the rest of its stripe at one spot. What is held at both of its ends is
     # part of a line, or of a frame
     held = np.zeros(len(some), bool)
     held[e[hair[e[:, 0]] != hair[e[:, 1]]]] = True
+    for x, y in ((a, b), (b, a)):
+        held[number[x[(number[x] >= 0) & ~thin[y]]]] = True         # (here it opens into a wider patch)
     held &= hair
-    apart = _extent(V[some], held, part, len(size))
-    ends = hair & (np.bincount(part, held, len(size)) > 0)[part] & (apart < size / 2)[part] & (size[part] >= short)
+    apart = _extent(at[some, :3], held, part, len(size))
     # a line that is thin all along is printed or left out as a whole
     rest = ~hair[number[mid]]
     usual = _usual_widths(wide[rest], alike[mid][rest], int(alike.max()) + 1, np.inf)[:, 1]
-    ends &= (usual >= RUNS_OUT * least)[alike[some]]
-    if middle is not None:          # an end on the left is one only if it is on the right as well
-        left = (side[some] < 0) * 1e3
-        far, twin = cKDTree(np.c_[at[some], left]).query(np.c_[at[some], 1e3 - left], workers=-1, distance_upper_bound=short)
-        found = np.isfinite(far)
-        ends[found] &= ends[twin[found]]
-    out[some] = ends
+    any_rest = np.bincount(alike[mid][rest], minlength=len(usual)) > 0
+    slim = (np.bincount(part, usual[alike[some]] < RUNS_OUT * least, len(size)) > 0) | \
+        (np.bincount(part, any_rest[alike[some]], len(size)) == 0)
+    ends = (np.bincount(part, held, len(size)) > 0) & (apart < size / 2) & (size >= short) & ~slim
+    out[some] = hair & ends[part]
     return out
 
 
@@ -471,11 +504,37 @@ def _too_narrow(V, N, lab, B, NB, colors, reach: float, slack: float = LINE_EDGE
     return thin
 
 
+def _necks(V, edges, lab, thin, reach: float):
+    """The `thin` vertices on parts between two wider parts of their color, or in a ring: without
+    them there would be a gap. reach: how far around a part to look at what it hangs on."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    out, shape = np.zeros(len(V), bool), (len(V),) * 2
+    e = edges[lab[edges[:, 0]] == lab[edges[:, 1]]]
+    end = e[thin[e[:, 0]] != thin[e[:, 1]]]
+    if not len(end):
+        return out
+    inner = thin[e].all(axis=1)
+    count, part = connected_components(sp.coo_matrix((np.ones(inner.sum()), e[inner].T), shape=shape), directed=False)
+    end = np.where(thin[end[:, :1]], end, end[:, ::-1])         # (on the thin part, next to it)
+    # the wider ground around each part: it is in two pieces there when the part is a neck
+    near = np.nonzero(~thin & parallel.close_by(V, V[end[:, 1]], reach))[0]
+    _, i = cKDTree(np.c_[V[end[:, 1]], 1e3 * lab[end[:, 1]]]).query(np.c_[V[near], 1e3 * lab[near]], workers=-1)
+    around = np.full(len(V), -1)
+    around[near] = part[end[i, 0]]
+    e = e[(around[e[:, 0]] == around[e[:, 1]]) & (around[e[:, 0]] >= 0)]
+    _, piece = connected_components(sp.coo_matrix((np.ones(len(e)), e.T), shape=shape), directed=False)
+    on = np.unique(np.stack([part[end[:, 0]], piece[end[:, 1]]], axis=1), axis=0)
+    return thin & (np.bincount(on[:, 0], minlength=count) > 1)[part]
+
+
 def _wide_enough(V, N, edges, lab, kept, width: float, slack: float = LINE_EDGE_MM):
     """Colors without the parts that are narrower than `width`: points of wedges, slivers
     between two lines, necks. Those take the nearest color that is wide enough, the
-    narrowest first: what they leave free may be enough for the next. Kept stripes stay.
-    slack: see _too_narrow."""
+    narrowest first: what they leave free may be enough for the next. Kept stripes stay, and
+    a line about as wide as this isn't broken where it is a hair thinner. slack: see
+    _too_narrow."""
     from scipy.spatial import cKDTree
     lab = lab.copy()
     for share in NARROW:
@@ -484,6 +543,8 @@ def _wide_enough(V, N, edges, lab, kept, width: float, slack: float = LINE_EDGE_
             break
         thin = _too_narrow(V, N, lab, (V[a] + V[b]) / 2, _unit(N[a] + N[b]), np.stack([lab[a], lab[b]], axis=1), share * width / 2, slack)
         thin &= ~kept
+        if share == NARROW[-1]:
+            thin &= ~_necks(V, edges, lab, thin, width)
         rest = np.nonzero(~thin)[0]
         thin = np.nonzero(thin)[0]
         if not len(thin) or not len(rest):
@@ -495,10 +556,11 @@ def _wide_enough(V, N, edges, lab, kept, width: float, slack: float = LINE_EDGE_
     return lab
 
 
-def _crowded(center, piece, shade, worth, close: float):
+def _crowded(center, piece, shade, worth, close: float, tips):
     """Which stripes have another one of a different color closer than `close` beside a third
     of them. The one worth the most goes first, and what it crowds out doesn't count for the
-    others. center: spots along the middle of the stripes, piece: which one each belongs to."""
+    others. center: spots along the middle of the stripes, piece: which one each belongs to,
+    tips: how many more each had on the ends that were left out."""
     from scipy.spatial import cKDTree
     gone, stays = np.zeros((2, len(shade)), bool)
     i, j = cKDTree(center).query_pairs(close, output_type="ndarray").T
@@ -508,6 +570,7 @@ def _crowded(center, piece, shade, worth, close: float):
     order = np.argsort(piece[i], kind="stable")
     i, j = i[order], j[order]
     size = np.bincount(piece, minlength=len(shade))
+    size = size + np.minimum(size, tips)
     first = np.searchsorted(piece[i], np.arange(len(shade) + 1))
     for p in sorted(np.unique(piece), key=lambda p: -worth[p]):
         some = slice(first[p], first[p + 1])
@@ -570,13 +633,42 @@ def _where_there_is_room(center, wide, V, N, lab, taken, color, line_mm: float):
     return out, stuck
 
 
-def _hides_more(V, N, edges, lab, own, thin, piece, count: int, center, on, reach: float):
+def _across_gaps(P, piece, V, on, width: float):
+    """Spots in the gaps of stripes that are to be `width` wide: a line that gets a lot thinner
+    for a while, or slips between the vertices, goes on there. P: spots along the middle of the
+    stripes, piece: which one each belongs to, V, on: the vertices on stripes and which one each
+    is on. Returns (the new spots, the number of the old one next to each)."""
+    from scipy.spatial import cKDTree
+    at, on = np.c_[P, 1e3 * piece], np.c_[V, 1e3 * on]          # (the stripes far apart)
+    tree = cKDTree(at)
+    i, j = tree.query_pairs(2.5 * width, output_type="ndarray").T
+    empty = tree.query((at[i] + at[j]) / 2, workers=-1)[0] > width / 4
+    i, j = i[empty], j[empty]
+    # the two ends of a gap: no other spot beside one of them is closer to the other
+    near = tree.query(at, k=min(32, len(at)), distance_upper_bound=width / 2, workers=-1)[1].reshape(len(at), -1)
+    near = np.where(near < len(at), near, np.arange(len(at))[:, None])
+    d = np.linalg.norm(P[i] - P[j], axis=1)
+    ends = [np.linalg.norm(P[near[a]] - P[b][:, None], axis=2).min(axis=1) >= d - 1e-9 for a, b in ((i, j), (j, i))]
+    i, j, d = (x[ends[0] & ends[1]] for x in (i, j, d))
+    # and something of the stripe is there all the way
+    steps = np.ceil(4 * d / width).astype(np.int64)
+    gap = np.repeat(np.arange(len(d)), steps - 1)
+    t = (np.arange(len(gap)) - (np.cumsum(steps - 1) - steps + 1)[gap] + 1) / steps[gap]
+    new = at[i[gap]] + t[:, None] * (at[j[gap]] - at[i[gap]])
+    bare = ~np.isfinite(cKDTree(on).query(new, distance_upper_bound=width / 2, workers=-1)[0])
+    ok = (np.bincount(gap, bare, len(d)) == 0)[gap]
+    return new[ok, :3], np.where(t < 0.5, i[gap], j[gap])[ok]
+
+
+def _hides_more(V, N, edges, lab, own, thin, piece, alike, center, on, reach: float):
     """Which stripes hide more than they show. The braces across a hatch, once widened, leave
     nothing of the ground between them, though without the braces it would be one patch wide
-    enough to be printed. own: the vertices on stripes, piece: which stripe each is on, thin:
-    where a color is too narrow to be printed, center: spots along the middle of the stripes,
-    on: the vertex next to each."""
+    enough to be printed. own: the vertices on stripes, piece: which stripe each is on, alike:
+    a number each stripe shares with its copies, which stay or go together, thin: where a color
+    is too narrow to be printed, center: spots along the middle of the stripes, on: the vertex
+    next to each."""
     from scipy.spatial import cKDTree
+    count = len(alike)
     if not len(center):
         return np.zeros(count, bool)
     some = np.nonzero(parallel.close_by(V, center, 6 * reach))[0]
@@ -596,13 +688,17 @@ def _hides_more(V, N, edges, lab, own, thin, piece, count: int, center, on, reac
     other = lab[lost] != lab[by]
     lost, by = lost[other], by[other]
     hides, shows = (np.bincount(p[_spread(V[v], p, LINE_EDGE_MM)], minlength=count) for v, p in ((lost, piece[by]), (mine, piece[mine])))
+
+    def together(x):
+        return np.bincount(alike, x, count)[alike]
     ground, most = np.nonzero(~thin)[0], np.full(count, HIDES)
     if len(ground):
         near = cKDTree(V[ground]).query(center, k=min(6, len(ground)), workers=-1)[1].reshape(len(center), -1)
         same = np.einsum("ij,ikj->ik", N[on], N[ground[near]]) > 0.3
         like = lab[ground[near[np.arange(len(center)), same.argmax(axis=1)]]] == lab[on]
-        most[2 * np.bincount(piece[on], like, count) > np.bincount(piece[on], minlength=count)] = HIDES_GROUND
-    return hides > shows * most
+        most[2 * together(np.bincount(piece[on], like, count)) > together(np.bincount(piece[on], minlength=count))] = HIDES_GROUND
+    # (one that hides a lot more is no copy, it just happens to be as large as another one)
+    return (together(hides) > together(shows) * most) | (hides > NO_COPY * shows * most)
 
 
 def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, middle=None):
@@ -635,17 +731,18 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     if middle is not None:
         count, joined = _with_mirror_images(V[idx], N[idx], lab[idx], patch[idx], count, middle)
     piece, cut, count = joined[patch], count, count + 1       # one more, for what is cut off of stripes
-    length = _largest(_extent(V, thin, patch, len(joined)), joined, count)
+    full = length = _largest(_extent(V, thin, patch, len(joined)), joined, count)
     # measure the long pieces across, all along each; a bit too short is fine, for another
     # like it may be long enough
     mid = idx[length[piece[idx]] >= LINE_LENGTHS * line_mm / ALIKE[0]]
     mid = mid[_spread(V[mid], piece[mid], LINE_EDGE_MM)]
     wide, center = _measure_across(V[mid], N[mid], lab[mid], 2 * reach, color_at)
     least = max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm)
-    ends = _hairline_ends(V, edges, patch, joined[patch], mid, wide, least, line_mm, middle)
+    ends = _hairline_ends(V, N, edges, lab, thin, patch, joined[patch], mid, wide, least, line_mm, middle)
+    tips = np.bincount(piece[mid], ends[mid], count)
     if ends.any():
         # the frame of the 300i's side windows goes on as a hairline: the start of it was printed
-        # with the frame, as a black tip
+        # with the frame, as a black tip. The rest is no less of a stripe without it
         piece[ends] = cut
         length = _largest(_extent(V, thin & ~ends, patch, len(joined)), joined, count)
         mid, wide, center = (x[~ends[mid]] for x in (mid, wide, center))
@@ -657,13 +754,13 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     for same in _look_alikes(shade[long], sizes[long], ALIKE):
         same = long[same]
         kind[same] = same[0]
-        length[same] = length[same].max()
+        length[same], full[same] = length[same].max(), full[same].max()
         widths[same] = np.exp(np.log(widths[same]).mean(axis=0))
     # a stripe is about as wide all along; ragged slivers (one hull layer peeking out from
     # under another) aren't stripes and are left to the vote
     thinner, width, wider = widths.T
     stripe = (width <= 2 * reach) & (wider <= thinner * UNEVEN) & \
-        (length >= LINE_LENGTHS * np.maximum(width, line_mm))
+        (length >= LINE_LENGTHS * width) & (full >= LINE_LENGTHS * line_mm)
     keep = stripe & (width >= least)
     stripe[cut] = True
     ok = keep[piece[mid]] & np.isfinite(wide)
@@ -685,7 +782,7 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
         on = keep[piece[mid]]
         # stripes too close together to be widened run into one another: the largest and most
         # even ones stay
-        gone = _crowded(center[on], piece[mid[on]], shade, length * width * thinner / wider, CROWDED * line_mm)
+        gone = _crowded(center[on], piece[mid[on]], shade, length * width * thinner / wider, CROWDED * line_mm, tips)
         narrow, whole = keep & ~gone, np.zeros(n, bool)
         if gone.any():
             out = _given_away(V, out, thin & gone[piece])
@@ -716,12 +813,14 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
         stay, out, row, moved, taken, whole = side_by_side(keep)
         kept = whole | (thin & stay[piece])
         on = stay[piece[mid]]
-        gone = stay & _hides_more(V, N, edges, lab, thin & stay[piece], thin, kind[piece], count, center[on], mid[on], reach)[kind]
+        gone = stay & _hides_more(V, N, edges, lab, thin & stay[piece], thin, piece, kind, center[on], mid[on], reach)
         if not gone.any():
             break
         # without those there may be room again for others
         keep &= ~gone
     if len(row):
+        between, i = _across_gaps(moved, piece[mid[row]], V[idx], piece[idx], line_mm)
+        moved, row = np.vstack([moved, between]), np.append(row, row[i])
         off, q = cKDTree(moved).query(V, distance_upper_bound=2 * line_mm, workers=-1)
         hit = np.nonzero(off < line_mm / 2)[0]
         hit = hit[np.einsum("ij,ij->i", N[hit], N[mid[row[q[hit]]]]) > 0.5]
@@ -731,7 +830,7 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     return out, kept, off
 
 
-def _alike_both_sides(V, va, N, edges, lab, now, source, k: int, blur_mm: float, middle):
+def _alike_both_sides(V, va, N, edges, lab, now, source, k: int, blur_mm: float, middle, kept=None):
     """Whose color each vertex takes to paint a ship alike left and right: its own, or that
     of the spot opposite.
 
@@ -739,9 +838,10 @@ def _alike_both_sides(V, va, N, edges, lab, now, source, k: int, blur_mm: float,
     breadth of difference. Where the model has the same colors on both sides, both get the
     paint of the side that is closer to the model. Bars as fine as the braces of a hatch never
     line up spot by spot, so it is the colors around each spot that count, over about blur_mm.
-    va: see _vertex_areas, lab: the color (0 to k - 1) at each vertex, now: the one it ended up
-    with, source: the model's, middle: a spot on the plane between left and right, and the way
-    across it."""
+    A line that is whole on one side and has a gap on the other is whole on both. va: see
+    _vertex_areas, lab: the color (0 to k - 1) at each vertex, now: the one it ended up with,
+    source: the model's, middle: a spot on the plane between left and right, and the way across
+    it, kept: the vertices on the lines."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
@@ -784,7 +884,13 @@ def _alike_both_sides(V, va, N, edges, lab, now, source, k: int, blur_mm: float,
     seen = (va[around] * (nb < len(apart)) * (np.einsum("ij,ikj->ik", N[some], N[around]) > 0.5)).sum(axis=1)
     same &= np.bincount(patch, seen > SEEN * np.pi * blur_mm ** 2, count) > 0
     off, left = np.abs(paint[some] - model[some]).sum(axis=1) * area, (V[some] - spot) @ across > 0
-    off = [np.bincount(patch[s], off[s], count) / np.maximum(np.bincount(patch[s], area[s], count), 1e-12) for s in (left, ~left)]
+    off = np.stack([np.bincount(patch[s], off[s], count) / np.maximum(np.bincount(patch[s], area[s], count), 1e-12) for s in (left, ~left)])
+    if kept is not None:
+        on[:] = False
+        on[some] = kept[some]
+        whole = _necks(V, edges, lab, on, 2 * blur_mm)[some] * area
+        whole = np.stack([2 * np.bincount(patch[s], whole[s], count) > np.bincount(patch[s], area[s], count) for s in (left, ~left)])
+        off[:, whole[0] != whole[1]] = (~whole)[:, whole[0] != whole[1]]
     take = same[patch] & np.where(left, off[0][patch] > off[1][patch], off[1][patch] >= off[0][patch])
     who[some[take]] = twin[take]
     return who
@@ -1192,7 +1298,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
 
     out, faces_lab, now = cut_along(voted, kept, off)
     if middle is not None:
-        who = _alike_both_sides(V, va, N, edges, voted, now, source, k, smooth_mm, middle)
+        who = _alike_both_sides(V, va, N, edges, voted, now, source, k, smooth_mm, middle, kept)
         if (who != np.arange(len(V))).any():
             out, faces_lab, _ = cut_along(voted[who], kept[who], off[who])
     log(f"  sharpened {len(out.vertices) - len(V):,} paint line edges ({start:,} -> {len(out.faces):,} triangles)")

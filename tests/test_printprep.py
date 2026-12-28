@@ -796,6 +796,18 @@ def test_a_line_ends_where_it_runs_out_into_a_hairline():
     frame = [(_rib(0.5, 2, -8, -2), RED), (_rib(0.1, 2, -2, 2), RED), (_rib(0.5, 2, 2, 8), RED), (_rib(0.5, -2, -8, 8), RED),
              (_rib(4.5, 0, -8, -7.5), RED), (_rib(4.5, 0, 7.5, 8), RED)]
     assert _painted_plate(*frame)(RED)[4:16].min() > 1.4
+    # what is left of a line that ends like that is one, though it's a bit short now
+    for long in (2.4, 3.4):
+        widths = _painted_plate((_rib(0.5, 0, -5, long - 5), RED), (_rib(0.06, 0, long - 5, 5), RED))(RED)
+        assert abs(widths.sum() - long) < 0.4, long
+
+
+def test_a_line_stays_whole_where_it_is_thinner_for_a_while():
+    """The red stripes on the Redeemer's engine pods and the lines on its gun barrels had a gap
+    where they were a hair thinner than a printed line, and thinner ones a nick."""
+    for wide, thin in ((1.05, 0.9), (0.5, 0.25)):
+        flat = (_rib(wide, 0, -12, -0.8), RED), (_rib(thin, 0, -0.8, 0.8), RED), (_rib(wide, 0, 0.8, 12), RED)
+        assert _painted_plate(*flat)(RED, 0.5).min() > 0.8, (wide, thin)
 
 
 def test_bars_do_not_hide_the_window_behind_them():
@@ -815,6 +827,12 @@ def test_bars_do_not_hide_the_window_behind_them():
     assert window(0.7)(LIGHT)[7:13].min() > 1.6
     widths = window(0.7, RED)
     assert widths(RED)[7:13].min() > 1.6 and widths(LIGHT).max() == 0
+    # a line between light patches goes for them, also when there are more of its size elsewhere
+    patches = [(_rib(0.6, 3 + side, x - 1.1, x + 1.1), LIGHT) for x in (-3.9, -1.3, 1.3, 3.9) for side in (-0.5, 0.5)]
+    alone = _painted_plate((_rib(0.4, 3, -5, 5), RED), *patches)
+    widths = _painted_plate(*((_rib(0.4, y, -5, 5), RED) for y in (3, 0, -3)), *patches)
+    assert alone(RED).max() == 0 and 1.7 < widths(RED)[7:13].min() and widths(RED).max() < 2.4
+    assert min(alone(LIGHT).sum(), widths(LIGHT).sum()) > 14
 
 
 def _printed(*stripes, middle=None):
@@ -877,6 +895,17 @@ def test_only_copies_of_a_stripe_are_treated_alike():
     sizes = np.array([size, [2.9, 43, 0.33, 0.38, 0.55], [3, 40, 0.12, 0.4, 0.9], [3, 80, 0.3, 0.4, 0.5], [2, 40, 0.3, 0.4, 0.5], size])
     groups = paintcut._look_alikes(np.array([1, 1, 1, 1, 1, 2]), sizes, paintcut.ALIKE)
     assert sorted(sorted(g) for g in groups) == [[0, 1], [2], [3], [4], [5]]
+
+
+def test_a_line_is_not_crowded_out_for_losing_its_thin_end():
+    x = np.arange(48) / 4
+    center = np.vstack([np.c_[x, 0 * x, 0 * x], np.c_[x, 0 * x + 0.6, 0 * x][:18]])
+    piece, shade, worth = np.repeat([0, 1], [48, 18]), np.array([1, 2]), np.array([1.0, 2.0])
+    for tips, gone in ((0, True), (8, False)):
+        assert paintcut._crowded(center, piece, shade, worth, 0.62, np.array([tips, 0])).tolist() == [gone, False]
+    # that counts for no more than the line itself, or a long hairline would keep any scrap
+    short = np.r_[:20, 48:66]
+    assert paintcut._crowded(center[short], piece[short], shade, worth, 0.62, np.array([500, 0]))[0]
 
 
 def test_hoses_too_thin_to_print_take_the_color_they_lie_on(monkeypatch):
@@ -1359,8 +1388,8 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     thin, wide = (np.abs(out - 2) < 0.15).astype(int), (np.abs(out - 2) < 0.5).astype(int)
     left = v[:, 1] > 0
 
-    def painted(lab, model, now=None):
-        return lab[paintcut._alike_both_sides(v, area, n, edges, lab, lab if now is None else now, model, 2, 0.5, middle)]
+    def painted(lab, model, now=None, kept=None):
+        return lab[paintcut._alike_both_sides(v, area, n, edges, lab, lab if now is None else now, model, 2, 0.5, middle, kept)]
     # a stripe that was widened on the left and dropped on the right: the side closer to the model counts
     assert (painted(np.where(left, wide, 0), thin) == 0).all()
     assert (painted(np.where(left, 0, wide), thin) == 0).all()
@@ -1384,6 +1413,16 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     assert (painted(moved, (out < 1.5).astype(int)) == (out < 1.9)).all()
     # what counts is how it comes out: that sliver can be what makes the rest of the paint go
     assert (painted(line, (out < 1.5).astype(int), np.where(left, line, 0)) == (out < 1.9)).all()
+    # a line that is whole on one side is whole on both, however close to the model the gap is
+    broken = np.where(np.abs(v[:, 0]) < 0.9, 0, wide)
+    for lab in (np.where(left, wide, broken), np.where(left, broken, wide)):
+        assert (painted(lab, thin) == broken).all()
+        assert (painted(lab, thin, kept=lab > 0) == wide).all()
+    # that goes for the line, not for paint that joins two of them
+    two = (np.abs(out - 1) < 0.35) | (np.abs(out - 3) < 0.35)
+    lab = two | (left & (np.abs(v[:, 0]) < 0.7) & (np.abs(out - 2) < 0.8))
+    kept = two | (lab & (np.abs(out - 2) < 0.05))
+    assert (painted(lab.astype(int), two.astype(int), kept=kept) == two).all()
 
     # dots right at the smallest size that is printed stay on both sides or on neither
     def dots(here, there):
@@ -1677,6 +1716,18 @@ def test_a_thin_line_on_one_side_only_stays_there():
     for width in (0.25, 0.4, 0.6):
         left, right = _painted_sheet(lambda x, y: (np.abs(y - 5) < width / 2) & (np.abs(x) < 8), middle)
         assert left > 0.75 * 16 and right == 0, width
+
+
+def test_a_line_ends_alike_left_and_right():
+    """The line along the 300i's sides runs out into a hairline that isn't as thin everywhere and
+    slips between the vertices once. It had a gap there and a blob past it, on one side only."""
+    def width(x, gap):
+        hairline = np.where(np.floor(4 * x) % 4 == 1, 0.28, 0.12) * (np.abs(x - gap) > 0.125)
+        return np.where(np.abs(x + 4.5) < 4.5, 0.5, np.where(np.abs(x - 2) < 2, hairline, 0))
+    middle = np.zeros(3), np.array([0, 1.0, 0])
+    for whole in (1, -1):
+        sides = _painted_sheet(lambda x, y: np.abs(np.abs(y) - 5) < width(x, np.where(y * whole > 0, 9, 2.1)) / 2, middle)
+        assert abs(sides[0] - sides[1]) < 0.3 and 9 < min(sides) and max(sides) < 10.3
 
 
 def test_an_accent_color_goes_before_a_second_dark_gray():
