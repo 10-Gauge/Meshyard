@@ -951,15 +951,18 @@ def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, alone: n
     seats inside a turret belong to the ship, so by distance alone they'd stay behind as spikes
     in the opening, and the line between the two would be as ragged as those parts are. Above
     the cut, hull that touches the item more than the open air goes with it, and the line is
-    evened out where it isn't the hull's own surface."""
+    evened out where it isn't the hull's own surface. But the skin of a wall the item leans on
+    is held by the hull behind it, and stays there."""
     from scipy import ndimage
     air, whole = _touching(~solid), item
     for thin in (False, True):          # what stands free inside it, then what hangs on the rim
         hull = solid & ~whole
-        lab, n = ndimage.label(hull & above & ~_sturdy(hull, 0.9 / pitch) if thin else hull & above)
+        bits = hull & above & ~_sturdy(hull, 0.9 / pitch) if thin else hull & above
+        lab, n = ndimage.label(bits)
         if n:
             ids = np.arange(1, n + 1)
-            whole = whole | np.isin(lab, ids[ndimage.sum(_touching(whole), lab, ids) > ndimage.sum(air, lab, ids)])
+            on_item, on_air, on_hull = (ndimage.sum(v, lab, ids) for v in (_touching(whole), air, _touching(hull & ~bits)))
+            whole = whole | np.isin(lab, ids[(on_item > on_air) & (on_item > on_hull)])
     # even out the line: each cell near it goes to whichever has more of the space around it
     s = 0.8 / pitch
     mine = ndimage.gaussian_filter(whole.astype(np.float32), s)

@@ -677,6 +677,20 @@ def test_hull_frames_inside_a_turret_leave_with_it(tmp_path):
     assert near.any() and float((v[near] @ j.axis).max()) - j.offset < 0.3     # a flat seat, no spikes
 
 
+def test_the_edge_of_a_wall_stays_on_the_hull_when_what_leans_on_it_comes_off():
+    """The guns of the Redeemer's rear turret touch the walls beside it: they came off with
+    ragged scraps of those walls, and the walls were torn."""
+    wall, gun, ledge = np.zeros((3, 60, 40, 60), bool)
+    wall[20:, :, 20:] = True
+    gun[10:40, 5:35, 10:40] = True
+    ledge[30:32, :, 12:20] = True           # a thin one that reaches into the gun
+    gun &= ~wall & ~ledge
+    solid = wall | gun | ledge
+    whole, taken = split._whole_item(gun, solid, np.ones(solid.shape, bool), wall | ledge, 0.2)
+    assert not (whole & wall).any()
+    assert (taken & ledge)[:, 8:32].sum() > 0.8 * ledge[:, 8:32].sum()
+
+
 def test_a_hollow_hull_stays_hollow_when_it_comes_in_pieces(ship, tmp_path):
     o = _opts(pieces="turrets", format="stl", hollow_mm=2.0, panel_details=False)
     files = printprep.prepare(ship, tmp_path / "hollow", o, log=QUIET)["files"]

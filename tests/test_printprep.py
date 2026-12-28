@@ -781,6 +781,23 @@ def test_a_rib_is_widened_where_there_is_room():
     assert widths(RED).min() > 2.5 and widths(LIGHT).max() == 0
 
 
+def test_a_line_ends_where_it_runs_out_into_a_hairline():
+    """The black frame of the 300i's side windows goes on as a hairline. The first 2 mm of that
+    were printed with the frame, and it had a black tip on one side."""
+    frame = _rib(0.5, 0, -12, 0.5)
+    plain = _painted_plate((frame, RED))(RED)
+    tip = _painted_plate((frame, RED), (_rib(0.1, 0, 0.5, 9), RED))(RED)
+    assert plain[:9].min() > 0.85 and plain[12:].max() == 0
+    assert abs(tip - plain).max() < 0.3 and tip[12:].max() == 0
+    # with more of it on the other side, or for less than a printed line, it's one line all along
+    assert _painted_plate((frame, RED), (_rib(0.1, 0, 0.5, 4), RED), (_rib(0.5, 0, 4, 12), RED))(RED).min() > 0.6
+    assert _painted_plate((frame, RED), (_rib(0.1, 0, 0.5, 1.2), RED), (_rib(0.5, 0, 1.2, 12), RED))(RED).min() > 0.6
+    # and so it is in a frame that goes all around
+    frame = [(_rib(0.5, 2, -8, -2), RED), (_rib(0.1, 2, -2, 2), RED), (_rib(0.5, 2, 2, 8), RED), (_rib(0.5, -2, -8, 8), RED),
+             (_rib(4.5, 0, -8, -7.5), RED), (_rib(4.5, 0, 7.5, 8), RED)]
+    assert _painted_plate(*frame)(RED)[4:16].min() > 1.4
+
+
 def test_bars_do_not_hide_the_window_behind_them():
     """The braces across the Alpha Wolf's gray hatches were widened until they met, and the
     hatches came out as black as the hull."""
@@ -823,7 +840,7 @@ def _printed(*stripes, middle=None):
 def _ragged(count, seed=1):
     """Stripes near the limit of what counts as one: 15 mm long, thin and wide by turns."""
     rng = np.random.default_rng(seed)
-    return [rng.choice([0.16, 0.36, 0.8], 30, p=[0.4, 0.2, 0.4]) for _ in range(count)]
+    return [rng.choice([0.16, 0.3, 0.8], 30, p=[0.6, 0.2, 0.2]) for _ in range(count)]
 
 
 def test_what_else_is_on_a_model_does_not_decide_about_a_stripe():
@@ -1341,7 +1358,7 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     left = v[:, 1] > 0
 
     def painted(lab, model):
-        return lab[paintcut._alike_both_sides(v, n, edges, lab, model, middle)]
+        return lab[paintcut._alike_both_sides(v, n, edges, lab, model, 2, 0.5, middle)]
     # a stripe that was widened on the left and dropped on the right: the side closer to the model counts
     assert (painted(np.where(left, wide, 0), thin) == 0).all()
     assert (painted(np.where(left, 0, wide), thin) == 0).all()
@@ -1350,6 +1367,15 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     # the model itself has it on one side only, or there is nothing opposite
     one = np.where(left, fat, 0)
     assert (painted(np.where(left, wide, 0), one) == np.where(left, wide, 0)).all()
+    # bars too fine to line up, a hatch with its braces: one side lost them all, the other kept a few
+    row, hatch = at.ravel() // at.shape[1], (np.abs(v[:, 0]) < 2) & (np.abs(out - 2) < 0.9)
+    bars = np.where(hatch, (row + left) % 3 > 0, 0)
+    lab = painted(np.where(left | (v[:, 0] < 0.5), hatch, 0), bars).reshape(x.shape)
+    assert (lab == lab[:, ::-1]).all() and lab[10, 10] == 1
+    # a line painted like the model on both sides stays, though it runs a little farther out on one
+    line = (out < np.where(left, 1.9, 2.1)).astype(int)
+    lab = np.where(np.abs(out - 1.8) < 0.05, 0, line)
+    assert (painted(lab, line) == lab).all()
 
 
 def _windowed_hull(hull_rgb, glass_rgb, seal_rgb=None, stripe_rgb=None):
