@@ -1436,6 +1436,27 @@ def test_a_stripe_is_measured_all_along_not_at_a_few_random_spots(monkeypatch):
     assert len(found) == 1
 
 
+def test_two_thin_lines_side_by_side_leave_one():
+    """The 300i has a black line beside a gray one under each wing's front edge. The one that
+    took over the other's room was taken away after that, and both were gone."""
+    import numpy as np
+    from scsandbox import paintcut
+    nx, ny = 151, 31
+    x, y = np.meshgrid(np.linspace(0, 60, nx), np.linspace(0, 12, ny), indexing="ij")
+    i = np.arange(nx * ny).reshape(nx, ny)
+    a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
+    sheet = trimesh.Trimesh(np.stack([x.ravel(), y.ravel(), np.zeros(nx * ny)], 1),
+                            np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
+    for black, gray in ((0.3, 0.3), (0.3, 0.5), (0.3, 0.7), (0.5, 0.5), (0.7, 0.7)):
+        def color_at(p, n):
+            t = p[:, 1] - 6 + 0.02 * (p[:, 0] - 30)
+            return np.where((t >= 0) & (t < black), 1, np.where((t >= black) & (t < black + gray), 2, 0))
+        m, lab = paintcut.cut_paint_lines(sheet, color_at, 3, detail_mm=1.0, log=lambda *_: None)
+        line = m.triangles_center[lab > 0]
+        assert len(np.unique(line[:, 0].astype(int))) >= 57, (black, gray)      # from end to end
+        assert m.area_faces[lab > 0].sum() > 0.5 * 60, (black, gray)
+
+
 def test_an_accent_color_goes_before_a_second_dark_gray():
     """The Apollo Lifeline: its red stripes printed in dark brown at 4 and 5 colors, while
     two dark grays had a filament each."""

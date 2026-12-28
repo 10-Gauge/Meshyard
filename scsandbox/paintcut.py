@@ -462,7 +462,13 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float):
             # those left may be wide enough now that they are one
             on = out[a] != out[b]
             still = _too_narrow(V, N, out, B[on], NB[on], np.stack([out[a[on]], out[b[on]]], axis=1), reach) if on.any() else np.zeros(n, bool)
-            keep &= 2 * np.bincount(piece[idx], still[idx], count) > np.bincount(piece[idx], minlength=count)
+            wide_now = keep & ~(2 * np.bincount(piece[idx], still[idx], count) > np.bincount(piece[idx], minlength=count))
+            keep &= ~wide_now
+            # but not so wide that nothing after this may take them away: with what they took
+            # over they stay as they are (the black line under the 300i's wings)
+            joined = thin & wide_now[piece]
+            joined[drop] = joined[rest[q]]
+            kept |= joined
             ok = keep[piece[mid]]
             mid, center = mid[ok], center[ok]
     if len(mid):
