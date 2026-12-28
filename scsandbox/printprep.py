@@ -1498,7 +1498,7 @@ class Grid:
             level = 0.0
         fitted = field is not None
         if field is None:
-            field = np.pad(self.v, 2).astype(np.float32)
+            field = np.pad(self._cells_left(), 2).astype(np.float32)
             if smooth:
                 # A hard 0/1 grid meshes as voxel-sized terraces; blurring it first gives
                 # a field whose 0.5 level crosses between voxel centers.
@@ -1511,6 +1511,17 @@ class Grid:
                 mesh = self._surface(field, level, smooth)
             self.base = self._measure(field, exact, mesh)
         return mesh
+
+    def _cells_left(self) -> np.ndarray:
+        """The cells without those in the stand's sockets."""
+        if not self.cut_sdf:
+            return self.v
+        v = self.v.copy()
+        X, Y = np.meshgrid(self.centers(0), self.centers(1), indexing="ij")
+        for k, z in enumerate(self.centers(2)):
+            for cut in self.cut_sdf:
+                v[:, :, k] &= cut(X, Y, z) >= 0
+        return v
 
     def _surface(self, field, level: float, smooth: bool) -> trimesh.Trimesh:
         """Where a field (padded by 2 voxels) is at that level, as a mesh."""
@@ -2195,17 +2206,20 @@ def hollow(g: Grid, wall_mm: float, keep_solid: np.ndarray | None = None) -> Non
 
 # --- stand ----------------------------------------------------------------------
 
+SOCKET_GAP = 0.25       # play between the stand's pin and its socket, each side (mm)
+
+
 @dataclass
 class StandSpec:
     x: float              # post position (model coords, mm)
     y: float
     top_z: float          # where the post meets the model's underside
     post_r: float
-    peg_r: float
+    peg_r: float          # the pin; its socket is `clearance` wider all around
     peg_depth: float
     base_r: float
     base_t: float = 4.0
-    clearance: float = 0.15
+    clearance: float = SOCKET_GAP
     shape: str = "round"   # round | rect
     base_w: float = 0.0     # rect: width (x) and depth (y) of the base
     base_d: float = 0.0
@@ -2242,7 +2256,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     from scipy import ndimage
     size = opts.size_mm
     post_r = float(np.clip(size * 0.03, 3.0, 8.0))
-    peg_r = post_r * 0.55
+    peg_r = post_r * 0.55 + 0.05
     peg_depth = float(np.clip(size * 0.05, 4.0, 10.0))
     com = np.array(ndimage.center_of_mass(g.v))
     any_z = g.v.any(axis=2)
@@ -2301,7 +2315,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         # On a sloped underside (an incline or tilt) the socket's far edge is higher than
         # its near edge: measure the depth from the highest point of the mouth, and open
         # the mouth down to the lowest, or a 45 degree tilt leaves a scoop ~1 mm deep.
-        rv = int(math.ceil((peg_r + 0.15) / g.pitch))
+        rv = int(math.ceil((peg_r + SOCKET_GAP) / g.pitch))
         ii, jj = np.ogrid[-rv:rv + 1, -rv:rv + 1]
         win = low[max(i - rv, 0):i + rv + 1, max(j - rv, 0):j + rv + 1]
         disk = (ii * ii + jj * jj <= rv * rv)[max(rv - i, 0):, max(rv - j, 0):][:win.shape[0], :win.shape[1]]
@@ -2674,7 +2688,7 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
         add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
             .translate((px, py, s.base_t / 2)))
         if peg:
-            r, seg = s.peg_r - s.clearance, _circle_segments(s.peg_r)
+            r, seg = s.peg_r, _circle_segments(s.peg_r)
             tip = top + s.peg_depth - 0.4
             pin = Manifold.cylinder(tip - 0.4 - (top - 1), r, quality=seg).translate((0, 0, top - 1))
             point = Manifold.cylinder(0.4, r, r - 0.4, quality=seg).translate((0, 0, tip - 0.4))
@@ -2758,14 +2772,11 @@ def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str],
 
 
 def cut_socket(g: Grid, s: StandSpec) -> None:
-    X, Y = np.meshgrid(g.centers(0), g.centers(1), indexing="ij")
-    z = g.centers(2)
+    """Cut the pin's socket when g is meshed. Its cells stay filled until then: the fitted
+    surface draws back from a hole in them, which makes the socket too wide for the pin."""
     r = s.peg_r + s.clearance
     for px, py, ptz, pmz in all_posts(s):
-        disk = np.hypot(X - px, Y - py) < r
         mouth = ptz if pmz is None else min(pmz, ptz)
-        zmask = (z >= mouth - g.pitch) & (z < ptz + s.peg_depth)
-        g.v[disk[:, :, None] & zmask[None, None, :]] = False
         bottom, top = mouth - 3.0, ptz + s.peg_depth
         g.cut_sdf.append(lambda X, Y, z, px=px, py=py, bottom=bottom, top=top:
                          np.maximum(np.hypot(X - px, Y - py) - r, np.maximum(bottom - z, z - top)))

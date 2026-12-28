@@ -191,6 +191,28 @@ def test_peg_stand_and_socket(tmp_path):
     assert model.volume < single.volume - 20                # socket cut into the model (mm^3)
 
 
+@pytest.mark.parametrize("size, voxel, smooth", [(100, 0.2, True), (300, 0.5, True), (150, 0.25, False)])
+def test_the_socket_leaves_the_pin_a_snug_fit(size, voxel, smooth):
+    hull = trimesh.creation.box((size, size / 4, size / 8))
+    g = printprep.Grid(*hull.bounds, voxel, pad=3)
+    g.v[3:-4, 3:-4, 3:-4] = True
+    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=size, stand="peg"), log=lambda *_: None)
+    printprep.cut_socket(g, s)
+    model = g.to_mesh(smooth, [("hull", hull)], log=lambda *_: None)
+    stand = printprep.make_stand_mesh(s, 30, peg=True)
+
+    def radii(mesh, z):
+        v = mesh.section(plane_origin=[s.x, s.y, z], plane_normal=[0, 0, 1]).vertices
+        d = np.hypot(v[:, 0] - s.x, v[:, 1] - s.y)
+        return d[d < s.post_r]
+    pin = radii(stand, s.base_t + 30 + s.peg_depth / 2)
+    socket = radii(model, s.top_z + s.peg_depth / 2)
+    # plain voxels are only as round as their size
+    slack = 0.03 if smooth else voxel / 2
+    assert abs(socket.mean() - pin.max() - printprep.SOCKET_GAP) < slack
+    assert socket.min() > pin.max() + 0.05                  # and it goes in all around
+
+
 def test_rect_stand_with_text_plate(tmp_path):
     glb = make_gunship_glb(tmp_path / "gun.glb")
     base = dict(size_mm=100, voxel_mm=0.3, stand="peg", stand_height_mm=20, stand_shape="rect", format="3mf")
