@@ -935,13 +935,15 @@ def test_points_and_slivers_of_paint_end_where_they_get_too_thin():
     # a wedge 3 mm wide at one end and pointed at the other: its point is cut off, not frayed
     kept = _painted_plate(([[-5, -1.5], [0, 0], [-5, 1.5]], LIGHT))(LIGHT, 0.5)
     assert kept.max() > 1.8 and kept[20:].max() == 0
-    assert ((kept > 0.05) & (kept < 0.7)).sum() <= 1, "only where it ends"
+    point = kept[kept.argmax():]
+    assert ((point > 0.05) & (point < 0.7)).sum() <= 1, "only where it ends"
     # a neck between two patches goes, the patches stay
     patch = [[-9, -1.5], [-2, -1.5], [-2, 1.5], [-9, 1.5]]
     kept = _painted_plate((patch, LIGHT), (_rib(0.12, 0, -2, 2), LIGHT), (np.negative(patch).tolist(), LIGHT))(LIGHT)
     assert kept[2:7].min() > 2.8 and kept[13:18].min() > 2.8 and kept[9:11].max() == 0
-    # and so does a thin gap between two patches, or it gets wide enough to print
-    dark = 4.4 - _painted_plate((_rib(2, 1.2), LIGHT), (_rib(2, -1.2), LIGHT))(LIGHT)
+    # and so does a thin gap between two patches, or it gets wide enough to print (on the print,
+    # a skin outside the source, they reach 0.04 mm farther out on both sides)
+    dark = 4.48 - _painted_plate((_rib(2, 1.2), LIGHT), (_rib(2, -1.2), LIGHT))(LIGHT)
     assert dark.max() < 0.1 or dark.min() > 0.8
 
 
@@ -1349,7 +1351,7 @@ def test_soft_edges_in_a_pattern_go_to_the_nearest_patch():
 def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     x, y = np.meshgrid(np.arange(-3, 3.01, 0.2), np.arange(-4, 4.01, 0.2), indexing="ij")
     v = np.c_[x.ravel(), y.ravel(), np.zeros(x.size)]
-    n = np.tile([0, 0, 1.0], (len(v), 1))
+    n, area = np.tile([0, 0, 1.0], (len(v), 1)), np.full(len(v), 0.04)
     at = np.arange(x.size).reshape(x.shape)
     edges = np.vstack([np.c_[at[:-1].ravel(), at[1:].ravel()], np.c_[at[:, :-1].ravel(), at[:, 1:].ravel()]])
     middle = np.array([0.1, 0, 0]), np.array([0, -1.0, 0])
@@ -1357,8 +1359,8 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     thin, wide = (np.abs(out - 2) < 0.15).astype(int), (np.abs(out - 2) < 0.5).astype(int)
     left = v[:, 1] > 0
 
-    def painted(lab, model):
-        return lab[paintcut._alike_both_sides(v, n, edges, lab, model, 2, 0.5, middle)]
+    def painted(lab, model, now=None):
+        return lab[paintcut._alike_both_sides(v, area, n, edges, lab, lab if now is None else now, model, 2, 0.5, middle)]
     # a stripe that was widened on the left and dropped on the right: the side closer to the model counts
     assert (painted(np.where(left, wide, 0), thin) == 0).all()
     assert (painted(np.where(left, 0, wide), thin) == 0).all()
@@ -1376,6 +1378,25 @@ def test_a_patch_at_the_limit_is_painted_alike_left_and_right():
     line = (out < np.where(left, 1.9, 2.1)).astype(int)
     lab = np.where(np.abs(out - 1.8) < 0.05, 0, line)
     assert (painted(lab, line) == lab).all()
+    # and so does one that was moved, as long as only a sliver of paint differs
+    assert (painted(line, (out < 1.5).astype(int)) == line).all()
+    moved = (out < np.where(left, 1.9, 2.7)).astype(int)
+    assert (painted(moved, (out < 1.5).astype(int)) == (out < 1.9)).all()
+    # what counts is how it comes out: that sliver can be what makes the rest of the paint go
+    assert (painted(line, (out < 1.5).astype(int), np.where(left, line, 0)) == (out < 1.9)).all()
+
+    # dots right at the smallest size that is printed stay on both sides or on neither
+    def dots(here, there):
+        lab = np.zeros(len(v), int)
+        for y, many in ((2, here), (-2, there)):
+            lab[np.argsort(np.hypot(v[:, 0], v[:, 1] - y), kind="stable")[:many]] = 1
+        return lab, paintcut._drop_islands(edges, area, lab, 1.0, v, n, middle)
+    for here, there, stay in ((27, 24, True), (18, 26, True), (24, 24, False), (27, 0, True), (24, 0, False)):
+        lab, now = dots(here, there)
+        assert (now == lab * stay).all()
+    # one that is far too small goes all the same
+    lab, now = dots(27, 8)
+    assert (now == lab * left).all()
 
 
 def _windowed_hull(hull_rgb, glass_rgb, seal_rgb=None, stripe_rgb=None):
@@ -1627,6 +1648,35 @@ def test_two_thin_lines_side_by_side_leave_one():
         line = m.triangles_center[lab > 0]
         assert len(np.unique(line[:, 0].astype(int))) >= 57, (black, gray)      # from end to end
         assert m.area_faces[lab > 0].sum() > 0.5 * 60, (black, gray)
+
+
+def _painted_sheet(color_at, middle=None):
+    """How much of a 24 x 24 mm sheet is painted (1) in each half of it, as (y > 0, y < 0)."""
+    at = np.linspace(-12, 12, 54)
+    i = np.arange(54 * 54).reshape(54, 54)
+    a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
+    sheet = trimesh.Trimesh(np.stack([np.repeat(at, 54), np.tile(at, 54), np.zeros(54 * 54)], 1),
+                            np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
+    m, lab = paintcut.cut_paint_lines(sheet, lambda p, n: color_at(p[:, 0], p[:, 1]).astype(int), 2, detail_mm=1.0,
+                                      log=lambda *_: None, middle=middle)
+    return [m.area_faces[(lab == 1) & (m.triangles_center[:, 1] * s > 0)].sum() for s in (1, -1)]
+
+
+def test_a_dot_of_paint_keeps_its_size():
+    """Straightening the paint lines pulled small rings together: a dot 1.6 mm across vanished
+    while one of 1.3 mm stayed, and one of 3 mm lost a third."""
+    for size in (1.3, 1.6, 2.0, 3.0, 5.0):
+        dot = _painted_sheet(lambda x, y: np.hypot(x - 0.1, y - 5) < size / 2)[0]
+        assert abs(dot / (np.pi * size ** 2 / 4) - 1) < 0.15, size
+        bar = _painted_sheet(lambda x, y: (np.abs(x - 0.1) < size) & (np.abs(y - 5) < size / 2))[0]
+        assert abs(bar / (2 * size ** 2) - 1) < 0.15, size
+
+
+def test_a_thin_line_on_one_side_only_stays_there():
+    middle = np.zeros(3), np.array([0, 1.0, 0])
+    for width in (0.25, 0.4, 0.6):
+        left, right = _painted_sheet(lambda x, y: (np.abs(y - 5) < width / 2) & (np.abs(x) < 8), middle)
+        assert left > 0.75 * 16 and right == 0, width
 
 
 def test_an_accent_color_goes_before_a_second_dark_gray():

@@ -84,6 +84,9 @@ HIDES_GROUND = 0.75
 # each spot no color has a share that differs by more than this.
 SAME_BOTH_SIDES = 0.8
 SAME_SHARES = 0.25
+# As long as it covers no more than this share of a disc about as wide as a printed line, it is
+# just a line that runs a little to one side, and stays.
+SEEN = 0.4
 # Rounds of following thin stripes across triangles whose corners all miss them.
 FOLLOW_ROUNDS = 12
 # Rounds of easing the paint lines, and how strongly each spot keeps where it was found.
@@ -171,16 +174,16 @@ def _clear_specks(edges: np.ndarray, labels: np.ndarray, k: int, passes: int = 3
     return lab
 
 
-def _drop_islands(mesh: trimesh.Trimesh, labels: np.ndarray, min_area: float, passes: int = 3) -> np.ndarray:
+def _drop_islands(adj, area, labels, min_area: float, P=None, N=None, middle=None, passes: int = 3) -> np.ndarray:
     """Patches of one color smaller than min_area take the color they share the most
-    edges with."""
+    edges with. adj: the pairs of faces (or vertices) next to each other, area: how much of
+    the surface each has. With middle (see _alike_both_sides) a patch and its mirror image go
+    or stay together: P and N say where each face is and which way it points."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
-    adj = np.asarray(mesh.face_adjacency)
     if not len(adj) or min_area <= 0:
         return labels
     lab = labels.copy()
-    area = np.asarray(mesh.area_faces)
     n = len(lab)
     for _ in range(passes):
         same = lab[adj[:, 0]] == lab[adj[:, 1]]
@@ -188,6 +191,12 @@ def _drop_islands(mesh: trimesh.Trimesh, labels: np.ndarray, min_area: float, pa
         g = sp.coo_matrix((np.ones(len(a)), (a[:, 0], a[:, 1])), shape=(n, n))
         _, comp = connected_components(g, directed=False)
         comp_area = np.bincount(comp, weights=area)
+        some = np.nonzero(abs(comp_area[comp] / min_area - 1.25) < 0.75)[0]
+        if middle is not None and len(some):
+            # right at the limit one of two could stay alone: when one is large enough, both are
+            own, piece = np.unique(comp[some], return_inverse=True)
+            count, both = _with_mirror_images(P[some], N[some], lab[some], piece, len(own), middle)
+            comp_area[own] = _largest(comp_area[own], both, count)[both]
         small = comp_area[comp] < min_area
         if not small.any():
             break
@@ -722,7 +731,7 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     return out, kept, off
 
 
-def _alike_both_sides(V, N, edges, lab, source, k: int, blur_mm: float, middle):
+def _alike_both_sides(V, va, N, edges, lab, now, source, k: int, blur_mm: float, middle):
     """Whose color each vertex takes to paint a ship alike left and right: its own, or that
     of the spot opposite.
 
@@ -730,15 +739,16 @@ def _alike_both_sides(V, N, edges, lab, source, k: int, blur_mm: float, middle):
     breadth of difference. Where the model has the same colors on both sides, both get the
     paint of the side that is closer to the model. Bars as fine as the braces of a hatch never
     line up spot by spot, so it is the colors around each spot that count, over about blur_mm.
-    source: the model's color (0 to k - 1) at each vertex, middle: a spot on the plane between
-    left and right, and the way across it."""
+    va: see _vertex_areas, lab: the color (0 to k - 1) at each vertex, now: the one it ended up
+    with, source: the model's, middle: a spot on the plane between left and right, and the way
+    across it."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
     who = np.arange(len(V))
     spot, across = middle
     turned = V - 2 * ((V - spot) @ across)[:, None] * across
-    changed = np.nonzero(lab != source)[0]
+    changed = np.nonzero((lab != source) | (now != source))[0]
     if not len(changed):
         return who
     near = np.isfinite(cKDTree(V[changed]).query(turned, distance_upper_bound=LINE_EDGE_MM, workers=-1)[0])
@@ -747,9 +757,10 @@ def _alike_both_sides(V, N, edges, lab, source, k: int, blur_mm: float, middle):
     dist, twin = cKDTree(V).query(turned[some], distance_upper_bound=LINE_EDGE_MM, workers=-1)
     some, twin = some[np.isfinite(dist)], twin[np.isfinite(dist)]
     facing = N[some] - 2 * (N[some] @ across)[:, None] * across
-    ok = (np.einsum("ij,ij->i", facing, N[twin]) > 0.5) & (lab[some] != lab[twin])
+    opposite = np.einsum("ij,ij->i", facing, N[twin]) > 0.5
+    apart, ok = some[opposite & (now[some] != now[twin])], opposite & (lab[some] != lab[twin])
     some, twin = some[ok], twin[ok]
-    if not len(some):
+    if not len(some) or not len(apart):
         return who
     # a patch and the one opposite count as one
     on = np.zeros(len(V), bool)
@@ -757,16 +768,23 @@ def _alike_both_sides(V, N, edges, lab, source, k: int, blur_mm: float, middle):
     e = edges[on[edges].all(axis=1)]
     i, j = np.append(e[:, 0], some), np.append(e[:, 1], twin)
     _, patch = connected_components(sp.coo_matrix((np.ones(len(i)), (i, j)), shape=(len(V), len(V))), directed=False)
-    patch, count = patch[some], int(patch.max()) + 1
-    size = np.bincount(patch, minlength=count)
+    patch, count, area = patch[some], int(patch.max()) + 1, va[some]
+    size = np.bincount(patch, area, count)
     model, paint = (_blurred_colors(V, edges, x, k, blur_mm) for x in (source, lab))
     same = np.abs(model[some] - model[twin]).max(axis=1) <= SAME_SHARES
-    same = np.bincount(patch, same, count) >= SAME_BOTH_SIDES * size
+    same = np.bincount(patch, same * area, count) >= SAME_BOTH_SIDES * size
     # where both are painted like the model, a line in it just runs a hair to one side
     fits = (lab[some] == source[some]) & (lab[twin] == source[twin])
-    same &= 2 * np.bincount(patch, fits, count) <= size
-    off, left = np.abs(paint[some] - model[some]).sum(axis=1), (V[some] - spot) @ across > 0
-    off = [np.bincount(patch[s], off[s], count) / np.maximum(np.bincount(patch[s], minlength=count), 1) for s in (left, ~left)]
+    same &= 2 * np.bincount(patch, fits * area, count) <= size
+    # what nobody sees in the end stays as it is: paint taken over for a line that runs a hair to
+    # one side only leaves notches and scraps along it
+    _, nb = cKDTree(V[apart]).query(V[some], k=min(_vk(blur_mm), len(apart)), distance_upper_bound=blur_mm, workers=-1)
+    nb = nb.reshape(len(some), -1)
+    around = apart[np.minimum(nb, len(apart) - 1)]
+    seen = (va[around] * (nb < len(apart)) * (np.einsum("ij,ikj->ik", N[some], N[around]) > 0.5)).sum(axis=1)
+    same &= np.bincount(patch, seen > SEEN * np.pi * blur_mm ** 2, count) > 0
+    off, left = np.abs(paint[some] - model[some]).sum(axis=1) * area, (V[some] - spot) @ across > 0
+    off = [np.bincount(patch[s], off[s], count) / np.maximum(np.bincount(patch[s], area[s], count), 1e-12) for s in (left, ~left)]
     take = same[patch] & np.where(left, off[0][patch] > off[1][patch], off[1][patch] >= off[0][patch])
     who[some[take]] = twin[take]
     return who
@@ -777,18 +795,23 @@ def _vk(radius):
     return int(min(400, max(VOTE_K, 40 * (radius / LINE_EDGE_MM) ** 2)))
 
 
-def _disc_vote(V, F, N, edges, lab, k, radius, passes: int = 2):
+def _vertex_areas(V, F):
+    """How much of the surface each vertex stands for: a third of the triangles around it."""
+    tri = V[F]
+    third = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 6
+    out = np.zeros(len(V))
+    for j in range(3):
+        np.add.at(out, F[:, j], third)
+    return out
+
+
+def _disc_vote(V, va, N, edges, lab, k, radius, passes: int = 2):
     """Each vertex near a line takes the color covering most of the surface within
     radius of it (by area, counting only surface facing the same way, so the far side
-    of a thin part doesn't vote)."""
+    of a thin part doesn't vote). va: see _vertex_areas."""
     from scipy.spatial import cKDTree
     if radius <= 0:
         return lab
-    tri = V[F]
-    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 6
-    va = np.zeros(len(V))
-    for j in range(3):
-        np.add.at(va, F[:, j], area)
     tree = cKDTree(V)
     lab = lab.copy()
     for _ in range(passes):
@@ -881,6 +904,7 @@ def _straighten(V, N, edges, fe, lab, crossing, t, length, anchored=None):
     piece of string over about `length`, each line on its own so a thin strip keeps its
     width, and the corners on the wrong side of the smoothed line change color. The cut
     then lands exactly on the smoothed line."""
+    import scipy.sparse as sp
     from scipy.spatial import cKDTree
     a, b = edges[crossing, 0], edges[crossing, 1]
     la, lb = lab[a], lab[b]
@@ -897,7 +921,7 @@ def _straighten(V, N, edges, fe, lab, crossing, t, length, anchored=None):
     nb = _vertex_neighbors(pairs, len(crossing))
     deg = np.asarray(nb.sum(axis=1)).ravel()
     free = deg == 2          # ends and junctions where three colors meet stay put
-    # little rings (a dot of color) would shrink to nothing when smoothed; they keep
+    # little rings (a dot of color) and short lines would shrink when smoothed; they keep
     # their line as found and steer no colors around them
     from scipy.sparse.csgraph import connected_components
     _, piece = connected_components(nb, directed=False)
@@ -905,28 +929,40 @@ def _straighten(V, N, edges, fe, lab, crossing, t, length, anchored=None):
     hi_c = np.full((piece.max() + 1, 3), -np.inf)
     np.minimum.at(lo_c, piece, P)
     np.maximum.at(hi_c, piece, P)
-    small = (np.linalg.norm(hi_c - lo_c, axis=1) < 2 * length)[piece]
+    small = (np.linalg.norm(hi_c - lo_c, axis=1) < 3 * length)[piece]
     free &= ~small
     # the cut points sit closer than the edge length where the lines were refined
     gap = float(np.median(np.linalg.norm(P[pairs[:, 0]] - P[pairs[:, 1]], axis=1))) if len(pairs) else LINE_EDGE_MM
     rounds = int(min(2000, 2 * (length / max(gap, 0.02)) ** 2))
     reach = length / 2
+
+    def smoothed(X, loose, rounds, share):
+        """X averaged with its neighbors along the lines, where it is loose. That pulls curves
+        inward, so what is missing afterward is smoothed the same way and given back."""
+        spots, held = np.nonzero(loose)[0], np.nonzero(~loose)[0]
+        mean = sp.diags(share / deg[spots]) @ nb[spots]
+        mix, still = (sp.eye(len(spots)) * (1 - share) + mean[:, spots]).tocsr(), mean[:, held]
+        out = np.zeros_like(X)
+        for _ in range(2):
+            rest = X - out
+            pull, r = still @ rest[held], rest[spots]
+            for _ in range(rounds):
+                r = mix @ r + pull
+            rest[spots] = r
+            out += rest
+        return out
+
     S, E = P.copy(), D.copy()
     if anchored is not None and anchored.any() and not anchored.all():
         # spots found exactly where the source's color changes hold; the rest (moved by
         # the vote, placed by guess) settle between them first
-        loose = np.nonzero(~anchored & (deg > 0))[0]
-        for _ in range(200):
-            S[loose] = (nb @ S)[loose] / deg[loose, None]
+        S = smoothed(S, ~anchored & (deg > 0), 200, 1.0)
     linked = np.nonzero(deg > 0)[0]
     for _ in range(8):
         E[linked] = E[linked] + (nb @ E)[linked]
     if free.any():
-        f = np.nonzero(free)[0]
-        # plain averaging spreads each spot over about `length` along its line; it
-        # pulls a curve inward by about length^2 / (2 * radius), small at these sizes
-        for _ in range(rounds):
-            S[f] += 0.5 * ((nb @ S)[f] / 2 - S[f])
+        # plain averaging spreads each spot over about `length` along its line
+        S = smoothed(S, free, rounds, 0.5)
         move = S - P
         far = np.linalg.norm(move, axis=1)
         S = P + move * np.minimum(1.0, reach / np.maximum(far, 1e-12))[:, None]
@@ -1075,86 +1111,91 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     # then a vote over a disc around each vertex on a line: where two surfaces trade
     # places along a rounded rim, the line came out toothed; teeth and notches narrower
     # than the disc lose the vote, while a straight line splits it evenly
-    voted = _disc_vote(V, F, N, edges, lab, k, vote_mm)
+    va = _vertex_areas(V, F)
+    voted = _disc_vote(V, va, N, edges, lab, k, vote_mm)
     voted = np.where(kept, whole, _clear_specks(edges, voted, k))
     voted = _wide_enough(V, N, edges, voted, kept, detail_mm, max(LINE_EDGE_MM, spacing))
+    def cut_along(voted, kept, off):
+        """The mesh cut along the lines between the colors in `voted`, the color of each face
+        and the one that each vertex ends up with."""
+        moved = voted != lab
+        a, b = edges[:, 0], edges[:, 1]
+        crossing = np.nonzero(voted[a] != voted[b])[0]
+        if not len(crossing):
+            return trimesh.Trimesh(V, F, process=False), voted[F[:, 0]], voted
+        ca, cb = a[crossing], b[crossing]
+        pa, pb, na, nb = V[ca], V[cb], N[ca], N[cb]
+        la, lb = voted[ca], voted[cb]
+        # where the blur moved a line (a sliver or notch went), the line runs where the two
+        # colors balance after the blur...
+        da = field[ca, la] - field[ca, lb]
+        db = field[cb, la] - field[cb, lb]
+        found = np.clip(da / np.maximum(da - db, 1e-12), 0.0, 1.0)
+        found[moved[ca] | moved[cb]] = 0.5      # the easing below settles these
+        # ...and where it didn't, exactly where the source's color changes along the edge
+        exact = (raw[ca] == la) & (raw[cb] == lb)
+        if exact.any():
+            ea, eb, ena, enb = pa[exact], pb[exact], na[exact], nb[exact]
+            lo, hi = np.zeros(len(ea)), np.ones(len(ea))
+            for _ in range(SEARCH_STEPS):
+                t = (lo + hi) / 2
+                same = color_at(ea + t[:, None] * (eb - ea), _unit(ena + t[:, None] * (enb - ena))) == la[exact]
+                lo, hi = np.where(same, t, lo), np.where(same, hi, t)
+            found[exact] = (lo + hi) / 2
+        # the sides of a widened stripe: half a printed line from its middle, or the source's
+        # own edge where that is farther out
+        for one, other, turn in ((ca, cb, False), (cb, ca, True)):
+            side = np.nonzero(kept[one] & ~kept[other] & (off[one] < stripe_mm / 2) & np.isfinite(off[other]))[0]
+            x, y = off[one[side]], off[other[side]]
+            t = (stripe_mm / 2 - x) / np.maximum(y - x, 1e-9)
+            t = np.clip(np.maximum(t, np.where(exact[side], 1 - found[side] if turn else found[side], 0)), 0, 1)
+            found[side] = 1 - t if turn else t
+            exact[side] = True
+
+        # 3. Ease the lines: each spot moves toward the middle of its neighbors along the line
+        # (staying on its edge) while keeping some pull toward where it was found, so the
+        # sampling noise smooths out but the line stays where the paint is.
+        pairs = _crossing_links(fe, crossing, len(edges))
+        t = found.copy()
+        if len(pairs):
+            nb_ = _vertex_neighbors(pairs, len(crossing))
+            deg = np.asarray(nb_.sum(axis=1)).ravel()
+            d = pb - pa
+            dd = np.maximum(np.einsum("ij,ij->i", d, d), 1e-18)
+            has = deg > 0
+            for _ in range(EASE_ROUNDS):
+                p = pa + t[:, None] * d
+                avg = (nb_ @ p)[has] / deg[has, None]
+                onto = np.einsum("ij,ij->i", avg - pa[has], d[has]) / dd[has]
+                t[has] = KEEP_FOUND * found[has] + (1 - KEEP_FOUND) * np.clip(onto, 0, 1)
+        line_mm = max(LINE_MM, detail_mm)
+        now, crossing, t = _straighten(V, N, edges, fe, voted, crossing, t, line_mm, exact)
+        a, b = edges[:, 0], edges[:, 1]
+        ca, cb = a[crossing], b[crossing]
+        pa, pb = V[ca], V[cb]
+        t = np.clip(t, 0.03, 0.97)
+
+        # 4. Cut every crossing edge there; each piece takes the color of the corner it holds.
+        new_vertex = np.full(len(edges), -1, np.int64)
+        new_vertex[crossing] = np.arange(len(V), len(V) + len(crossing))
+        faces, parent = _split(F, fe, new_vertex)
+        corner = faces < len(V)
+        held = corner.any(axis=1)
+        # the middle piece of a triangle where three colors meet holds no corner: it takes
+        # the color of its parent's first corner
+        first = np.where(held, faces[np.arange(len(faces)), np.argmax(corner, axis=1)], F[parent, 0])
+        out = trimesh.Trimesh(np.vstack([V, pa + t[:, None] * (pb - pa)]), faces, process=False)
+        faces_lab = _drop_islands(out.face_adjacency, out.area_faces, now[first], min_island, out.triangles_center, out.face_normals, middle)
+        now = now.copy()
+        now[first[held]] = faces_lab[held]
+        return out, faces_lab, now
+
+    out, faces_lab, now = cut_along(voted, kept, off)
     if middle is not None:
-        who = _alike_both_sides(V, N, edges, voted, source, k, smooth_mm, middle)
-        voted, kept, off = voted[who], kept[who], off[who]
-    moved = voted != lab
-    lab = voted
-    a, b = edges[:, 0], edges[:, 1]
-    crossing = np.nonzero(lab[a] != lab[b])[0]
-    if not len(crossing):
-        return trimesh.Trimesh(V, F, process=False), lab[F[:, 0]]
-    ca, cb = a[crossing], b[crossing]
-    pa, pb, na, nb = V[ca], V[cb], N[ca], N[cb]
-    la, lb = lab[ca], lab[cb]
-    # where the blur moved a line (a sliver or notch went), the line runs where the two
-    # colors balance after the blur...
-    da = field[ca, la] - field[ca, lb]
-    db = field[cb, la] - field[cb, lb]
-    found = np.clip(da / np.maximum(da - db, 1e-12), 0.0, 1.0)
-    found[moved[ca] | moved[cb]] = 0.5      # the easing below settles these
-    # ...and where it didn't, exactly where the source's color changes along the edge
-    exact = (raw[ca] == la) & (raw[cb] == lb)
-    if exact.any():
-        ea, eb, ena, enb = pa[exact], pb[exact], na[exact], nb[exact]
-        lo, hi = np.zeros(len(ea)), np.ones(len(ea))
-        for _ in range(SEARCH_STEPS):
-            t = (lo + hi) / 2
-            same = color_at(ea + t[:, None] * (eb - ea), _unit(ena + t[:, None] * (enb - ena))) == la[exact]
-            lo, hi = np.where(same, t, lo), np.where(same, hi, t)
-        found[exact] = (lo + hi) / 2
-    # the sides of a widened stripe: half a printed line from its middle, or the source's
-    # own edge where that is farther out
-    for one, other, turn in ((ca, cb, False), (cb, ca, True)):
-        side = np.nonzero(kept[one] & ~kept[other] & (off[one] < stripe_mm / 2) & np.isfinite(off[other]))[0]
-        x, y = off[one[side]], off[other[side]]
-        t = (stripe_mm / 2 - x) / np.maximum(y - x, 1e-9)
-        t = np.clip(np.maximum(t, np.where(exact[side], 1 - found[side] if turn else found[side], 0)), 0, 1)
-        found[side] = 1 - t if turn else t
-        exact[side] = True
-
-    # 3. Ease the lines: each spot moves toward the middle of its neighbors along the line
-    # (staying on its edge) while keeping some pull toward where it was found, so the
-    # sampling noise smooths out but the line stays where the paint is.
-    pairs = _crossing_links(fe, crossing, len(edges))
-    t = found.copy()
-    if len(pairs):
-        nb_ = _vertex_neighbors(pairs, len(crossing))
-        deg = np.asarray(nb_.sum(axis=1)).ravel()
-        d = pb - pa
-        dd = np.maximum(np.einsum("ij,ij->i", d, d), 1e-18)
-        has = deg > 0
-        for _ in range(EASE_ROUNDS):
-            p = pa + t[:, None] * d
-            avg = (nb_ @ p)[has] / deg[has, None]
-            onto = np.einsum("ij,ij->i", avg - pa[has], d[has]) / dd[has]
-            t[has] = KEEP_FOUND * found[has] + (1 - KEEP_FOUND) * np.clip(onto, 0, 1)
-    line_mm = max(LINE_MM, detail_mm)
-    lab, crossing, t = _straighten(V, N, edges, fe, lab, crossing, t, line_mm, exact)
-    a, b = edges[:, 0], edges[:, 1]
-    ca, cb = a[crossing], b[crossing]
-    pa, pb = V[ca], V[cb]
-    t = np.clip(t, 0.03, 0.97)
-
-    # 4. Cut every crossing edge there; each piece takes the color of the corner it holds.
-    new_vertex = np.full(len(edges), -1, np.int64)
-    new_vertex[crossing] = np.arange(len(V), len(V) + len(crossing))
-    V = np.vstack([V, pa + t[:, None] * (pb - pa)])
-    old = len(lab)
-    F0 = F
-    F, parent = _split(F, fe, new_vertex)
-    corner = F < old
-    first = F[np.arange(len(F)), np.argmax(corner, axis=1)]
-    # the middle piece of a triangle where three colors meet holds no corner: it takes
-    # the color of its parent's first corner
-    first = np.where(corner.any(axis=1), first, F0[parent, 0])
-    faces_lab = lab[first]
-    out = trimesh.Trimesh(V, F, process=False)
-    faces_lab = _drop_islands(out, faces_lab, min_island)
-    log(f"  sharpened {len(crossing):,} paint line edges ({start:,} -> {len(F):,} triangles)")
+        who = _alike_both_sides(V, va, N, edges, voted, now, source, k, smooth_mm, middle)
+        if (who != np.arange(len(V))).any():
+            out, faces_lab, _ = cut_along(voted[who], kept[who], off[who])
+    log(f"  sharpened {len(out.vertices) - len(V):,} paint line edges ({start:,} -> {len(out.faces):,} triangles)")
     return out, faces_lab
 
 
@@ -1215,7 +1256,7 @@ def cut_pattern(mesh: trimesh.Trimesh, labels: np.ndarray, region: int, color_at
     first = np.where(corner.any(axis=1), first, whole[parent, 0])
     face_lab = np.where(face_lab[parent] == region, lab[first], face_lab[parent])
     out = trimesh.Trimesh(V, F, process=False)
-    face_lab = _drop_islands(out, face_lab, max(min_island, float(detail_mm or 0.0) ** 2))
+    face_lab = _drop_islands(out.face_adjacency, out.area_faces, face_lab, max(min_island, float(detail_mm or 0.0) ** 2))
     log(f"  cut {len(crossing):,} pattern edges ({start:,} -> {len(F):,} triangles)")
     return out, face_lab
 
