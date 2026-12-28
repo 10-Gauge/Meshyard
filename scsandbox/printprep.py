@@ -44,6 +44,7 @@ import copy
 import json
 import math
 import re
+from functools import partial
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -2206,7 +2207,17 @@ def hollow(g: Grid, wall_mm: float, keep_solid: np.ndarray | None = None) -> Non
 
 # --- stand ----------------------------------------------------------------------
 
-SOCKET_GAP = 0.25       # play between the stand's pin and its socket, each side (mm)
+# Play between the stand's pin and its socket, each side: this much plus a share of the nozzle.
+# An upright hole prints up to 0.2 mm tighter than drawn, a lying one loses half a layer at its
+# roof, and a layer is about half a nozzle high.
+SOCKET_GAP = 0.21
+SOCKET_GAP_NOZZLES = 0.15
+SOCKET_TIP_R = 0.3      # what is left of the socket's radius at the end of its cone
+SOCKET_RIDGE_CUT = 0.2  # how much of the ridge's tip is cut off flat
+
+
+def socket_gap(nozzle_mm: float) -> float:
+    return SOCKET_GAP + SOCKET_GAP_NOZZLES * float(nozzle_mm or 0.4)
 
 
 @dataclass
@@ -2219,7 +2230,8 @@ class StandSpec:
     peg_depth: float
     base_r: float
     base_t: float = 4.0
-    clearance: float = SOCKET_GAP
+    clearance: float = SOCKET_GAP + SOCKET_GAP_NOZZLES * 0.4
+    cone: float = 0.0       # how far the socket's end runs on to a point
     shape: str = "round"   # round | rect
     base_w: float = 0.0     # rect: width (x) and depth (y) of the base
     base_d: float = 0.0
@@ -2258,6 +2270,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     post_r = float(np.clip(size * 0.03, 3.0, 8.0))
     peg_r = post_r * 0.55 + 0.05
     peg_depth = float(np.clip(size * 0.05, 4.0, 10.0))
+    clearance = socket_gap(opts.nozzle_mm)
     com = np.array(ndimage.center_of_mass(g.v))
     any_z = g.v.any(axis=2)
     low = np.where(any_z, np.argmax(g.v, axis=2), -1)
@@ -2315,7 +2328,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         # On a sloped underside (an incline or tilt) the socket's far edge is higher than
         # its near edge: measure the depth from the highest point of the mouth, and open
         # the mouth down to the lowest, or a 45 degree tilt leaves a scoop ~1 mm deep.
-        rv = int(math.ceil((peg_r + SOCKET_GAP) / g.pitch))
+        rv = int(math.ceil((peg_r + clearance) / g.pitch))
         ii, jj = np.ogrid[-rv:rv + 1, -rv:rv + 1]
         win = low[max(i - rv, 0):i + rv + 1, max(j - rv, 0):j + rv + 1]
         disk = (ii * ii + jj * jj <= rv * rv)[max(rv - i, 0):, max(rv - j, 0):][:win.shape[0], :win.shape[1]]
@@ -2347,7 +2360,8 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     lo = g.origin
     hi = g.origin + np.array(g.shape) * g.pitch
     base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
-    spec = StandSpec(x, y, top_z, post_r, peg_r, peg_depth, base_r, mouth_z=mouth_z,
+    spec = StandSpec(x, y, top_z, post_r, peg_r, peg_depth, base_r, mouth_z=mouth_z, clearance=clearance,
+                     cone=float(np.clip(fit - peg_depth - 1.0, 0.0, peg_r + clearance - SOCKET_TIP_R)),
                      posts=[list(p) for p in found[1:]])
     spread = max(p[0] for p in found) - min(p[0] for p in found)
     if opts.stand_shape == "rect":
@@ -2771,15 +2785,30 @@ def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str],
     return colors, out
 
 
+def _ridge_reach(r: float) -> float:
+    """How far the ridges of a socket reach from its middle."""
+    return max(r, math.sqrt(2) * r - SOCKET_RIDGE_CUT)
+
+
 def cut_socket(g: Grid, s: StandSpec) -> None:
     """Cut the pin's socket when g is meshed. Its cells stay filled until then: the fitted
-    surface draws back from a hole in them, which makes the socket too wide for the pin."""
+    surface draws back from a hole in them, which makes the socket too wide for the pin.
+
+    The socket prints without support inside, which would keep the pin out: 45 degree ridges
+    toward the nose and the tail are its roof when the ship prints nose up or down, and a
+    cone at its end is its roof when the ship lies flat."""
     r = s.peg_r + s.clearance
+    half, reach = r / math.sqrt(2), _ridge_reach(r)
+
+    def socket(X, Y, z, px, py, bottom, top):
+        dx, dy = np.abs(X - px), np.abs(Y - py)
+        ridge = np.maximum(np.maximum((dx + dy) / math.sqrt(2) - r, dy - half), dx - reach)
+        side = np.minimum(np.hypot(dx, dy) - r, ridge)
+        end = np.maximum((side + z - top) / math.sqrt(2), z - top - s.cone)
+        return np.maximum(np.maximum(side, end), bottom - z)
     for px, py, ptz, pmz in all_posts(s):
         mouth = ptz if pmz is None else min(pmz, ptz)
-        bottom, top = mouth - 3.0, ptz + s.peg_depth
-        g.cut_sdf.append(lambda X, Y, z, px=px, py=py, bottom=bottom, top=top:
-                         np.maximum(np.hypot(X - px, Y - py) - r, np.maximum(bottom - z, z - top)))
+        g.cut_sdf.append(partial(socket, px=px, py=py, bottom=mouth - 3.0, top=ptz + s.peg_depth))
 
 
 def socket_reinforcement(g: Grid, s: StandSpec, wall_mm: float) -> np.ndarray:
@@ -2787,8 +2816,8 @@ def socket_reinforcement(g: Grid, s: StandSpec, wall_mm: float) -> np.ndarray:
     z = g.centers(2)
     keep = np.zeros(g.shape, bool)
     for px, py, ptz, _ in all_posts(s):
-        disk = np.hypot(X - px, Y - py) < s.peg_r + s.clearance + wall_mm + 1.0
-        zmask = z < ptz + s.peg_depth + wall_mm + 1.0
+        disk = np.hypot(X - px, Y - py) < _ridge_reach(s.peg_r + s.clearance) + wall_mm + 1.0
+        zmask = z < ptz + s.peg_depth + s.cone + wall_mm + 1.0
         keep |= disk[:, :, None] & zmask[None, None, :]
     return keep
 
@@ -3025,7 +3054,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         spec = plan_stand(g, opts, log) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
-            split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.peg_depth) for x, y, z, _ in all_posts(spec)]
+            split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.peg_depth + spec.cone) for x, y, z, _ in all_posts(spec)]
                            if spec else [], tower, log)
         if spec is not None:
             report["posts"] = len(all_posts(spec))

@@ -201,16 +201,35 @@ def test_the_socket_leaves_the_pin_a_snug_fit(size, voxel, smooth):
     model = g.to_mesh(smooth, [("hull", hull)], log=lambda *_: None)
     stand = printprep.make_stand_mesh(s, 30, peg=True)
 
-    def radii(mesh, z):
-        v = mesh.section(plane_origin=[s.x, s.y, z], plane_normal=[0, 0, 1]).vertices
-        d = np.hypot(v[:, 0] - s.x, v[:, 1] - s.y)
+    def radii(mesh, z):         # beside the ridges, where the socket is round
+        v = mesh.section(plane_origin=[s.x, s.y, z], plane_normal=[0, 0, 1]).vertices - [s.x, s.y, z]
+        d = np.hypot(v[:, 0], v[:, 1])[np.abs(v[:, 0]) < np.abs(v[:, 1])]
         return d[d < s.post_r]
     pin = radii(stand, s.base_t + 30 + s.peg_depth / 2)
     socket = radii(model, s.top_z + s.peg_depth / 2)
     # plain voxels are only as round as their size
     slack = 0.03 if smooth else voxel / 2
-    assert abs(socket.mean() - pin.max() - printprep.SOCKET_GAP) < slack
+    assert abs(socket.mean() - pin.max() - printprep.socket_gap(0.4)) < slack
     assert socket.min() > pin.max() + 0.05                  # and it goes in all around
+
+
+def test_the_socket_has_no_flat_roof():
+    # nothing over a hole in the print is flatter than 45 degrees, or the slicer fills it with support
+    hull = trimesh.creation.box((200, 60, 40))
+    g = printprep.Grid(*hull.bounds, 0.25, pad=3)
+    g.v[3:-4, 3:-4, 3:-4] = True
+    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg"), log=lambda *_: None)
+    printprep.cut_socket(g, s)
+    model = g.to_mesh(True, [("hull", hull)], log=lambda *_: None)
+    c = model.triangles_center - [s.x, s.y, s.top_z]
+    inside = (np.hypot(c[:, 0], c[:, 1]) < s.post_r) & (c[:, 2] > 0.5) & (c[:, 2] < s.peg_depth + s.cone + 1)
+    for up in ([0, 0, 1], [1, 0, 0], [-1, 0, 0]):       # flat, nose up, nose down
+        flat = inside & (model.face_normals @ up < -0.85)
+        assert model.area_faces[flat].sum() < (0.6 * s.peg_depth if up[0] else 1.0)     # only the cut off tips
+
+
+def test_a_bigger_nozzle_gets_more_play():
+    assert printprep.socket_gap(0.2) < printprep.socket_gap(0.4) < printprep.socket_gap(0.8) < 0.35
 
 
 def test_rect_stand_with_text_plate(tmp_path):
@@ -427,13 +446,15 @@ def test_socket_is_full_depth_on_a_tilted_model(tmp_path, monkeypatch):
     cx, cy = sp.x + sh[0], sp.y + sh[1]
     mouth_top = sp.top_z + sh[2]  # the highest point of the underside around the socket
     r = sp.peg_r + sp.clearance
+    # the ridges toward the nose and the tail are no part of the circle
     for dz in (1.0, sp.peg_depth / 2, sp.peg_depth - 1.0):  # a complete wall all the way up
         sec = model.section(plane_origin=[cx, cy, mouth_top + dz], plane_normal=[0, 0, 1])
         d = np.hypot(sec.vertices[:, 0] - cx, sec.vertices[:, 1] - cy)
         wall = sec.vertices[np.abs(d - r) < 0.6]
         ang = np.sort(np.degrees(np.arctan2(wall[:, 1] - cy, wall[:, 0] - cx)))
+        ang = np.sort(np.concatenate([ang, np.arange(-45, 46, 5), np.arange(135, 226, 5) % 360 - 360 * (np.arange(135, 226, 5) > 180)]))
         gaps = np.diff(np.concatenate([ang, ang[:1] + 360]))
-        assert len(ang) > 20 and gaps.max() < 30, (dz, gaps.max() if len(ang) else None)
+        assert len(wall) > 20 and gaps.max() < 30, (dz, gaps.max() if len(ang) else None)
 
 
 def _named_glb(path, parts, parent=None):
