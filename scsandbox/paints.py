@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 47   # bump to repaint cached painted models
+LIVERY_VERSION = 48   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 # an exported color counts as the ship's default paint when every channel is this close
@@ -1296,14 +1296,26 @@ def _wants_emblem(m: dict) -> bool:
         for t in own.get("texture_slots") or [])
 
 
-def draw_emblems(doc: dict, bin_: bytes, picture: Path, colors: list[list[float]], subs: dict) -> tuple[bytes, int]:
+def _palette_name(m: dict) -> str:
+    """The palette a material wears in the export ("" where it doesn't say)."""
+    own = (m.get("extras") or {}).get("semantic") or {}
+    return str((own.get("palette") or {}).get("source_name") or "").lower()
+
+
+def draw_emblems(doc: dict, bin_: bytes, picture: Path, colors: list[list[float]], subs: dict,
+                 hull: str = "") -> tuple[bytes, int]:
     """Draw the palette's emblem on the decals that ask for it: the export leaves them plain
-    white, and the viewer hides those. subs holds the hull's submaterials by name."""
+    white, and the viewer hides those. subs holds the hull's submaterials by name, hull is
+    its material file: parts in a palette of their own (the 890 Jump's chess board) get none."""
+    names = [_palette_name(m) for m in doc.get("materials", []) if hull and (m.get("name") or "").lower().startswith(f"{hull.lower()}_mtl_")]
+    ships = max(filter(None, names), key=names.count, default="")
     drawn: dict[float, int | None] = {}
     n = 0
     for m in doc.get("materials", []):
         pbr = m.get("pbrMetallicRoughness") or {}
         if "baseColorTexture" not in pbr or not _wants_emblem(m):
+            continue
+        if ships and _palette_name(m) not in ("", ships):
             continue
         ex = m["extras"]
         sm = subs.get(ex.get("source_name")) or {}
@@ -2223,7 +2235,7 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
             emblem = _emblem_file(pkg, new.get("emblem") or "") if any(map(_wants_emblem, doc.get("materials", []))) else None
             if emblem:
                 _sharpen(install, settings, root, emblem, log)
-                bin_, k = draw_emblems(doc, bin_, root / emblem, new["decal"], {**sources[1], **(sources[2] or {})})
+                bin_, k = draw_emblems(doc, bin_, root / emblem, new["decal"], {**sources[1], **(sources[2] or {})}, sources[0])
                 n += k
         if sources and sources[2] is not None and not plain:
             names = _activated(sources[1], sources[2])

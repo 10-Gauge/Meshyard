@@ -1074,3 +1074,15 @@ def test_the_emblem_is_found_by_the_games_name_for_it(tmp_path):
     (tmp_path / "palettes.json").write_text(json.dumps({"palettes": [{"decal": None}, {"decal": decal}]}))
     assert paints._emblem_file(tmp_path, "textures/emblems/GRIN.tif") == decal["export_path"]
     assert paints._emblem_file(tmp_path, "") is None and paints._emblem_file(tmp_path, "textures/other.tif") is None
+
+
+def test_a_part_with_its_own_palette_gets_no_ship_emblem(tmp_path):
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(tmp_path / "emblem.png")
+    doc, bin_ = _png_doc([[[255] * 3] * 4] * 4)
+    hull, board, unnamed = _emblem(), _emblem(), _emblem()
+    hull["extras"]["semantic"]["palette"] = {"source_name": "ship"}
+    board["extras"]["semantic"]["palette"] = {"source_name": "darkgrey_orange"}
+    board["name"] = unnamed["name"] = "chess_mtl_logo_2"
+    doc["materials"] = [hull, board, unnamed]
+    _, n = paints.draw_emblems(doc, bin_, tmp_path / "emblem.png", [[1.0] * 3] * 3, {}, "roc")
+    assert n == 2 and "emblem" not in board["extras"]

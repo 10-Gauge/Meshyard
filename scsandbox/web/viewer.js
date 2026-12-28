@@ -141,7 +141,7 @@ export function createViewer(el, { onMessage } = {}) {
       // A ship is thousands of separate parts (26,000 on a Carrack), one draw call each:
       // big ships crawled. Parts that share a material become one mesh.
       if (meshes > MERGE_MIN_MESHES) current = mergeByMaterial(current);
-      current.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+      current.traverse((o) => { if (o.isMesh) { o.castShadow = ![].concat(o.material).some((m) => m.userData.emblem); o.receiveShadow = true; } });
       scene.add(current);
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
       floorY = box.min.y;
