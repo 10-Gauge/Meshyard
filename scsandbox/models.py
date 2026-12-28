@@ -739,10 +739,11 @@ def _append_bin(glb: Path, data: bytes) -> None:
         f.write(struct.pack("<I", total + len(data)))
 
 
-def bare_metal_color(semantic: dict | None) -> list[float] | None:
+def bare_metal_color(semantic: dict | None, tinted: bool = True) -> list[float] | None:
     """The spec color (linear rgb) of a material whose main layer is bare metal: next to no
-    diffuse and a bright spec. That spec is the color the game shows; the layer's tint only
-    touches its diffuse. None for anything else (paint, plastic, a white spec over white)."""
+    diffuse and a bright spec. That spec is the color the game shows. The layer's tint only
+    touches its diffuse, unless the layer's material says it colors the spec (TintMode 2: the
+    Cutlass's near black retro thrusters, white without it). tinted leaves that out. None for anything else (paint, plastic, a white spec over white)."""
     layers = (semantic or {}).get("layer_manifest") or []
     snap = (layers[0].get("layer_snapshot") or {}) if layers else {}
     try:
@@ -752,6 +753,15 @@ def bare_metal_color(semantic: dict | None) -> list[float] | None:
         return None
     if len(diffuse) < 3 or len(spec) < 3 or max(diffuse) > 0.05 or max(spec) < 0.2:
         return None
+    own = {p.get("name"): p.get("value") for p in (layers[0].get("resolved_material") or {}).get("authored_public_params") or []}
+    text = next((a.get("value") for a in layers[0].get("authored_attributes") or [] if a.get("name") == "TintColor"), None)
+    try:
+        tint = [float(v) for v in str(text).split(",")]
+        # (a pure black one is a tint nobody set)
+        if tinted and float(own.get("TintMode") or 0) == 2 and len(tint) == 3 and max(tint) > 0:
+            return [s * t for s, t in zip(spec, tint)]
+    except (TypeError, ValueError):
+        pass
     return spec
 
 
@@ -931,7 +941,7 @@ def true_colors(glb: Path) -> dict[str, dict[str, list[float]]]:
             name, white = m.get("name") or "", _plain_white(m)
             if (str(ex.get("shader") or "").lower() == "layerblend_v2" and not ex.get("palette_tint")
                     and pbr.get("metallicFactor") != 1.0 and "baseColorTexture" not in pbr):
-                spec = bare_metal_color(ex.get("semantic"))     # (metallic: has its own color already)
+                spec = bare_metal_color(ex.get("semantic"), tinted=False)     # (metallic: has its own color already)
                 if spec is not None:
                     tint = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0]
                     out[name] = {"": [float(s) * float(t) for s, t in zip(spec, tint)]}

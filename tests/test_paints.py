@@ -503,6 +503,13 @@ def test_paint_with_a_white_spec_is_not_bare_metal():
     assert models.bare_metal_color(_metal(diffuse=[0.032] * 3, specular=[1, 1, 1])) == [1, 1, 1]   # thruster petals
     assert models.bare_metal_color(_metal(diffuse=[1, 1, 1], specular=[1, 1, 1])) is None
     assert models.bare_metal_color(_metal(specular=[0.04] * 3)) is None
+    # a layer whose tint colors its shine: the Cutlass's retro thrusters; a black tint is an unset one
+    mode = {"authored_public_params": [{"name": "TintMode", "value": "2"}]}
+    sm = _metal(specular=[1, 1, 1])
+    sm["layer_manifest"][0]["resolved_material"] = mode
+    assert models.bare_metal_color(sm) == [0.012, 0.007, 0.006] and models.bare_metal_color(sm, tinted=False) == [1, 1, 1]
+    sm["layer_manifest"][0]["authored_attributes"][1]["value"] = "0,0,0"
+    assert models.bare_metal_color(sm) == [1, 1, 1]
     assert models.bare_metal_color({}) is None and models.bare_metal_color(None) is None
 
 
