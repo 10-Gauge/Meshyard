@@ -228,6 +228,14 @@ def test_the_socket_has_no_flat_roof():
         assert model.area_faces[flat].sum() < (0.6 * s.peg_depth if up[0] else 1.0)     # only the cut off tips
 
 
+def test_a_socket_printed_at_45_degrees_ends_flat():
+    g = printprep.Grid([0, 0, 0], [200, 60, 40], 0.5, pad=3)
+    g.v[3:-4, 3:-4, 3:-4] = True
+    for pose in ("flat", "nose_up", "nose_up_45", "nose_down_45"):
+        s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=200, stand="peg", print_pose=pose), log=lambda *_: None)
+        assert (s.cone == 0) == pose.endswith("45")
+
+
 def test_a_bigger_nozzle_gets_more_play():
     assert printprep.socket_gap(0.2) < printprep.socket_gap(0.4) < printprep.socket_gap(0.8) < 0.35
 

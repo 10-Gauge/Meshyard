@@ -2212,8 +2212,8 @@ def hollow(g: Grid, wall_mm: float, keep_solid: np.ndarray | None = None) -> Non
 # roof, and a layer is about half a nozzle high.
 SOCKET_GAP = 0.21
 SOCKET_GAP_NOZZLES = 0.15
-SOCKET_TIP_R = 0.3      # what is left of the socket's radius at the end of its cone
-SOCKET_RIDGE_CUT = 0.2  # how much of the ridge's tip is cut off flat
+SOCKET_TIP_R = 0.2      # what is left of the socket's radius at the end of its cone
+SOCKET_RIDGE_CUT = 0.15  # how much of the ridge's tip is cut off flat
 
 
 def socket_gap(nozzle_mm: float) -> float:
@@ -2360,8 +2360,11 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     lo = g.origin
     hi = g.origin + np.array(g.shape) * g.pitch
     base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
+    # printed at 45 degrees, one side of the cone would be a level ceiling
+    cone = 0.0 if opts.print_pose.endswith("45") else \
+        float(np.clip(fit - peg_depth - 1.0, 0.0, peg_r + clearance - SOCKET_TIP_R))
     spec = StandSpec(x, y, top_z, post_r, peg_r, peg_depth, base_r, mouth_z=mouth_z, clearance=clearance,
-                     cone=float(np.clip(fit - peg_depth - 1.0, 0.0, peg_r + clearance - SOCKET_TIP_R)),
+                     cone=cone,
                      posts=[list(p) for p in found[1:]])
     spread = max(p[0] for p in found) - min(p[0] for p in found)
     if opts.stand_shape == "rect":
@@ -2796,7 +2799,7 @@ def cut_socket(g: Grid, s: StandSpec) -> None:
 
     The socket prints without support inside, which would keep the pin out: 45 degree ridges
     toward the nose and the tail are its roof when the ship prints nose up or down, and a
-    cone at its end is its roof when the ship lies flat."""
+    cone at its end is its roof when the ship lies flat. At 45 degrees its end stays flat."""
     r = s.peg_r + s.clearance
     half, reach = r / math.sqrt(2), _ridge_reach(r)
 
