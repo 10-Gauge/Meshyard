@@ -143,6 +143,18 @@ def _load_skin(glb: Path):
     return m
 
 
+def _worn_mesh(install, settings, skin: str, log):
+    """_load_skin() of a worn mesh, its points kept: reading them all again takes a while."""
+    glb = export_skin(install, settings, skin, log)
+
+    def make():
+        m = _load_skin(glb)
+        return np.array(m.vertices), np.array(m.faces), m.metadata["points"]
+    st = glb.stat()
+    v, f, points = _keep(install, "mesh", (glb.name, st.st_size, st.st_mtime_ns), make)
+    return trimesh.Trimesh(v, f, process=False, metadata={"points": points})
+
+
 def export_rig(install: Install, settings: dict, skin: str, log=print):
     """Skeleton + skin weights for a worn mesh (cgf-converter's export), or None."""
     from . import rig
@@ -517,7 +529,7 @@ def _dress(install, settings, body: str, head: str | None, pieces: list, worn_it
     meshes = []
     for label, skin in pieces:
         try:
-            meshes.append((label, skin, _load_skin(export_skin(install, settings, skin, log))))
+            meshes.append((label, skin, _worn_mesh(install, settings, skin, log)))
         except tools.ToolError as e:
             if label in ("body", "head"):
                 raise
@@ -734,7 +746,7 @@ def _skin_parts(install, settings, painter, body: str, head: str | None, meshes:
             if match:
                 out[label] = match
             if skin in shared:
-                made_on = _load_skin(export_skin(install, settings, skinpaint.BROWS[body][1], log))
+                made_on = _worn_mesh(install, settings, skinpaint.BROWS[body][1], log)
                 face = rest["head"][1]
                 if len(made_on.vertices) != len(face.vertices):
                     raise ValueError("the head is another mesh")
