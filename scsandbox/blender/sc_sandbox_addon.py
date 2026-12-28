@@ -148,6 +148,22 @@ def _view3d_override():
     return {}
 
 
+def refresh_appended_materials(context, roots):
+    """Translate materials for newly appended package roots only."""
+    try:
+        from starbreaker_addon.runtime.package_ops import refresh_materials_for_package_root
+    except ImportError as exc:
+        return 0, [str(exc)]
+    slots, errors = 0, []
+    for root in roots:
+        try:
+            slots += refresh_materials_for_package_root(context, root)
+        except Exception as exc:
+            traceback.print_exc()
+            errors.append(str(exc))
+    return slots, errors
+
+
 def append_package_scene(blend, label):
     """StarBreaker 0.3+ writes each package as a ready Blender scene (scene.blend, with
     meshes linked from per-part .blend files). Append its "StarBreaker ..." collection."""
@@ -183,7 +199,11 @@ def append_package_scene(blend, label):
     pkg_roots = [r for r in roots if r.get("starbreaker_package_root")]
     if pkg_roots:
         st.last_package = pkg_roots[0].name
-    st.status = f"Spawned {label}: pick a pose under Animations below"
+    slots, errors = refresh_appended_materials(bpy.context, pkg_roots)
+    if errors:
+        st.status = f"Spawned {label}; material refresh failed: {errors[0]}"
+    else:
+        st.status = f"Spawned {label}; {slots} material slots refreshed"
     bpy.context.view_layer.update()
     frame_view([o for c in colls for o in c.all_objects])
     return roots[0] if roots else None
@@ -271,7 +291,8 @@ def poll_queue():
         it = _incoming.pop(0)
         try:
             spawn_path(it["glb"], it["name"])
-            st.status = f"Spawned {it['name']}"
+            if not it["glb"].lower().endswith("scene.json"):
+                st.status = f"Spawned {it['name']}"
         except Exception as e:
             traceback.print_exc()
             st.status = f"Could not import {it['name']}: {e}"
@@ -509,19 +530,77 @@ def package_root_for_panel(context):
     return root if root is not None and root.get("starbreaker_package_root") else None
 
 
+def compatible_package_animation_items(package, root, ops):
+    """Choose fully bound variants where unambiguous, and report coverage.
+
+    Use the same full list of source-name CRC candidates as StarBreaker's
+    animation player, rather than hashing only the decorated object name.
+    """
+    hashes = {h for obj in ops._iter_candidate_bone_objects(root)
+              for h in ops._object_bone_hash_keys(obj)}
+    coverage = {}
+    def score(key):
+        if key not in coverage:
+            clip = ops._find_animation_clip(package, key)
+            channels = set(ops._normalized_bone_channels(clip)) if clip else set()
+            coverage[key] = (len(channels & hashes), len(channels))
+        return coverage[key]
+    raw_keys = [str(c.get("name", "")) for c in ops._animation_clips(package)]
+    items = []
+    for key, label in ops.available_package_animation_items(package):
+        if key == "*" or key.startswith("anim_"):
+            continue
+        matched, total = score(key)
+        parsed = ops._parse_fragment_animation_key(key)
+        if parsed and total and matched < total:
+            operation = parsed[1].lower()
+            candidates = []
+            for raw in raw_keys:
+                stem = os.path.splitext(os.path.basename(raw))[0].lower()
+                if raw.lower().endswith(".caf") and stem.endswith("_" + operation):
+                    n, count = score(raw)
+                    if count and n == count:
+                        candidates.append(raw)
+            # Variant-specific CAFs can both have full coverage if a
+            # package also includes cockpit subassemblies. Require
+            # the qualifier to occur in this asset's name to break
+            # that tie; do not guess based on channel count.
+            if len(candidates) > 1:
+                import re
+                asset_name = str(root.get("starbreaker_package_name", root.name)).lower()
+                asset_tokens = set(re.findall(r"[a-z0-9]+", asset_name))
+                qualified = []
+                for raw in candidates:
+                    stem = os.path.splitext(os.path.basename(raw))[0].lower()
+                    qualifier = stem[:-(len(operation)+1)]
+                    tokens = set(re.findall(r"[a-z0-9]+", qualifier))
+                    if tokens and tokens <= asset_tokens:
+                        qualified.append(raw)
+                if len(qualified) == 1:
+                    candidates = qualified
+            if len(candidates) == 1:
+                key = candidates[0]
+                matched, total = score(key)
+                label = os.path.splitext(os.path.basename(key))[0].replace("_", " ").title()
+        if total:
+            label = f"{label} [{matched}/{total}]"
+        items.append((key, label, matched, total))
+    return items
+
+
 def package_clips(root):
     path = root.get("starbreaker_scene_path", "")
-    if path not in _clip_cache:
+    cache_key = (path, root.as_pointer())
+    if cache_key not in _clip_cache:
         try:
             from starbreaker_addon.manifest import PackageBundle
-            from starbreaker_addon import ui as sb_ui
-            _clip_cache[path] = [c for c in sb_ui.available_package_animation_items(PackageBundle.load(path))
-                                 if c[0] not in ("*",) and not c[0].startswith("anim_")]
+            from starbreaker_addon.runtime import package_ops as ops
+            package = PackageBundle.load(path)
+            _clip_cache[cache_key] = compatible_package_animation_items(package, root, ops)
         except Exception as e:
             print("Meshyard: could not read clips:", e)
-            _clip_cache[path] = []
-    return _clip_cache[path]
-
+            _clip_cache[cache_key] = []
+    return _clip_cache[cache_key]
 
 class SC_OT_pose(bpy.types.Operator):
     bl_idname = "sc_sandbox.pose"
@@ -655,9 +734,10 @@ class SC_PT_panel(bpy.types.Panel):
             box.label(text=f"Animations: {root.get('starbreaker_package_name', root.name)}", icon="ARMATURE_DATA")
             if not clips:
                 box.label(text="No clips in this export")
-            for clip, label in clips:
+            for clip, label, matched, total in clips:
                 row = box.row(align=True)
-                row.label(text=label)
+                row.enabled = matched > 0
+                row.label(text=label, icon="ERROR" if matched < total else "NONE")
                 for mode, text in (("snap_first", "Start"), ("snap_last", "End"), ("play", "Play")):
                     op = row.operator("sc_sandbox.pose", text=text)
                     op.root, op.clip, op.mode = root.name, clip, mode
