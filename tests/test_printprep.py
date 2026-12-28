@@ -767,6 +767,99 @@ def test_of_two_ribs_without_room_for_both_the_larger_stays():
     # with room for both, both stay whole
     widths = _painted_plate((_rib(0.35, 0.8), LIGHT), (_rib(0.25, -0.8), RED))
     assert widths(LIGHT).min() > 0.8 and widths(RED).min() > 0.8
+    # one that is wide here and thin there gives way to an even one, though it is the larger
+    widths = _painted_plate((_rib(0.25, 0.45, x1=0), LIGHT), (_rib(0.75, 0.45, x0=0), LIGHT), (_rib(0.35, -0.15), RED))
+    assert widths(RED).min() > 0.6 and widths(LIGHT).max() == 0
+
+
+def test_a_rib_is_widened_where_there_is_room():
+    # beside a red line that is just wide enough itself: that one used to go
+    widths = _painted_plate((_rib(1.2, 0.6), RED), (_rib(0.3, -0.15), LIGHT))
+    assert 1.1 < widths(RED).min() and 0.85 < widths(LIGHT).min() and widths(LIGHT).max() < 1.15
+    # between two of them there is no room at all
+    widths = _painted_plate((_rib(1.2, 0.75), RED), (_rib(1.2, -0.75), RED), (_rib(0.3), LIGHT))
+    assert widths(RED).min() > 2.5 and widths(LIGHT).max() == 0
+
+
+def test_bars_do_not_hide_the_window_behind_them():
+    """The braces across the Alpha Wolf's gray hatches were widened until they met, and the
+    hatches came out as black as the hull."""
+    def window(bar, rgb=None, pane=0.8):
+        # two rows of light panes with bars between them
+        step = pane + bar
+        at, flat = (np.arange(8) - 3.5) * step, []
+        for y in (-step / 2, step / 2):
+            flat += [(_rib(pane, y, x - pane / 2, x + pane / 2), LIGHT) for x in at]
+            flat += [(_rib(pane, y, x + pane / 2, x + pane / 2 + bar), rgb) for x in at[:-1] if rgb]
+        flat += [(_rib(bar, 0, at[0], at[-1]), rgb)] if rgb else []
+        return _painted_plate(*flat)
+    assert window(0.4)(LIGHT)[7:13].min() > 1.6
+    # bars that cover more than the panes stay, unless they can't be told from the hull
+    assert window(0.7)(LIGHT)[7:13].min() > 1.6
+    widths = window(0.7, RED)
+    assert widths(RED)[7:13].min() > 1.6 and widths(LIGHT).max() == 0
+
+
+def _printed(*stripes, middle=None):
+    """Which of these ragged stripes on a flat plate are printed: (y, from x, the width of each
+    half millimeter along it)."""
+    x, y = np.meshgrid(np.arange(-12, 12, 0.1), np.arange(-5, 5, 0.1) + 0.03, indexing="ij")
+    v, n = np.c_[x.ravel(), y.ravel(), np.zeros(x.size)], np.tile([0, 0, 1.0], (x.size, 1))
+    at = np.arange(x.size).reshape(x.shape)
+    edges = np.vstack([np.c_[at[:-1].ravel(), at[1:].ravel()], np.c_[at[:, :-1].ravel(), at[:, 1:].ravel()]])
+
+    def which(p):
+        out = np.zeros(len(p), int)
+        for i, (y0, x0, width) in enumerate(stripes, 1):
+            k = np.floor((p[:, 0] - x0) * 2).astype(int)
+            out[(k >= 0) & (k < len(width)) & (np.abs(p[:, 1] - y0) < np.take(width, k, mode="clip") / 2)] = i
+        return out
+    mine = which(v)
+    kept = paintcut._whole_lines(v, n, edges, np.minimum(mine, 1), lambda p, _: np.minimum(which(p), 1), 1.0, 1.0,
+                                 *(() if middle is None else (middle,)))[1]
+    return [kept[mine == i].mean() > 0.5 for i in range(1, len(stripes) + 1)]
+
+
+def _ragged(count, seed=1):
+    """Stripes near the limit of what counts as one: 15 mm long, thin and wide by turns."""
+    rng = np.random.default_rng(seed)
+    return [rng.choice([0.16, 0.36, 0.8], 30, p=[0.4, 0.2, 0.4]) for _ in range(count)]
+
+
+def test_what_else_is_on_a_model_does_not_decide_about_a_stripe():
+    """The spots a stripe was measured at were drawn at random, and it was another draw for
+    every change anywhere on the ship: its thinnest details came and went with the stand."""
+    alone = [_printed((2, -7, w))[0] for w in _ragged(12)]
+    assert 0 < sum(alone) < len(alone), "some on each side of the limit"
+    for w, printed in zip(_ragged(12), alone):
+        for other in ((-3, -10, np.full(9, 0.4)), (-3, -11, np.full(40, 0.3))):
+            assert _printed((2, -7, w), other)[0] == printed
+
+
+def test_a_stripe_and_its_mirror_image_are_printed_alike():
+    middle = np.zeros(3), np.array([0, 1.0, 0])
+    rng = np.random.default_rng(2)
+    differ = 0
+    for w in _ragged(12):
+        # the same stripe on both sides, but the print shows it a little different, and broken
+        # in two on the left
+        left, right = (np.where(rng.random(30) < 0.15, 0.36, w) for _ in range(2))
+        left[17] = 0
+        apart = _printed((2.5, -7, left), (-2.5, -7, right))
+        differ += apart[0] != apart[1]
+        both = _printed((2.5, -7, left), (-2.5, -7, right), middle=middle)
+        assert both[0] == both[1]
+    assert differ, "on their own some would not be"
+    # nothing is opposite: each on its own
+    even, thin = np.full(20, 0.4), np.full(20, 0.11)
+    assert _printed((2.5, -11, even), (-2.5, 1, thin), middle=middle) == [True, False]
+
+
+def test_only_copies_of_a_stripe_are_treated_alike():
+    size = [3, 40, 0.3, 0.4, 0.5]        # how far it reaches, its area, three widths
+    sizes = np.array([size, [2.9, 43, 0.33, 0.38, 0.55], [3, 40, 0.12, 0.4, 0.9], [3, 80, 0.3, 0.4, 0.5], [2, 40, 0.3, 0.4, 0.5], size])
+    groups = paintcut._look_alikes(np.array([1, 1, 1, 1, 1, 2]), sizes, paintcut.ALIKE)
+    assert sorted(sorted(g) for g in groups) == [[0, 1], [2], [3], [4], [5]]
 
 
 def test_hoses_too_thin_to_print_take_the_color_they_lie_on(monkeypatch):

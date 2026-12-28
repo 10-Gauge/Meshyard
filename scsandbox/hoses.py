@@ -27,6 +27,9 @@ WINDS = 4.0
 OVER = 0.6
 # ...unless this much of it has room on the print for a color of its own.
 ROOM = 0.75
+# Hoses of one color are copies of one part when neither is this many times longer or has this
+# many times more skin than the other.
+ALIKE = 1.08, 1.5
 
 
 def thin(tri: np.ndarray, part: np.ndarray, most: float) -> np.ndarray:
@@ -153,7 +156,8 @@ def paint_over(paint, looks, meshes, seen, nozzle_mm: float):
     np.minimum.at(low, of, paint.tris[tri].min(axis=1))
     np.maximum.at(high, of, paint.tris[tri].max(axis=1))
     gone = np.zeros(len(names), bool)
-    for same in _look_alikes(own[first], np.linalg.norm(high - low, axis=1), skin):
+    sizes = np.stack([np.linalg.norm(high - low, axis=1), skin], axis=1)
+    for same in _look_alikes(own[first], sizes, ALIKE):
         gone[same] = over[same].sum() >= OVER * total[same].sum() and room[same].sum() < ROOM * total[same].sum()
     if not gone.any():
         return seen, 0

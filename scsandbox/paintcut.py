@@ -55,15 +55,27 @@ PRINT_WIDTHS = 2.5
 CROWDED = 0.8
 # Anything else narrower than the smallest paint detail goes, the narrowest first (shares of it).
 NARROW = 0.4, 0.6, 0.8, 0.95
-# A stripe's width is the middle one of the widths at up to this many spots along it. (From 96
-# of them the frame of the Apollo's roof window counted as a stripe or not by which came first.)
-WIDTH_SPOTS = 2000
+# A stripe's width is the middle one of the widths all along it, averaged with this share of
+# them on each side: a few spots more or less don't change much then.
+WIDTH_SHARE = 0.15
 # The wider spots (three quarters of the way up) may be this many times the thinner ones.
-UNEVEN = 3.0
-# Stripes of one color this close in length and in width are copies of one part (a bomb's
-# four fins, a ship's two engines) and are all treated alike.
-ALIKE_LENGTH = 1.08
-ALIKE_WIDTH = 1.5
+UNEVEN = 4.0
+# Stripes of one color are copies of one part (a bomb's four fins, a gun in two places) and
+# are all treated alike when none of these is more than so many times larger on one of them:
+# how far it reaches from its middle, its area, and its width at the thinner spots, at the
+# middle one and at the wider ones.
+ALIKE = 1.08, 1.25, 1.35, 1.35, 1.35
+# A stripe that lies opposite another one on this much of its length is one with it.
+MIRRORED = 0.5
+# A strip of another color less than this many times as wide as a widened stripe needs all its
+# ground: one beside it that took some would leave too little to be printed.
+SPARE = 1.4
+# A stripe goes when it hides more than this many times its own size of another color: patches
+# that are too small for a print next to it, and wouldn't be without it.
+HIDES = 1.1
+# In the color of the ground around it a stripe leaves nothing to see of either: that one goes
+# sooner.
+HIDES_GROUND = 0.75
 # A patch painted differently on the left and on the right of a ship is made alike when the
 # model has the same colors there on both sides, on at least this much of the patch.
 SAME_BOTH_SIDES = 0.8
@@ -279,22 +291,80 @@ def _measure_across(P, N, lab, limit, color_at, ways: int = 8, step: float = 0.1
     return np.where(width <= limit, width, np.inf), P + shift[:, None] / 2 * way[best * m + np.arange(m)]
 
 
+def _reach_and_area(P, piece, count):
+    """How far the spots P of each piece are from its middle, on average, and how many there
+    are of them."""
+    many = np.maximum(np.bincount(piece, minlength=count), 1)
+    center = np.stack([np.bincount(piece, x, count) for x in P.T], axis=1) / many[:, None]
+    far = np.bincount(piece, ((P - center[piece]) ** 2).sum(axis=1), count) / many
+    return np.stack([np.sqrt(far), many], axis=1)
+
+
+def _largest(x, piece, count):
+    """The largest of the values x (or rows of them) in each piece."""
+    out = np.zeros((count, *x.shape[1:]))
+    np.maximum.at(out, piece, x)
+    return out
+
+
+def _usual_widths(wide, piece, count, most: float):
+    """How wide each piece is at its thinner spots, at its middle ones and at its wider ones.
+    wide: the width at spots all along the pieces, piece: which one each spot is on, most:
+    what counts for the spots that are wider than could be measured."""
+    wide = np.minimum(wide, most)
+    ordered = np.append(wide[np.lexsort((wide, piece))], 0)
+    size = np.bincount(piece, minlength=count)
+    has = np.nonzero(size)[0]
+    first = (np.cumsum(size) - size)[has]
+    out = np.full((count, 3), most)
+    for i, share in enumerate((0.25, 0.5, 0.75)):
+        lo = first + np.floor(size[has] * (share - WIDTH_SHARE)).astype(np.int64)
+        hi = first + np.ceil(size[has] * (share + WIDTH_SHARE)).astype(np.int64)
+        out[has, i] = np.add.reduceat(ordered, np.stack([lo, hi], axis=1).ravel())[::2] / (hi - lo)
+    return out
+
+
 def _spread(P, piece, cell: float):
-    """One point per `cell` of space in each piece."""
+    """One point per `cell` of space in each piece, piece by piece and in order along it.
+    It is the same one however the points are numbered."""
     key = np.c_[piece, np.floor(P / cell)].astype(np.int64)
-    return np.sort(np.unique(key, axis=0, return_index=True)[1])
+    order = np.lexsort(np.c_[key, P].T[::-1])
+    return order[np.append(True, (np.diff(key[order], axis=0) != 0).any(axis=1))[:len(P)]]
 
 
-def _look_alikes(color, length, width):
-    """Groups (index arrays) of stripes with the same color and about the same length and
-    width as the first of the group."""
-    left = np.argsort(-length, kind="stable")
+def _look_alikes(color, sizes, most):
+    """Groups (index arrays) of stripes with the same color and about the same sizes as the
+    first of the group. sizes: a row for each stripe, most: how many times larger each of
+    them may be on one than on the other."""
+    left = np.argsort(-sizes[:, 0], kind="stable")
     while len(left):
         i = left[0]
-        same = (color[left] == color[i]) & (length[left] * ALIKE_LENGTH >= length[i]) & \
-            (np.maximum(width[left], width[i]) <= ALIKE_WIDTH * np.minimum(width[left], width[i]))
+        near = np.maximum(sizes[left], sizes[i]) <= most * np.minimum(sizes[left], sizes[i])
+        same = (color[left] == color[i]) & near.all(axis=1)
         yield left[same]
         left = left[~same]
+
+
+def _with_mirror_images(P, N, color, piece, count, middle):
+    """New numbers for the pieces 0 to count - 1: a stripe and its mirror image on the other
+    side of a ship count as one, so both are measured together and get the same answer.
+    P: spots all over the pieces, piece: which one each is in, middle: see _alike_both_sides."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    spot, across = middle
+    turned = P - 2 * ((P - spot) @ across)[:, None] * across
+    dist, twin = cKDTree(P).query(turned, distance_upper_bound=1.5 * LINE_EDGE_MM, workers=-1)
+    some = np.nonzero(np.isfinite(dist))[0]
+    twin = twin[some]
+    facing = N[some] - 2 * (N[some] @ across)[:, None] * across
+    ok = (color[some] == color[twin]) & (np.einsum("ij,ij->i", facing, N[twin]) > 0.5)
+    # how much of each piece lies opposite each other one
+    pair = sp.coo_matrix((np.ones(ok.sum()), (piece[some[ok]], piece[twin[ok]])), shape=(count, count)).tocsr()
+    size = np.bincount(piece, minlength=count)
+    pair.data *= pair.data >= MIRRORED * np.repeat(size, np.diff(pair.indptr))
+    pair.eliminate_zeros()
+    return connected_components(pair, directed=False)
 
 
 def _too_narrow(V, N, lab, B, NB, colors, reach: float, slack: float = LINE_EDGE_MM):
@@ -358,10 +428,10 @@ def _wide_enough(V, N, edges, lab, kept, width: float, slack: float = LINE_EDGE_
     return lab
 
 
-def _crowded(center, piece, shade, area, close: float):
+def _crowded(center, piece, shade, worth, close: float):
     """Which stripes have another one of a different color closer than `close` beside a third
-    of them. The largest goes first, and what it crowds out doesn't count for the others.
-    center: spots along the middle of the stripes, piece: which one each belongs to."""
+    of them. The one worth the most goes first, and what it crowds out doesn't count for the
+    others. center: spots along the middle of the stripes, piece: which one each belongs to."""
     from scipy.spatial import cKDTree
     gone, stays = np.zeros((2, len(shade)), bool)
     i, j = cKDTree(center).query_pairs(close, output_type="ndarray").T
@@ -372,14 +442,103 @@ def _crowded(center, piece, shade, area, close: float):
     i, j = i[order], j[order]
     size = np.bincount(piece, minlength=len(shade))
     first = np.searchsorted(piece[i], np.arange(len(shade) + 1))
-    for p in sorted(np.unique(piece), key=lambda p: -area[p]):
+    for p in sorted(np.unique(piece), key=lambda p: -worth[p]):
         some = slice(first[p], first[p + 1])
         gone[p] = 3 * len(np.unique(i[some][stays[piece[j[some]]]])) > size[p]
         stays[p] = not gone[p]
     return gone
 
 
-def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float):
+def _given_away(V, lab, gone):
+    """The color of each vertex when those that are `gone` take the one of the nearest of
+    the rest."""
+    from scipy.spatial import cKDTree
+    gone, rest = np.nonzero(gone)[0], np.nonzero(~gone)[0]
+    out = lab.copy()
+    if len(gone) and len(rest):
+        out[gone] = lab[rest[cKDTree(V[rest]).query(V[gone], workers=-1)[1]]]
+    return out
+
+
+def _just_wide_enough(V, N, edges, lab, fades, center, line_mm: float):
+    """The vertices near stripes (center: spots along the middle of them) where a color is
+    wide enough to be printed, but too narrow to give up what a widened stripe would take.
+    fades: vertices whose color won't be printed there."""
+    out = np.zeros(len(V), bool)
+    near = parallel.close_by(V, center, 3 * line_mm)
+    some = np.nonzero(near)[0]
+    number = np.zeros(len(V), np.int64)
+    number[some] = np.arange(len(some))
+    edges = number[edges[near[edges].all(axis=1)]]
+    V, N = V[some], N[some]
+    lab = _given_away(V, lab[some], fades[some])
+    a, b = edges[lab[edges[:, 0]] != lab[edges[:, 1]]].T
+    if len(a):
+        lines = (V[a] + V[b]) / 2, _unit(N[a] + N[b]), np.stack([lab[a], lab[b]], axis=1)
+        spare, wide = (~_too_narrow(V, N, lab, *lines, x * line_mm / 2) for x in (SPARE, NARROW[-1]))
+        out[some] = wide & ~spare
+    return out
+
+
+def _where_there_is_room(center, wide, V, N, lab, taken, color, line_mm: float):
+    """The middles of stripes that are to be widened to line_mm, moved away from ground that
+    is taken by another color, and which have such ground on both sides. center: spots along
+    the middle of the stripes, wide, N, color: the width, the normal and the color at each,
+    taken: vertices nothing may be painted over."""
+    from scipy.spatial import cKDTree
+    out, stuck = center.copy(), np.zeros(len(center), bool)
+    for c in np.unique(color):
+        mine, other = np.nonzero(color == c)[0], np.nonzero(taken & (lab != c))[0]
+        if not len(other):
+            continue
+        dist, i = cKDTree(V[other]).query(center[mine], k=min(16, len(other)), distance_upper_bound=line_mm / 2, workers=-1)
+        ok = np.isfinite(dist).reshape(len(mine), -1)
+        away = center[mine, None] - V[other[np.where(ok, i.reshape(ok.shape), 0)]]
+        away -= np.einsum("ijk,ik->ij", away, N[mine])[..., None] * N[mine, None]
+        away = _unit(away.reshape(-1, 3)).reshape(away.shape)
+        # the ways away from it cancel out when it is on both sides
+        away = (away * ok[..., None]).sum(axis=1) / np.maximum(ok.sum(axis=1), 1)[:, None]
+        stuck[mine] = ok.any(axis=1) & (np.linalg.norm(away, axis=1) < 0.3)
+        out[mine] += np.where(stuck[mine], 0, np.maximum(line_mm - wide[mine], 0) / 2)[:, None] * _unit(away)
+    return out, stuck
+
+
+def _hides_more(V, N, edges, lab, own, thin, piece, count: int, center, on, reach: float):
+    """Which stripes hide more than they show. The braces across a hatch, once widened, leave
+    nothing of the ground between them, though without the braces it would be one patch wide
+    enough to be printed. own: the vertices on stripes, piece: which stripe each is on, thin:
+    where a color is too narrow to be printed, center: spots along the middle of the stripes,
+    on: the vertex next to each."""
+    from scipy.spatial import cKDTree
+    if not len(center):
+        return np.zeros(count, bool)
+    some = np.nonzero(parallel.close_by(V, center, 6 * reach))[0]
+    number = np.full(len(V), -1)
+    number[some] = np.arange(len(some))
+    edges, on = number[edges], number[on]
+    edges = edges[(edges >= 0).all(axis=1)]
+    V, N, lab, own, thin, piece = V[some], N[some], lab[some], own[some], thin[some], piece[some]
+    bare = _given_away(V, lab, own)
+    a, b = edges[bare[edges[:, 0]] != bare[edges[:, 1]]].T
+    if not len(a):
+        return np.zeros(count, bool)
+    still = _too_narrow(V, N, bare, (V[a] + V[b]) / 2, _unit(N[a] + N[b]), np.stack([bare[a], bare[b]], axis=1), reach)
+    mine, lost = np.nonzero(own)[0], np.nonzero(thin & ~own & ~still)[0]
+    dist, i = cKDTree(V[mine]).query(V[lost], distance_upper_bound=2 * reach, workers=-1)
+    lost, by = lost[np.isfinite(dist)], mine[i[np.isfinite(dist)]]
+    other = lab[lost] != lab[by]
+    lost, by = lost[other], by[other]
+    hides, shows = (np.bincount(p[_spread(V[v], p, LINE_EDGE_MM)], minlength=count) for v, p in ((lost, piece[by]), (mine, piece[mine])))
+    ground, most = np.nonzero(~thin)[0], np.full(count, HIDES)
+    if len(ground):
+        near = cKDTree(V[ground]).query(center, k=min(6, len(ground)), workers=-1)[1].reshape(len(center), -1)
+        same = np.einsum("ij,ikj->ik", N[on], N[ground[near]]) > 0.3
+        like = lab[ground[near[np.arange(len(center)), same.argmax(axis=1)]]] == lab[on]
+        most[2 * np.bincount(piece[on], like, count) > np.bincount(piece[on], minlength=count)] = HIDES_GROUND
+    return hides > shows * most
+
+
+def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, middle=None):
     """Decide each thin stripe (a rib, a pinstripe) once, as a whole.
 
     The blur and the vote below take spots one at a time. A stripe about as narrow as they
@@ -387,8 +546,8 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float):
     bomb's fins came out as a different few notches and streaks on every fin. Here a long
     stripe wide enough to matter is widened to what a nozzle can print (line_mm), and a
     thinner one takes the color beside it from end to end. Short patches are left to the vote.
-    Returns (color of each vertex, which vertices belong to a kept stripe, how far each
-    vertex is from the middle of the nearest one)."""
+    middle: see _alike_both_sides. Returns (color of each vertex, which vertices belong to a
+    kept stripe, how far each vertex is from the middle of the nearest one)."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
@@ -402,84 +561,97 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float):
     B, NB = V[a] + t[:, None] * (V[b] - V[a]), _unit(N[a] + N[b])
     thin = _too_narrow(V, N, lab, B, NB, np.stack([lab[a], lab[b]], axis=1), reach)
     e = edges[thin[edges[:, 0]] & thin[edges[:, 1]] & (lab[edges[:, 0]] == lab[edges[:, 1]])]
-    count, piece = connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)),
+    count, patch = connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)),
                                         directed=False)
     idx = np.nonzero(thin)[0]
-    length = _extent(V, thin, piece, count)
-    # measure the long pieces across, here and there along each; a bit too short is fine, for
-    # another like it may be long enough
-    mid = idx[length[piece[idx]] >= LINE_LENGTHS * line_mm / ALIKE_LENGTH]
+    joined = np.arange(count)
+    if middle is not None:
+        count, joined = _with_mirror_images(V[idx], N[idx], lab[idx], patch[idx], count, middle)
+    piece = joined[patch]
+    length = _largest(_extent(V, thin, patch, len(joined)), joined, count)
+    # measure the long pieces across, all along each; a bit too short is fine, for another
+    # like it may be long enough
+    mid = idx[length[piece[idx]] >= LINE_LENGTHS * line_mm / ALIKE[0]]
     mid = mid[_spread(V[mid], piece[mid], LINE_EDGE_MM)]
-    some = np.random.default_rng(3).permutation(mid)
-    some = some[np.argsort(piece[some], kind="stable")]
-    nth = np.arange(len(some)) - np.searchsorted(piece[some], piece[some])
-    some = some[nth < WIDTH_SPOTS]
-    wide, _ = _measure_across(V[some], N[some], lab[some], 2 * reach, color_at)
-    order = np.lexsort((wide, piece[some]))
-    first = np.searchsorted(piece[some][order], np.arange(count))
-    size = np.bincount(piece[some], minlength=count)
-    has = np.nonzero(size)[0]
-    # a stripe is about as wide all along; ragged slivers (one hull layer peeking out from
-    # under another) aren't stripes and are left to the vote
-    thinner, width, wider = (np.full(count, np.inf) for _ in range(3))
-    for share, q in ((0.25, thinner), (0.5, width), (0.75, wider)):
-        q[has] = wide[order[first[has] + (size[has] * share).astype(int)]]
-    stripe = np.isfinite(width) & (wider <= thinner * UNEVEN) & \
-        (length >= LINE_LENGTHS * np.maximum(width, line_mm))
-    keep = stripe & (width >= max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm))
+    wide, center = _measure_across(V[mid], N[mid], lab[mid], 2 * reach, color_at)
+    widths = _usual_widths(wide, piece[mid], count, 3 * reach)
     shade = np.zeros(count, np.int64)
     shade[piece[idx]] = lab[idx]
-    long = has[np.isfinite(width[has])]
-    for same in _look_alikes(shade[long], length[long], width[long]):
+    sizes = np.hstack([_largest(_reach_and_area(V[mid], patch[mid], len(joined)), joined, count), widths])
+    long, kind = np.unique(piece[mid]), np.arange(count)
+    for same in _look_alikes(shade[long], sizes[long], ALIKE):
         same = long[same]
-        stripe[same] = stripe[same].mean() >= 0.5
-        keep[same] = stripe[same] & (keep[same].mean() >= 0.5)
-    out = lab.copy()
-    drop = np.nonzero(thin & (stripe & ~keep)[piece])[0]
-    rest = np.nonzero(~(thin & stripe[piece]))[0]
-    if len(drop) and len(rest):
-        _, q = cKDTree(V[rest]).query(V[drop], workers=-1)
-        out[drop] = lab[rest[q]]
-    mid = mid[keep[piece[mid]]]
-    if len(mid):
-        wide, center = _measure_across(V[mid], N[mid], lab[mid], 2 * reach, color_at)
-        ok = np.isfinite(wide)
-        mid, center, wide = mid[ok], center[ok], wide[ok]
+        kind[same] = same[0]
+        length[same] = length[same].max()
+        widths[same] = np.exp(np.log(widths[same]).mean(axis=0))
+    # a stripe is about as wide all along; ragged slivers (one hull layer peeking out from
+    # under another) aren't stripes and are left to the vote
+    thinner, width, wider = widths.T
+    stripe = (width <= 2 * reach) & (wider <= thinner * UNEVEN) & \
+        (length >= LINE_LENGTHS * np.maximum(width, line_mm))
+    keep = stripe & (width >= max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm))
+    ok = keep[piece[mid]] & np.isfinite(wide)
+    mid, center, wide = mid[ok], center[ok], wide[ok]
     if len(mid):
         # at its ends the shortest way across a stripe cuts a corner off
         d, i = cKDTree(center).query(center, k=min(64, len(center)), distance_upper_bound=line_mm, workers=-1)
         d, i = d.reshape(len(center), -1), i.reshape(len(center), -1)
         near = np.isfinite(d) & (piece[mid[np.minimum(i, len(mid) - 1)]] == piece[mid][:, None])
         ok = wide >= 0.7 * np.where(near, wide[np.minimum(i, len(mid) - 1)], 0).max(axis=1)
-        mid, center = mid[ok], center[ok]
-        # stripes too close together to be widened run into one another
-        gone = _crowded(center, piece[mid], shade, length * np.where(np.isfinite(width), width, 0), CROWDED * line_mm)
+        mid, center, wide = mid[ok], center[ok], wide[ok]
+
+    def side_by_side(keep):
+        """Which of the stripes to keep fit in next to each other: (those, the color of each
+        vertex without the others, the rows of `mid` on stripes to be widened, where the middle
+        goes there, vertices nothing may be painted over, vertices on stripes that are wide
+        enough by now)."""
+        out = _given_away(V, lab, thin & (stripe & ~keep)[piece])
+        on = keep[piece[mid]]
+        # stripes too close together to be widened run into one another: the largest and most
+        # even ones stay
+        gone = _crowded(center[on], piece[mid[on]], shade, length * width * thinner / wider, CROWDED * line_mm)
+        narrow, whole = keep & ~gone, np.zeros(n, bool)
         if gone.any():
-            keep &= ~gone
-            drop, rest = np.nonzero(thin & gone[piece])[0], np.nonzero(~(thin & gone[piece]))[0]
-            _, q = cKDTree(V[rest]).query(V[drop], workers=-1)
-            out[drop] = out[rest[q]]
-            # those left may be wide enough now that they are one
+            out = _given_away(V, out, thin & gone[piece])
+            # those left may be wide enough now that they are one, but not so wide that nothing
+            # after this may take them away: with what they took over they stay as they are (the
+            # black line under the 300i's wings)
             on = out[a] != out[b]
             still = _too_narrow(V, N, out, B[on], NB[on], np.stack([out[a[on]], out[b[on]]], axis=1), reach) if on.any() else np.zeros(n, bool)
-            wide_now = keep & ~(2 * np.bincount(piece[idx], still[idx], count) > np.bincount(piece[idx], minlength=count))
-            keep &= ~wide_now
-            # but not so wide that nothing after this may take them away: with what they took
-            # over they stay as they are (the black line under the 300i's wings)
-            joined = thin & wide_now[piece]
-            joined[drop] = joined[rest[q]]
-            kept |= joined
-            ok = keep[piece[mid]]
-            mid, center = mid[ok], center[ok]
-    if len(mid):
-        off, q = cKDTree(center).query(V, distance_upper_bound=2 * line_mm, workers=-1)
+            narrow &= 2 * np.bincount(piece[idx], still[idx], count) > np.bincount(piece[idx], minlength=count)
+            whole = _given_away(V, thin & (keep & ~gone & ~narrow)[piece], thin & gone[piece])
+        while True:
+            row = np.nonzero(narrow[piece[mid]])[0]
+            own = whole | (thin & narrow[piece])
+            if not len(row):
+                return keep & ~gone, out, row, center[row], own, whole
+            # each stripe is widened on the side where there is room for it: other stripes keep
+            # their ground, and so do strips that are just wide enough themselves
+            taken = own | _just_wide_enough(V, N, edges, out, thin & ~own, center[row], line_mm)
+            moved, stuck = _where_there_is_room(center[row], wide[row], V, N[mid[row]], out, taken, lab[mid[row]], line_mm)
+            stuck = 2 * np.bincount(piece[mid[row]], stuck, count) > np.bincount(piece[mid[row]], minlength=count)
+            if not stuck.any():
+                return keep & ~gone, out, row, moved, taken, whole
+            # without room on either side it goes, and there is more for the others
+            out = _given_away(V, out, thin & stuck[piece])
+            narrow, gone = narrow & ~stuck, gone | stuck
+
+    while True:
+        stay, out, row, moved, taken, whole = side_by_side(keep)
+        kept = whole | (thin & stay[piece])
+        on = stay[piece[mid]]
+        gone = stay & _hides_more(V, N, edges, lab, thin & stay[piece], thin, kind[piece], count, center[on], mid[on], reach)[kind]
+        if not gone.any():
+            break
+        # without those there may be room again for others
+        keep &= ~gone
+    if len(row):
+        off, q = cKDTree(moved).query(V, distance_upper_bound=2 * line_mm, workers=-1)
         hit = np.nonzero(off < line_mm / 2)[0]
-        hit = hit[np.einsum("ij,ij->i", N[hit], N[mid[q[hit]]]) > 0.5]
-        # where two stripes touch, each keeps its own ground
-        hit = hit[~(thin & keep[piece])[hit] | (lab[hit] == lab[mid[q[hit]]])]
-        out[hit] = lab[mid[q[hit]]]
+        hit = hit[np.einsum("ij,ij->i", N[hit], N[mid[row[q[hit]]]]) > 0.5]
+        hit = hit[~taken[hit] | (out[hit] == lab[mid[row[q[hit]]]])]
+        out[hit] = lab[mid[row[q[hit]]]]
         kept[hit] = True
-        kept |= thin & keep[piece]
     return out, kept, off
 
 
@@ -814,7 +986,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
 
     edges, fe = _unique_edges(F)
     source = lab
-    lab, kept, off = _whole_lines(V, N, edges, lab, color_at, detail_mm, stripe_mm)
+    lab, kept, off = _whole_lines(V, N, edges, lab, color_at, detail_mm, stripe_mm, middle)
     lab = np.where(kept, lab, _clear_specks(edges, lab, k))
     whole = lab
 
