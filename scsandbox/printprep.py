@@ -213,7 +213,8 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
                 and not GLOW.search(p)]
     glow_nodes = [re.compile(p) for p in [*exclude, *OVERLAY_NODES] if GLOW.search(p)]
     painted = paints.painted_materials(glb)
-    see_through, looks = _see_through_materials(Path(glb)), models.true_colors(Path(glb))
+    see_through, effects = _see_through_materials(Path(glb)), _effect_materials(Path(glb))
+    looks = models.true_colors(Path(glb))
     parts = []
     for node in scene.graph.nodes_geometry:
         try:
@@ -231,6 +232,8 @@ def load_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None) -
         glowing = any(p.search(node) or p.search(geom_name) for p in glow_nodes) or bool(mat and GLOW.search(mat))
         if mat and OVERLAY_MATERIAL.search(mat) and not GLOW.search(mat):
             continue  # decal / parallax layer inside an otherwise normal part
+        if mat in effects:
+            continue
         m = geom.copy()
         # glTF primitives often share one vertex buffer; trimesh keeps the whole buffer
         # on each part, and those foreign vertices would land all over the model.
@@ -264,20 +267,29 @@ NOT_GLASS = re.compile(r"(?i)frit|frame|trim|seal|rubber|decal|glassfib|around|p
 NOT_WINDOW = re.compile(r"(?i)mirror|(?<!wind)screen|holo|(^|_)hud(_|$)|monitor|rtt_")
 
 
-def _see_through_materials(glb: Path) -> set[str]:
-    """Names of the materials the game draws with its glass shader."""
+def _materials(glb: Path) -> list[dict]:
     try:
         with open(glb, "rb") as f:
             f.seek(12)
-            doc = json.loads(f.read(int.from_bytes(f.read(8)[:4], "little")))
+            return json.loads(f.read(int.from_bytes(f.read(8)[:4], "little"))).get("materials") or []
     except (OSError, ValueError):
-        return set()
-    out = set()
-    for m in doc.get("materials") or []:
-        shader = str(((m.get("extras") or {}).get("semantic") or {}).get("shader_family") or "")
-        if "glass" in shader.lower() or "KHR_materials_transmission" in (m.get("extensions") or {}):
-            out.add(m.get("name") or "")
-    return out
+        return []
+
+
+def _shader(m: dict) -> str:
+    return str(((m.get("extras") or {}).get("semantic") or {}).get("shader_family") or "").lower()
+
+
+def _see_through_materials(glb: Path) -> set[str]:
+    """Names of the materials the game draws with its glass shader."""
+    return {m.get("name") or "" for m in _materials(glb)
+            if "glass" in _shader(m) or "KHR_materials_transmission" in (m.get("extensions") or {})}
+
+
+def _effect_materials(glb: Path) -> set[str]:
+    """Names of the materials that are only an effect in the air: energy shields. The
+    Railen's air shield printed as solid walls around its cargo bay."""
+    return {m["name"] for m in _materials(glb) if m.get("name") and "vfx_transparent" in _shader(m)}
 
 
 def is_glass(mat_name: str, see_through=()) -> bool:

@@ -4,7 +4,7 @@ import re
 import numpy as np
 import trimesh
 import pytest
-from scsandbox import hoses, paintcut, printprep
+from scsandbox import hoses, models, paintcut, printprep
 
 
 def make_ship_glb(path):
@@ -521,6 +521,27 @@ def test_the_haze_around_a_thruster_does_not_print(tmp_path):
     glb = tmp_path / "bike.glb"
     sc.export(glb)
     assert [n for n, _ in printprep.load_parts(glb, [])] == ["hull"]
+
+
+def test_an_energy_shield_does_not_print(tmp_path):
+    """The Railen's air shield stood as solid walls around its cargo bay. Its material has
+    "glow" in the name, and solid glowing trim does print."""
+    sc = trimesh.Scene()
+    for name, size, mat in (("hull", (1, 1, 5), "ship_mtl_hull"), ("cargo", (3, 2, 3), "ship_mtl_Glow_Airshield_Alpha"),
+                            ("rim", (1, 1, 1), "ship_mtl_Glow_Trim")):
+        box = trimesh.creation.box(size)
+        box.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(box.vertices), 2)),
+                                                   material=trimesh.visual.material.PBRMaterial(name=mat))
+        sc.add_geometry(box, node_name=name, geom_name=name)
+    glb = tmp_path / "ship.glb"
+    sc.export(glb)
+
+    def shaders(doc) -> bool:
+        for m in doc["materials"]:
+            m["extras"] = {"semantic": {"shader_family": "VFX_Transparent" if "shield" in m["name"] else "Illum"}}
+        return True
+    models._edit_glb_json(glb, shaders)
+    assert sorted(n for n, _ in printprep.load_parts(glb, [])) == ["hull", "rim"]
 
 
 def test_peg_preview_is_under_the_model_in_its_own_coordinates(tmp_path):
