@@ -3212,7 +3212,9 @@ def _write_pieces(plan, pieces: list, stand: list[tuple], face_paint: dict, colo
             settings = bambu.project_settings(profiles, opts.printer, colors or ["#808080"], opts.nozzle_mm)
         if settings:
             sheets = [{"name": bambu.safe_plate_name(p["name"]), "tower": p["tower"] if tower else None,
-                       "items": [(q.name, m, q.paint, 1) for q, m in p["items"]]} for p in plates]
+                       # a short pin would get support around it, and marks where it has to fit
+                       "items": [(q.name, m, q.paint, 1, {"enable_support": 0} if q.kind == "pin" else {}) for q, m in p["items"]]}
+                      for p in plates]
             report["files"] = [str(bambu.write_project(out, sheets, settings, out.stem))]
             report["project"] = opts.printer
             return report

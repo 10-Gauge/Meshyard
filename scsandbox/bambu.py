@@ -215,9 +215,9 @@ def _center(settings: dict) -> tuple[float, float]:
 
 def write_project(out: Path, plates: list[dict], settings: dict, title: str = "model") -> Path:
     """Write a Bambu Studio project. plates: [{"name", "items": [(name, mesh, filament per
-    face or None, filament of unpainted faces)]}]. Meshes are placed around the middle of
-    their plate (x, y = 0) and stand on it (z = 0). A plate's "tower" is the middle of the
-    space kept free for its prime tower, in the same coordinates."""
+    face or None, filament of unpainted faces, print settings of its own if any)]}]. Meshes
+    are placed around the middle of their plate (x, y = 0) and stand on it (z = 0). A plate's
+    "tower" is the middle of the space kept free for its prime tower, in the same coordinates."""
     out = Path(out)
     settings = dict(settings)
     x0, y0, w, d = _bed(settings)
@@ -238,7 +238,7 @@ def write_project(out: Path, plates: list[dict], settings: dict, title: str = "m
         for i, plate in enumerate(plates):
             ox, oy = plate_origin(i, len(plates), (w, d))
             members = []
-            for name, mesh, paint, base in plate["items"]:
+            for name, mesh, paint, base, *own in plate["items"]:
                 k += 1
                 mesh_id, obj_id = 2 * k - 1, 2 * k
                 path = f"3D/Objects/object_{k}.model"
@@ -258,6 +258,7 @@ def write_project(out: Path, plates: list[dict], settings: dict, title: str = "m
                 q = quoteattr(name)
                 config.append(f'  <object id="{obj_id}">\n    <metadata key="name" value={q}/>\n'
                               f'    <metadata key="extruder" value="{max(1, int(base))}"/>\n'
+                              + "".join(f'    <metadata key="{key}" value="{value}"/>\n' for key, value in (own[0] if own else {}).items()) +
                               f'    <part id="{mesh_id}" subtype="normal_part">\n      <metadata key="name" value={q}/>\n'
                               '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
                               '    </part>\n  </object>\n')
