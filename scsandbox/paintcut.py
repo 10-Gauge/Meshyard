@@ -98,6 +98,10 @@ BUSY = 0.7
 BUSY_GROUND = 3.0
 # The corners of patches that those steps round off are given back this far (mm).
 CORNER_MM = 0.3
+# A small panel that takes a color from beside it gets one all over, unless the line around it
+# would be more than this many times as long as the one through it. A line down the middle is
+# fine where all of it is this close (mm) to the panel's edge.
+THROUGH, NARROW_MM = 2.0, 0.6
 # A paint line turns a corner where smoothing it moves it by more than the first of these (as a
 # share of the length it is smoothed over); by the second it is a sharp one.
 TURNS = 0.08, 0.2
@@ -1310,6 +1314,57 @@ def _straighten(V, N, edges, fe, lab, crossing, t, length, anchored=None):
     split = sa * sb < 0          # NaN (an end the smoothing didn't reach) compares False
     t = np.where(split, sa / np.where(split, sa - sb, 1.0), old_t[crossing])
     return lab, crossing, t
+
+
+def whole_panels(mesh: trimesh.Trimesh, color: np.ndarray, small: np.ndarray, deep: np.ndarray) -> np.ndarray:
+    """The color of each face, for panels that have to take one from beside them. small: their
+    faces, color: what every face has, theirs being the nearest color around, deep: how far each
+    of theirs is from the panel's edge (mm). Between two colors that puts a ragged line down the
+    middle of a panel, like on the tan stripes along the Gladius's wings. It goes to the panel's
+    edge, so that the panel is all in one color, unless that edge is THROUGH times as long: a
+    stripe that runs across two colors changes with them. A thin line between two colors stays
+    split along its middle, or it would jump from one side to the other."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+    color, at, count = color.copy(), np.cumsum(small) - 1, int(small.sum())
+    some = small[mesh.face_adjacency].any(axis=1)
+    pair, ends = mesh.face_adjacency[some], mesh.vertices[mesh.face_adjacency_edges[some]]
+    length = np.linalg.norm(ends[:, 0] - ends[:, 1], axis=1)
+    pair = np.where(small[pair[:, :1]], pair, pair[:, ::-1])        # (the panel's own face first)
+    inside = small[pair[:, 1]]
+    a, b, k = pair[:, 0], pair[:, 1], int(color.max()) + 1
+    for _ in range(4):
+        same = inside & (color[a] == color[b])
+        links = csr_matrix((np.ones(same.sum(), bool), (at[a[same]], at[b[same]])), shape=(count, count))
+        n, piece = connected_components(links, directed=False)
+        mine = np.empty(n, np.int64)
+        mine[piece] = color[small]
+        edge = np.zeros((n, k))
+        np.add.at(edge, (piece[at[a[~inside]]], color[b[~inside]]), length[~inside])
+        cut = inside & ~same
+        p, q = at[a[cut]], at[b[cut]]
+        low, high = np.sort([piece[p], piece[q]], axis=0).astype(np.int64)
+        lines, line = np.unique(low * n + high, return_inverse=True)
+        depth = np.zeros(len(lines))
+        np.maximum.at(depth, line, np.minimum(deep[p], deep[q]))
+        counts = np.bincount(line, length[cut], len(lines)) * np.where(depth > NARROW_MM, THROUGH, 1 / THROUGH)
+        p, q = np.r_[lines // n, lines % n], np.r_[lines % n, lines // n]
+        through = csr_matrix((np.tile(counts, 2), (p, q)), shape=(n, n))
+        moved, rows = False, np.arange(n)
+        while True:
+            fits = edge + through @ (mine[:, None] == np.arange(k)).astype(float)
+            best = fits.argmax(axis=1)
+            gain = fits[rows, best] - fits[rows, mine]
+            go = gain > 1e-6
+            # (of two that touch, the one that gains more: the other looks again after it)
+            go[p[(gain[p] < gain[q]) | ((gain[p] == gain[q]) & (p > q))]] = False
+            if not go.any():
+                break
+            mine[go], moved = best[go], True
+        if not moved:
+            break
+        color[small] = mine[piece]
+    return color
 
 
 def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LINE_EDGE_MM,

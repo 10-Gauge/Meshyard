@@ -732,8 +732,9 @@ class SurfacePaint:
             centers, lab, slot = self._unmixed(centers, lab, hull if glass else weight, slot)
             if len(centers) == k:
                 break           # (else there is a filament to spare again)
-        k = len(centers)
-        centers, lab, slot = self._colors_first(centers, lab, hull, slot if glass else None)
+        if glass:
+            centers, lab = self._with_glass(centers, lab, weight, around, slot)
+        centers, lab, slot = self._colors_first(centers, lab, hull, slot if glass else None, colors)
         k = len(centers)
         centers, self.odd = self._untinted(centers, lab, hull)
         order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
@@ -867,21 +868,44 @@ class SurfacePaint:
         to = d.argmin(axis=1)
         return centers[rest], to[lab], None if glass_slot is None else int(to[glass_slot])
 
-    def _colors_first(self, centers, lab, weight, glass_slot):
-        """A color that no filament comes near takes the one of a mere shade, if that is close
-        to another one (SHADES_DE) or there is little of it (HULL_SHARE), and less is lost by
-        it: the Colossus bomb has red ribs and two dark grays, and at four colors the ribs came
-        out black. Returns (centers, labels, glass slot)."""
+    def _with_glass(self, centers, lab, weight, around, glass_slot: int):
+        """Colors that no filament comes near share the one of the windows, if that is about
+        theirs and the windows don't lie among them: at four colors the tan panels of a Gladius
+        had none, though its amber windows did. Returns (centers, labels)."""
+        near = _apart(_lab(self.colors), _lab(centers[glass_slot])) < GLASS_ALIKE_DE
+        some = self._other_colors(centers, lab, np.where(self.glass, 0.0, weight), all_of_it=True) & near
+        if not some.any() or around[some].sum() >= GLASS_AROUND_SHARE * around.sum():
+            return centers, lab
+        centers, own = centers.copy(), weight[lab == glass_slot].sum()
+        centers[glass_slot] = (centers[glass_slot] * own + weight[some] @ self.colors[some]) / (own + weight[some].sum())
+        return centers, np.where(some, glass_slot, lab)
+
+    def _colors_first(self, centers, lab, weight, glass_slot, colors: int):
+        """A color that no filament comes near gets a free one, or takes the one of a mere shade,
+        if that is close to another one (SHADES_DE) or there is little of it (HULL_SHARE), and
+        less is lost by it: the Colossus bomb has red ribs and two dark grays, and at four colors
+        the ribs came out black. Returns (centers, labels, glass slot)."""
         L, total = _lab(self.colors), weight.sum()
-        for _ in range(len(centers)):
+        for _ in range(max(colors, len(centers))):
             some = np.nonzero(self._other_colors(centers, lab, weight, all_of_it=True))[0]
             if not len(some):
                 break
             F, w = _lab(centers), np.bincount(lab, weights=weight, minlength=len(centers))
             alike = np.linalg.norm(L[some, None] - L[None, some], axis=2) < OTHER_DE
-            # (one sees a wrong color sooner than a wrong shade)
-            worth = (alike @ weight[some]) * (2 * _apart(L[some], F[lab[some]])) ** 2
+            # (one sees a wrong color sooner than a wrong shade, even where little of it blends in)
+            size = alike @ weight[some]
+            worth = size * (np.where(size < HULL_SHARE * total, 1.5, 2) * _apart(L[some], F[lab[some]])) ** 2
+            free = len(centers) < colors
+            if free:
+                worth[size < BLENDED_MIN_MM2] = 0.0
+                if not worth.any():
+                    break
             kin = some[alike[np.argmax(worth)]]
+            if free:
+                centers = np.vstack([centers, np.average(self.colors[kin], axis=0, weights=weight[kin])])
+                lab = lab.copy()
+                lab[kin] = len(centers) - 1
+                continue
             gap = _apart(F[:, None], F[None])
             shade = (np.hypot(*(F[:, None] - F[None])[..., 1:].T) < TINT_DE) & (w[:, None] <= w[None]) & (w[:, None] > 0)
             shade &= (gap < SHADES_DE) | (w[:, None] < HULL_SHARE * total)
@@ -1003,12 +1027,16 @@ class SurfacePaint:
     def _untinted(self, centers, lab, weight):
         """(the filament colors without the tint of small parts in quite another color, which
         source colors those are)."""
-        centers, odd = centers.copy(), self._other_colors(centers, lab, weight)
+        L, centers, odd = _lab(self.colors), centers.copy(), self._other_colors(centers, lab, weight)
         for f in np.unique(lab[odd]):
-            w = np.where((lab == f) & ~odd, weight, 0.0)
-            if w.sum() > 0:
-                centers[f] = np.average(self.colors, axis=0, weights=w)
-        return centers, odd
+            ids = np.nonzero((lab == f) & (weight > 0))[0]
+            alike = np.hypot(*(L[ids, None] - L[None, ids])[..., 1:].T) < OTHER_DE
+            most = alike[np.argmax(alike @ weight[ids])]
+            # (tinted enough, it is none of its colors: the blue stripes of a white 315p, with
+            # some brown in the same filament, all blended in and left it without any use)
+            keep = ids[~odd[ids]] if weight[ids[~odd[ids]]].sum() >= weight[ids[most]].sum() / 2 else ids[most]
+            centers[f] = np.average(self.colors[keep], axis=0, weights=weight[keep])
+        return centers, self._other_colors(centers, lab, weight)
 
     def _other_colors(self, centers, lab, weight, all_of_it: bool = False) -> np.ndarray:
         """Which source colors print as quite another color, for want of a filament. What there
@@ -1030,25 +1058,31 @@ class SurfacePaint:
         quite another color take the color around them: the Gladius has a red hose on its green
         side, and with four filaments it was tan. seen: the sample each face of the mesh shows."""
         from scipy.spatial import cKDTree
-        rest = np.flatnonzero(~self.odd[self.color_of[seen]])
-        if len(rest) in (0, len(seen)):
+        from .paintcut import whole_panels
+        small = self.odd[self.color_of[seen]]
+        if small.all() or not small.any():
             return self
-        view = copy.copy(self)
-        view.around = cKDTree(mesh.triangles_center[rest]), np.asarray(mesh.face_normals)[rest], seen[rest]
+        P, N, view = mesh.triangles_center, np.asarray(mesh.face_normals), copy.copy(self)
+        rest, seen = np.flatnonzero(~small), seen.copy()
+        hull = cKDTree(P[rest]), N[rest], seen[rest]
+        seen[small], deep = _facing_alike(*hull, P[small], N[small])
+        nearest = self.look(seen)
+        whole = whole_panels(mesh, nearest, small, deep)
+        for color in np.unique(whole[whole != nearest]):
+            there, moved = rest[nearest[rest] == color], np.flatnonzero((whole == color) & (nearest != color))
+            seen[moved] = seen[there[cKDTree(P[there]).query(P[moved])[1]]]
+        reach = BLEND_REACH * np.sqrt(np.median(mesh.area_faces[small]))
+        view.around = hull, (cKDTree(P[small]), N[small], seen[small], reach)
         return view
 
     def _beside(self, points, normals) -> np.ndarray:
-        """The sample that shows nearest to each point on the print, small parts of quite
-        another color aside. What faces the other way (the far side of a wing) doesn't count."""
-        tree, facing, sample = self.around
-        out, rows = np.zeros(len(points), np.int64), np.arange(len(points))
-        for k in (8, 64, 512):
-            i = tree.query(points[rows], k=min(k, tree.n))[1].reshape(len(rows), -1)
-            ok = np.einsum("ij,ikj->ik", normals[rows], facing[i]) > -0.2
-            out[rows] = sample[i[np.arange(len(rows)), ok.argmax(axis=1)]]
-            rows = rows[~ok.any(axis=1)]
-            if not len(rows):
-                break
+        """What each point on the print shows instead of a small part in quite another color:
+        what that part of it takes, or the nearest there is."""
+        hull, panels = self.around
+        out, _ = _facing_alike(*panels[:3], points, normals, panels[3])
+        rows = np.flatnonzero(out < 0)
+        if len(rows):
+            out[rows], _ = _facing_alike(*hull, points[rows], normals[rows])
         return out
 
     def filament(self, points: np.ndarray, normals: np.ndarray) -> np.ndarray:
@@ -1168,6 +1202,7 @@ TINT_DE = 10.0           # a color in a filament this far off in hue or depth (a
 SHADE_L = 25.0           # ...to one of its own kind that isn't lighter or darker than it by more than this
 OTHER_DE = 20.0          # this far off it is another color, not another shade: small parts blend in instead
 BLENDED_MIN_MM2 = 2.0    # ...and with this much of it all together that is worth telling
+BLEND_REACH = 4.0        # ...as far as this many times the size of a triangle around them
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up
 GLASS_WORTH = 0.04       # glass covering less than this much of a hull color never costs the hull that color
@@ -1209,6 +1244,23 @@ def _merge_close_colors(centers: np.ndarray, lab: np.ndarray, weight: np.ndarray
             break
         centers, lab, k = _join(centers, lab, weight, i, j)
     return centers, lab, k
+
+
+def _facing_alike(tree, facing, sample, points, normals, reach: float = np.inf):
+    """(the sample nearest to each point, how far it is; -1 and inf where none is within reach).
+    What faces the other way, like the far side of a wing, only counts when there is nothing else."""
+    out, far, rows = np.full(len(points), -1, np.int64), np.full(len(points), np.inf), np.arange(len(points))
+    for k in (8, 64, 512):
+        dist, i = (x.reshape(len(rows), -1) for x in tree.query(points[rows], k=min(k, tree.n), distance_upper_bound=reach))
+        there = np.isfinite(dist)
+        i = np.where(there, i, 0)
+        ok = there & (np.einsum("ij,ikj->ik", normals[rows], facing[i]) > -0.2)
+        found, pick = ok.any(axis=1) | (there[:, 0] if reach == np.inf else False), (np.arange(len(rows)), ok.argmax(axis=1))
+        out[rows[found]], far[rows[found]] = sample[i[pick]][found], dist[pick][found]
+        rows = rows[~ok.any(axis=1)]
+        if not len(rows):
+            break
+    return out, far
 
 
 def _join(centers, lab, weight, i: int, j: int):

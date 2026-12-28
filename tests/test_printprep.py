@@ -1874,6 +1874,103 @@ def test_a_small_part_without_a_filament_takes_the_color_around_it():
         assert told["blended"] == (["Orange #E6781E"] if colors == 2 else [])
 
 
+def test_a_little_brown_does_not_take_the_filament_of_light_gray():
+    """The red 300i at four colors, one of them for the windows: some brown had a filament, while
+    its light gray missiles were printed in one dark gray with everything black."""
+    red, brown = (148, 34, 22), [(98, 86, 66), (126, 95, 64), (105, 104, 98)]
+    black, gray = [(13, 13, 13), (22, 22, 22), (2, 2, 2)], [(182, 169, 149), (200, 200, 200), (175, 175, 175), (225, 225, 225)]
+    shares = {red: 76.31, **dict(zip(black, (9.83, 2.29, 0.72))), **dict(zip(gray, (1.45, 0.78, 0.4, 0.24))),
+              **dict(zip(brown, (0.77, 0.26, 0.08))), (66, 56, 56): 1.36, (61, 61, 61): 0.72}
+    paint, slot = _palette(shares, 3)
+    assert len({slot[c] for c in black}) == len({slot[c] for c in gray}) == 1
+    assert len({slot[red], slot[black[0]], slot[gray[0]]}) == 3
+    # the brown is one of the small parts that blend in, until there are more filaments
+    assert paint.hexes[slot[red]] == "#942216" and sorted(paint.colors[paint.odd].tolist()) == sorted(map(list, brown))
+    # but the dark red stripes of the black 315p, four times as much, are worth one
+    stripes, grays = (64, 13, 13), {(182, 169, 149): 2.12, (66, 56, 56): 1.37, (200, 200, 200): 0.89, (98, 86, 66): 0.79,
+                                    (61, 61, 61): 0.66, (138, 140, 142): 0.55, (126, 95, 64): 0.29, (110, 110, 110): 0.24}
+    paint, slot = _palette({(13, 13, 13): 80.53, (22, 22, 22): 2.3, (34, 34, 34): 2.19, stripes: 4.02, **grays}, 3)
+    assert paint.hexes[slot[stripes]] == "#400D0D"
+
+
+def test_a_filament_shows_the_color_it_has_most_of():
+    """The white and blue 315p: some brown shared a filament with the blue of its stripes. The mix
+    was so far off that all of them blended in, and no part of the print was blue."""
+    blue, brown = (38, 34, 158), [(98, 86, 66), (126, 95, 64), (92, 92, 92)]
+    shares = {(250, 250, 250): 64.15, (13, 13, 13): 9.93, (22, 22, 22): 2.3, (174, 174, 174): 6.45, (138, 140, 142): 2.74,
+              (182, 169, 149): 2.12, (200, 200, 200): 0.89, (66, 56, 56): 1.37, (61, 61, 61): 0.66, blue: 4.02,
+              **dict(zip(brown, (0.79, 0.29, 0.18)))}
+    for colors in (4, 5, 6):
+        paint, slot = _palette(shares, colors)
+        assert paint.hexes[slot[blue]] == "#26229E" and not paint.odd[list(shares).index(blue)]
+
+
+def test_a_free_filament_goes_to_a_small_part_in_another_color():
+    """The Hawk's grays are so much alike that four filaments do. With five picked, the little dark
+    red it has gets the last one."""
+    red, wine = (121, 13, 13), (93, 34, 22)
+    shares = {(98, 98, 97): 507, (38, 38, 39): 450, (143, 146, 143): 35, red: 8, wine: 2.7}
+    paint, slot = _palette(shares, 4)
+    assert len(paint.hexes) == 4 and paint.colors[paint.odd].tolist() in ([], [list(wine)])
+    paint, slot = _palette(shares, 5)
+    assert len(paint.hexes) == 5 and paint.hexes[slot[wine]] == "#5D2216" and not paint.odd.any()
+
+
+def test_a_small_color_shares_the_filament_of_the_windows():
+    """The Gladius has amber windows, and its tan stripes came out green for want of a filament."""
+    tan, glass = (163, 135, 83), (136, 113, 77)
+    shares = {(109, 118, 98): 524, (61, 66, 56): 275, (110, 110, 110): 42, (160, 160, 160): 60, (248, 248, 248): 15, tan: 27, glass: 9}
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors, paint.pattern_colors, area = np.array(list(shares), float), [], np.array(list(shares.values()), float)
+    paint.glass = np.arange(len(shares)) == len(shares) - 1
+    for beside_it in (False, True):         # (next to the windows it would hide them)
+        around = np.array([2, 60, 0, 3, 0, 40 if beside_it else 0, 0], float)
+        paint._around_glass = lambda *a: around
+        paint.choose_filaments(np.arange(len(shares)), area, 4, np.zeros((len(shares), 3)))
+        slot = dict(zip(shares, paint.slot))
+        assert len(paint.hexes) == 4 and (slot[tan] == slot[glass]) is not beside_it
+        assert paint.colors[paint.odd].tolist() == ([list(tan)] if beside_it else [])
+
+
+@pytest.mark.parametrize("along", (True, False))
+def test_a_small_panel_blends_in_as_one_piece(along):
+    """The tan panels on the Gladius's wings lie between dark and light green. By the nearest color
+    a ragged line ran down their middle."""
+    def box(extents, at, rgb):
+        m = trimesh.creation.box(extents)
+        m.apply_translation(at)
+        m.metadata["rgb"] = rgb
+        return m
+    dark, light, orange = (40, 60, 40), (200, 210, 200), (230, 120, 30)
+    parts = [("left", box([40, 10, 1], [0, -5, 0], dark)), ("right", box([40, 10, 1], [0, 5, 0], light)),
+             ("stripe", box([30, 2, 0.4] if along else [2, 16, 0.4], [0, 0, 0.4], orange))]
+    v, f = trimesh.remesh.subdivide_to_size(*_box_arrays([40.3, 20.3, 1.4]), max_edge=0.8)
+    (m,), (faces,), hexes = printprep.paint_meshes([(trimesh.Trimesh(v, f), None)], parts, 2, log=lambda *_: None, detail_mm=1.0)
+    assert sorted(hexes) == ["#283C28", "#C8D2C8"]
+    x, y, _ = m.triangles_center.T
+    top = m.face_normals[:, 2] > 0.9
+    if along:       # all of it goes to one side, and the line is the edge of the stripe
+        assert len(set(faces[top & (abs(y) < 0.8) & (abs(x) < 14)])) == 1
+        assert len(set(faces[top & (y > 1.2)])) == len(set(faces[top & (y < -1.2)])) == 1
+    else:           # it runs across both, and changes where they do
+        for side in (y > 0.4, y < -0.4):
+            assert len(set(faces[top & side])) == 1
+    assert faces[top & (y > 5)][0] != faces[top & (y < -5)][0]
+
+
+@pytest.mark.parametrize("width", (3.0, 1.0))
+def test_a_thin_line_that_blends_in_goes_half_to_either_side(width):
+    """The orange edge of the red panels on the Alpha Wolf's wings. All of it in one color, the red
+    jumped from one side of that line to the other halfway along."""
+    square = [[-15, -6, 0], [15, -6, 0], [15, 6, 0], [-15, 6, 0]], [[0, 1, 2], [0, 2, 3]]
+    mesh = trimesh.Trimesh(*trimesh.remesh.subdivide_to_size(*map(np.array, square), max_edge=0.4), process=True)
+    y = mesh.triangles_center[:, 1]
+    small, nearest = abs(y) < width / 2, (y > 0).astype(int)
+    color = paintcut.whole_panels(mesh, nearest, small, width / 2 - abs(y[small]))
+    assert np.array_equal(color[~small], nearest[~small])
+    assert len(set(color[small])) == 1 if width > 2 else np.array_equal(color, nearest)
+
+
 def test_a_slot_between_plates_is_as_wide_as_on_the_model():
     """The print's skin lies a bit outside of the model. By the surface nearest to it the plates
     beside a slot got wider, and the slots in the Alpha Wolf's tail too narrow to print."""
