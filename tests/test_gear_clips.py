@@ -284,6 +284,33 @@ def test_a_vtol_clip_under_a_weapon_name_stays_out_of_the_weapons_pose(tmp_path,
     assert set(out["objects"]) == {"wing_gun"}
 
 
+def _bay(left_name="nacelles_retract", left=(0, 2.0)):
+    hull = Obj("body", 0, 5)
+    mounts = [Obj(f"Bomb_Bay_Doors_Attach_{side}", 0, 0, hull, "EMPTY") for side in ("Left", "Right")]
+    doors = [Obj("Bomb_Bay_Cap_Geo2", 0, 1, mounts[0]), Obj("Bomb_Bay_Cap_Geo", 0, 1, mounts[1])]
+    clips = {"Bomb_Bay_Right_Deploy": ({}, {"Bomb_Bay_Cap_Geo": 2.0}),
+             left_name: tuple({"Bomb_Bay_Cap_Geo2": z} if z else {} for z in left)}
+    listed = [{"name": n, "fragments": [{"fragment": "BombDoor", "frag_tags": ["Deploy"]}]} for n in clips]
+    return [hull, *mounts, *doors, Obj("wing", 0, 1, hull)], clips, listed
+
+
+def test_both_bomb_doors_open_when_one_has_another_clips_name(tmp_path, monkeypatch):
+    # the A2 Hercules: its left door's clip is called "nacelles_retract" in the export
+    objects, clips, listed = _bay()
+    out = run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)
+    assert {n: o["posed"][2][3] for n, o in out["objects"].items()} == {"Bomb_Bay_Cap_Geo": 2.0, "Bomb_Bay_Cap_Geo2": 2.0}
+    assert "Bomb_Bay_Cap_Geo2" not in run(tmp_path, monkeypatch, "weapons_in", objects, clips, listed)["objects"]
+
+
+def test_only_a_clip_that_matches_the_other_bomb_door_is_borrowed(tmp_path, monkeypatch):
+    # one that takes the door somewhere else, or moves other parts with it, is left alone
+    objects, clips, listed = _bay(left=(0, 0.4))
+    assert set(run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)["objects"]) == {"Bomb_Bay_Cap_Geo"}
+    objects, clips, listed = _bay()
+    clips["nacelles_retract"][1]["wing"] = 3.0
+    assert set(run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)["objects"]) == {"Bomb_Bay_Cap_Geo"}
+
+
 def test_a_door_opens_even_if_its_hinge_doesnt_shut_fully(tmp_path, monkeypatch):
     # the Centaurus's front right gear door
     panel = Obj("geo_landing_gear_door_front_right", -5, 2)

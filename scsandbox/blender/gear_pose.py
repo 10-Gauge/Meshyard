@@ -94,6 +94,9 @@ def quarter_turn(m, pivot, axis, turn):
     return [[sum(spin[r][k] * m[k][c] for k in range(3)) + (pivot[r] if c == 3 else 0.0) for c in range(4)]
             for r in range(3)] + [[0.0, 0.0, 0.0, 1.0]]
 
+# a door of a bay that weapons drop from: "Bomb_Bay_Doors_Attach_Left" (Starlifter)
+BAY_DOOR = re.compile(r"(?i)(bomb|missile|torpedo|weapon)s?_?bays?_(?:\w+_)?doors?(?![a-z])")
+
 # the ship's own mount for a leg, not a part of it
 GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
@@ -725,6 +728,49 @@ try:
                 o.location, o.rotation_mode, o.rotation_quaternion = was
         return moved_now()
 
+    def other_bay_doors(opened):
+        """Clips that open a weapon bay's other door under a name that has nothing to do with
+        it: the Starlifter's right bomb bay door opens in "Bomb_Bay_Right_Deploy", its left one
+        in "nacelles_retract" (StarBreaker 0.3.2 mixes up clip names). Such a clip moves
+        nothing but bay doors that no weapon clip moves, as far as the door it matches."""
+        doors = set()
+        for o in objs:
+            chain = o if o.type == "MESH" else None
+            while chain is not None and not BAY_DOOR.search(chain.name):
+                chain = chain.parent
+            if chain is not None:
+                doors.add(o.name)
+
+        def slid(n, mode):
+            """{mesh: how far this end of the clip takes it}, and every part it moves"""
+            reset()
+            try:
+                parts = play(n, mode)
+                return {k: max(abs(v) for c in bpy.data.objects[k].bound_box for v in
+                               bpy.data.objects[k].matrix_world @ Vector(c) - bind[k] @ Vector(c))
+                        for k in parts if bpy.data.objects[k].type == "MESH"}, parts
+            except Exception:
+                return {}, set()
+            finally:
+                reset()
+
+        moved = set().union(*(parts for _, _, parts in opened)) if opened else set()
+        far = [max(m.values()) for m, _ in (slid(n, mode) for n, mode, parts in opened if parts & doors)
+               if m and set(m) <= doors]
+        out = []
+        if not any(f > 0.05 for f in far) or doors <= moved:
+            return out
+        for n in names:
+            if is_gear_clip(n) or any(n == c[0] for c in opened):
+                continue
+            for mode in ("snap_last", "snap_first"):
+                m, parts = slid(n, mode)
+                if m and set(m) <= doors and not parts & moved and any(abs(max(m.values()) - f) < 0.1 * f for f in far if f > 0.05):
+                    out.append((n, mode, parts))
+                    moved |= parts
+                    break
+        return out
+
     # Clips overlap (a retract, and extend fragments that also carry the doors), and
     # applying one after another lets a later clip undo an earlier one. Try each alone,
     # keep the one that moves the most parts, then add any that move other parts.
@@ -753,6 +799,8 @@ try:
                     pass
                 po._restore_bind_pose(root)
         tried = [t for t in tried if not any(v and len(v & shown(t[2])) > 0.9 * len(v | shown(t[2])) for v in vtol)]
+        if kind == "weapons_out":
+            tried += other_bay_doors(tried)
     taken = set()
     for n, mode, parts in sorted(tried, key=lambda t: -len(t[2])):
         if parts and not (parts & taken):
