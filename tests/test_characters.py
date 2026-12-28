@@ -235,11 +235,49 @@ def test_default_brows_move_with_the_shape_of_the_head():
 
 def test_both_eyes_follow_a_skeleton_export_with_one_set_of_points():
     import numpy as np
+    import trimesh
     v = np.random.default_rng(0).random((10, 3))
-    assert characters._copies(v, 10) == 1
-    assert characters._copies(np.vstack([v, v]), 10) == 2
-    assert characters._copies(np.vstack([v, v + 1]), 10) == 0
-    assert characters._copies(v[:9], 10) == 0
+
+    def mesh(points, used=None):
+        m = trimesh.Trimesh(points, np.zeros((0, 3), int), process=False)
+        if used is not None:        # only some of the file's points are left
+            m.metadata["points"] = np.array(used), len(points)
+            m.vertices = points[used]
+        return m
+    assert characters._rows(mesh(v), 10).tolist() == list(range(10))
+    assert characters._rows(mesh(np.vstack([v, v])), 10).tolist() == [*range(10)] * 2
+    assert characters._rows(mesh(np.vstack([v, v]), [2, 5, 12]), 10).tolist() == [2, 5, 2]
+    assert characters._rows(mesh(np.vstack([v, v + 1])), 10) is None
+    assert characters._rows(mesh(v[:9]), 10) is None
+
+
+def test_a_worn_mesh_loads_without_its_spare_points(tmp_path):
+    import numpy as np
+    import trimesh
+    box = trimesh.creation.box()
+    points = np.vstack([np.full((3, 3), 9.0), box.vertices])
+    trimesh.Trimesh(points, box.faces + 3, process=False).export(str(tmp_path / "a.glb"))
+    m = characters._load_skin(tmp_path / "a.glb")
+    used, total = m.metadata["points"]
+    assert total == 11 and used.tolist() == list(range(3, 11)) and np.allclose(m.vertices, box.vertices)
+
+
+def test_what_an_item_needs_is_worked_out_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(characters.models, "models_dir", lambda install: tmp_path)
+    (tmp_path / "skins").mkdir()
+    made = []
+
+    def make():
+        made.append(1)
+        return [len(made)]
+    assert characters._keep(None, "item", ("a", 1), make) == [1]
+    assert characters._keep(None, "item", ("a", 1), make) == [1]
+    assert characters._keep(None, "item", ("a", 2), make) == [2]                    # another export
+    assert characters._keep(None, "item", ("b", 1), make, lambda made: False) == [3]
+    assert characters._keep(None, "item", ("b", 1), make) == [4]                    # not whole: tried again
+    for f in (tmp_path / "skins").glob("item_*.pkl"):
+        f.write_bytes(b"cut off")
+    assert characters._keep(None, "item", ("a", 1), make) == [5]
 
 
 def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
@@ -296,6 +334,15 @@ def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
     n = parts["body"].vertex_normals                        # smooth, not one per triangle
     v = parts["body"].vertices
     assert (np.abs((n * v / np.linalg.norm(v, axis=1, keepdims=True)).sum(axis=1)) > .99).all()
+    first = out.read_bytes()
+    assert list((tmp_path / "skins").glob("item_*.pkl")) and list((tmp_path / "skins").glob("head_*.pkl"))
+    out.unlink()
+    monkeypatch.setattr(characters, "_last_dressed", None)
+    monkeypatch.setattr(characters, "export_worn", lambda *_: tmp_path / "worn.glb")
+    monkeypatch.setattr(characters, "_skin_parts", lambda *_: pytest.fail("worked out again"))
+    monkeypatch.setattr(characters, "match_worn", lambda *_: pytest.fail("worked out again"))
+    out, _ = characters.build(None, {}, None, "male", {"arms": 7}, None, log=lambda *_: None)
+    assert out.read_bytes() == first
 
 
 def test_lashes_are_drawn_but_not_printed(monkeypatch, tmp_path):

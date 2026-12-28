@@ -201,8 +201,8 @@ class Looks:
         self.images[key] = (buf.getvalue(), "image/png" if alpha is not None else "image/jpeg")
         return key
 
-    def keep(self, part) -> None:
-        """Hold on to the decals of a worn part, whose image has notes for the print."""
+    def ready(self, part) -> None:
+        """Take the images off a worn part, noting in its metadata what keep() needs."""
         from .paints import PATTERN_TONE
         mat = getattr(part.visual, "material", None)
         image = getattr(mat, "baseColorTexture", None)
@@ -211,11 +211,21 @@ class Looks:
             return
         color = part.metadata.get("tone") or [float(v) for v in note[PATTERN_TONE].split()] or None
         shine = getattr(mat, "metallicRoughnessTexture", None)
+        part.metadata["look"] = self._once(image, note), color, None if shine is None else self._once(shine, {})
         mat = mat.copy()
-        mat.name = self.add(mat.name or "worn", self._once(image, note), color)
-        if shine is not None:
-            self.by_name[mat.name]["shine"] = self._once(shine, {})
         mat.baseColorTexture = mat.metallicRoughnessTexture = None
+        part.visual.material = mat
+
+    def keep(self, part) -> None:
+        """Hold on to the decals of a worn part that is ready()."""
+        look = part.metadata.pop("look", None)
+        if look is None:
+            return
+        image, color, shine = look
+        mat = part.visual.material.copy()
+        mat.name = self.add(mat.name or "worn", image, color)
+        if shine is not None:
+            self.by_name[mat.name]["shine"] = shine
         part.visual.material = mat
 
     def _once(self, image, note: dict) -> str:

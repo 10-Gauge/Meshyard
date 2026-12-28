@@ -132,6 +132,17 @@ def export_skin(install: Install, settings: dict, skin: str, log=print) -> Path:
     return out
 
 
+def _load_skin(glb: Path):
+    """A worn mesh with only the points its triangles use: the exports list every point once
+    for each part, 360,000 for the 11,000 of a body. metadata["points"]: (which of the file's
+    points these are, how many it has)."""
+    m = trimesh.load(str(glb), force="mesh")
+    total, used = len(m.vertices), np.flatnonzero(m.referenced_vertices)
+    m.remove_unreferenced_vertices()
+    m.metadata["points"] = used, total
+    return m
+
+
 def export_rig(install: Install, settings: dict, skin: str, log=print):
     """Skeleton + skin weights for a worn mesh (cgf-converter's export), or None."""
     from . import rig
@@ -278,14 +289,14 @@ def stance_clips(install: Install, settings: dict, body: str, log=print):
             log(f"  game stances unavailable, using built-in ones: {str(e)[-200:]}")
             return None
     try:
-        clips = rig.Clips(out)
+        clips = _keep(install, "stances", (out.name, out.stat().st_size), lambda: rig.Stances(rig.Clips(out)))
         return clips if clips.by_name else None
     except Exception as e:
         log(f"  game stances unreadable, using built-in ones: {e}")
         return None
 
 
-def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, rest_body=None):
+def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, rest_body=None, items=None):
     """Pose the assembled pieces (in place) and return the placed weapon mesh or None."""
     from scipy.spatial import cKDTree
 
@@ -328,9 +339,9 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
     body_tree, rigged = None, []
     for label, skin, m in meshes:
         r = body_rig if label == "body" else export_rig(install, settings, skin, log)
-        copies = _copies(m.vertices, r.count) if r is not None else 0
-        if copies:
-            rigged.append((np.array(m.vertices), np.tile(r.J, (copies, 1)), np.tile(r.W, (copies, 1)), r))
+        rows = _rows(m, r.count) if r is not None else None
+        if rows is not None:
+            rigged.append((np.array(m.vertices), r.J[rows], r.W[rows], r))
         else:  # weights from the nearest point of the body
             if body_tree is None:
                 body_tree = cKDTree(rest_body)
@@ -355,6 +366,10 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
             points = posed(D)
     for (_, _, m), v in zip(meshes, points):
         m.vertices = v
+    if pose.endswith("_kneel") and items:
+        undercloth.hang(meshes, items, {l for l in items if l.split("_")[0] in SOFT}, [v for v, _, _, _ in rigged],
+                        [lambda at, J=J, W=W, r=r: rig.turns(J[at], W[at], r.names, D if r is body_rig else
+                                                             rig.expand(D, r, body_rig.parent)) for _, J, W, r in rigged])
     if weapon is None:
         return None
     w = weapon.mesh.copy()
@@ -420,14 +435,19 @@ def _stacked(meshes, label: str) -> tuple[np.ndarray, np.ndarray]:
     return np.vstack(vs), np.vstack(fs)
 
 
-def _copies(vertices, count: int) -> int:
-    """How many times a mesh repeats the skeleton export's points: once, or once for each of
-    its parts (the two eyes), or 0 when they are not the same points."""
-    k = len(vertices) // count if count else 0
-    if not k or k * count != len(vertices):
-        return 0
-    v = np.asarray(vertices).reshape(k, count, 3)
-    return k if k == 1 or np.allclose(v, v[:1], atol=1e-5) else 0
+def _rows(m, count: int) -> np.ndarray | None:
+    """Which of the skeleton export's points each point of a mesh is, or None when they are
+    not the same points. The mesh's file has them once, or once for each part (the eyes)."""
+    used, total = m.metadata.get("points") or (np.arange(len(m.vertices)), len(m.vertices))
+    if not count or not total or total % count or len(used) != len(m.vertices):
+        return None
+    rows = used % count
+    if total > count:
+        v, first = np.asarray(m.vertices), np.unique(rows, return_index=True)
+        same = first[1][np.searchsorted(first[0], rows)]
+        if not np.allclose(v, v[same], atol=1e-5):
+            return None
+    return rows
 
 
 def _rest_on_back(w, body_v, overlap=0.004):
@@ -497,7 +517,7 @@ def _dress(install, settings, body: str, head: str | None, pieces: list, worn_it
     meshes = []
     for label, skin in pieces:
         try:
-            meshes.append((label, skin, trimesh.load(str(export_skin(install, settings, skin, log)), force="mesh")))
+            meshes.append((label, skin, _load_skin(export_skin(install, settings, skin, log))))
         except tools.ToolError as e:
             if label in ("body", "head"):
                 raise
@@ -509,14 +529,13 @@ def _dress(install, settings, body: str, head: str | None, pieces: list, worn_it
         if not worn:
             continue
         glb = export_worn(install, settings, a, body, log)
-        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
-                           np.concatenate([m.referenced_vertices for m in worn])) if glb else None
+        match, images = _item_parts(install, glb, worn) if glb else (None, {})
+        painter.looks.images.update(images)
         if match:
             painted[label] = match
         elif glb:
             log(f"  {a['name']}: its painted model doesn't line up with the worn mesh, left unpainted")
-    for label, parts in _skin_parts(install, settings, painter, body, head, meshes, log).items():
-        painted[label] = parts
+    painted |= _skin_once(install, settings, painter, body, head, meshes, log)
     # their normals at rest: moving the points drops them, and the parts would show every triangle
     rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
     rest_body = np.array(next(m for l, _, m in meshes if l == "body").vertices)
@@ -574,7 +593,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
-        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body)
+        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body, items)
         if w is not None:
             extra.append(("weapon", None, w))
     undercloth.settle(under, meshes, items, posed=bool(pose))
@@ -612,11 +631,86 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     return out, name
 
 
+KEPT_VERSION = 1    # bump when what _keep() keeps changes
 PAINT_VERSION = 6   # bump when figure colors change, so cached figures are rebuilt
 WORN_VERSION = wearpaint.VERSION
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
 SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for a body or head whose own materials can't be read
+
+
+def _keep(install, kind: str, about, make, whole=lambda made: True):
+    """What make() returns, kept in a file of the build's folder under what it depends on."""
+    key = hashlib.md5(repr((kind, KEPT_VERSION, PAINT_VERSION, about)).encode()).hexdigest()[:16]
+    path = models.models_dir(install) / "skins" / f"{kind}_{key}.pkl"
+    try:
+        return pickle.loads(path.read_bytes())
+    except Exception:       # not there yet, or from another version of a library
+        pass
+    made = make()
+    if whole(made):
+        try:
+            path.parent.mkdir(exist_ok=True)
+            part = path.with_suffix(".part")
+            part.write_bytes(pickle.dumps(made, pickle.HIGHEST_PROTOCOL))
+            models.replace_file(part, path)
+        except OSError:
+            pass
+    return made
+
+
+def _bare(parts: list) -> list:
+    """[(part, points)] ready to be kept: (part, points, its own normals), nothing worked out."""
+    out = []
+    for part, nn in parts:
+        normals = np.array(part.vertex_normals)
+        part._cache.clear()
+        out.append((part, nn, normals))
+    return out
+
+
+def _whole(parts: list) -> list:
+    for part, _, normals in parts:
+        skinpaint.set_normals(part, normals)
+    return [(part, nn) for part, nn, _ in parts]
+
+
+def _item_parts(install, glb: Path, worn: list) -> tuple[list | None, dict]:
+    """(match_worn() of an item's painted export, its images by key), worked out once."""
+    def make():
+        looks = skinpaint.Looks()
+        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
+                           np.concatenate([m.referenced_vertices for m in worn]))
+        for part, _ in match or []:
+            looks.ready(part)
+        return match and _bare(match), looks.images
+    st = glb.stat()
+    match, images = _keep(install, "item", (glb.name, st.st_size, st.st_mtime_ns, [len(m.vertices) for m in worn]), make)
+    return match and _whole(match), images
+
+
+def _skin_once(install, settings, painter, body: str, head: str | None, meshes: list, log) -> dict[str, list]:
+    """_skin_parts(), worked out once for each head and body."""
+    skins = [(l, s) for l, s, _ in meshes if l in ("head", "eyes", "eyebrows", "eyelashes", "body")]
+    fine = True
+
+    def say(line):
+        nonlocal fine
+        fine = False
+        log(line)
+
+    def make():
+        out = _skin_parts(install, settings, painter, body, head, meshes, say)
+        left = {l: np.array(m.vertices) for l, _, m in meshes if (l, _) in skins}
+        return {l: _bare(parts) for l, parts in out.items()}, painter.looks.by_name, painter.looks.images, left
+    items = dict(painter.looks.images)
+    out, by_name, images, left = _keep(install, "head", (body, head, skins), make, lambda made: fine)
+    painter.looks.by_name, painter.looks.images = by_name, {**items, **images}
+    meshes[:] = [x for x in meshes if (x[0], x[1]) not in skins or x[0] in left]
+    for l, s, m in meshes:
+        if (l, s) in skins:
+            m.vertices = left[l]
+    return {l: _whole(parts) for l, parts in out.items()}
 
 
 def _skin_parts(install, settings, painter, body: str, head: str | None, meshes: list, log) -> dict[str, list]:
@@ -640,7 +734,7 @@ def _skin_parts(install, settings, painter, body: str, head: str | None, meshes:
             if match:
                 out[label] = match
             if skin in shared:
-                made_on = trimesh.load(str(export_skin(install, settings, skinpaint.BROWS[body][1], log)), force="mesh")
+                made_on = _load_skin(export_skin(install, settings, skinpaint.BROWS[body][1], log))
                 face = rest["head"][1]
                 if len(made_on.vertices) != len(face.vertices):
                     raise ValueError("the head is another mesh")
@@ -745,7 +839,7 @@ def _plain_paint(m, srgb) -> None:
         baseColorFactor=[*lin, 1.0], metallicFactor=0.0, roughnessFactor=0.7))
 
 
-POSE_VERSION = 24  # bump when pose definitions change, so cached figures are rebuilt
+POSE_VERSION = 25  # bump when pose definitions change, so cached figures are rebuilt
 
 
 def figure_path(install: Install, name: str) -> Path:

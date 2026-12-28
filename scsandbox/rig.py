@@ -214,6 +214,23 @@ class Clips:
         return {nd.get("name") or f"node{i}": W(i) for i, nd in enumerate(self.nodes)}
 
 
+class Stances:
+    """The few poses of Clips that figures use, without the large file they come from."""
+
+    def __init__(self, clips: Clips):
+        names = {n for spec in STANCES.values() for n in spec if n} | {RELAXED_CLIP, KNEEL_CLIP}
+        self.by_name = {n: None for n in names if n in clips.by_name}
+        self.nodes = [{k: nd[k] for k in ("name", "children") if k in nd} for nd in clips.nodes]
+        self.poses = {n: clips.pose(n, 0.0) for n in self.by_name}
+        self.poses |= {(n, low): clips.pose(n, 0.0, lower=low) for n, low in STANCES.values()
+                       if low and n in self.by_name and low in self.by_name}
+
+    _subtree = Clips._subtree
+
+    def pose(self, clip, t=0.0, lower=None):
+        return {n: m.copy() for n, m in self.poses[(clip, lower) if lower else clip].items()}
+
+
 def clip_deltas(rig: "Rig", posed: dict) -> dict:
     """Per-joint deltas (posed world @ rest world^-1) for the rig's joints."""
     return {n: posed[n] @ np.linalg.inv(rig.rest[n]) for n in rig.names if n in posed}
@@ -397,6 +414,12 @@ def skin(verts, J, W, names, D, fallback=np.eye(4)):
         M = mats[J[:, c]]
         out += W[:, c:c + 1] * np.einsum("nij,nj->ni", M, vh)[:, :3]
     return out
+
+
+def turns(J, W, names, D, fallback=np.eye(4)) -> np.ndarray:
+    """The 3 x 4 matrix skin() moves each of some points by."""
+    mats = np.stack([D.get(n, fallback) for n in names])[:, :3]
+    return np.einsum("nk,nkij->nij", W, mats[J])
 
 
 def expand(D, rig: Rig, master_parent):

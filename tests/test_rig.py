@@ -142,6 +142,27 @@ def test_clip_pose_and_base_pose_deltas(tmp_path):
     assert np.allclose(rig.apply(D["Arm"], [1, 0, 0]), [0, 0, -1], atol=1e-6)
 
 
+def test_the_kept_stances_are_the_ones_of_the_clips(tmp_path, monkeypatch):
+    monkeypatch.setattr(rig, "RELAXED_CLIP", "turn")
+    clips = rig.Clips(_anim_glb(tmp_path / "a.glb"))
+    few = rig.Stances(clips)
+    assert list(few.by_name) == ["turn"] and few._subtree("Arm") == {1}
+    whole = clips.pose("turn", 0.0)
+    posed = few.pose("turn", 0.0)
+    assert posed.keys() == whole.keys() and all(np.array_equal(posed[n], whole[n]) for n in whole)
+    posed["Arm"][:] = 0
+    assert np.array_equal(few.pose("turn", 0.0)["Arm"], whole["Arm"])
+
+
+def test_turns_are_what_skin_moves_points_by():
+    rng = np.random.default_rng(1)
+    v, names = rng.random((6, 3)), ["a", "b"]
+    J, W = np.array([[0, 1]] * 6), np.array([[.25, .75]] * 6)
+    D = {n: np.eye(4) + np.vstack([rng.random((3, 4)), np.zeros(4)]) for n in names}
+    t = rig.turns(J, W, names, D)
+    assert np.allclose(np.einsum("nij,nj->ni", t, np.c_[v, np.ones(6)]), rig.skin(v, J, W, names, D))
+
+
 def test_weapon_bone_matches_the_game_skeleton():
     """RightWeaponBone sits 9 cm along the hand and 3 cm off it (skeleton values)."""
     assert np.allclose(rig.WEAPON_BONE[:3, 3], [0.09, 0.0, -0.03], atol=1e-6)

@@ -163,6 +163,55 @@ def test_a_jacket_tucked_into_the_pants_stays_tucked_in():
     assert _wide(meshes[2][2], 0.35, 0.5) > 0.079               # the jacket above the belt too
 
 
+def _kneel(meshes, degrees):
+    """What a pose does to the figure of _jacket_over_pants(): the leg folds forward at 0.05 m
+    and the jacket stays. Returns (rest, turns) for hang()."""
+    def matrices(z, amount):
+        a = np.radians(degrees) * amount * np.clip((0.1 - z) / 0.1, 0, 1)
+        out = np.zeros((len(z), 3, 4))
+        out[:, 0, 0] = 1
+        out[:, 1, 1] = out[:, 2, 2] = np.cos(a)
+        out[:, 1, 2], out[:, 2, 1] = np.sin(a), -np.sin(a)
+        out[:, :, 3] = [0, 0, 0.05]
+        out[:, :, 3] -= out[:, :, 2] * 0.05
+        return out
+    rest = [np.array(m.vertices) for _, _, m in meshes]
+    turns = [lambda at, v=v, on=l != "torso": matrices(v[at, 2], float(on)) for (l, _, _), v in zip(meshes, rest)]
+    for (_, _, m), v, turn in zip(meshes, rest, turns):
+        m.vertices = np.einsum("nij,nj->ni", turn(np.arange(len(v))), np.c_[v, np.ones(len(v))])
+    return rest, turns
+
+
+def _through(pants, coat):
+    t = pants.triangles
+    seen = undercloth.seen(np.concatenate([t, coat.triangles]))[:len(t)]
+    out = undercloth.poking(t, undercloth.Cloth(coat.triangles), undercloth.PUSH_M)
+    return pants.area_faces[seen & (out > 0)].sum()
+
+
+def test_a_jackets_hem_goes_along_with_a_kneeling_thigh():
+    meshes, items = _jacket_over_pants(0.09, hem=0.05)
+    pants, coat = meshes[1][2], meshes[2][2]
+    rest, turns = _kneel(meshes, 30)
+    before, was, legs = _through(pants, coat), np.array(coat.vertices), np.array(pants.vertices)
+    assert before > undercloth.CROSSING_M2
+    undercloth.hang(meshes, items, {"pants", "torso"}, rest, turns)
+    assert _through(pants, coat) < before / 2
+    assert np.allclose(pants.vertices, legs)
+    moved = np.linalg.norm(coat.vertices - was, axis=1)
+    assert moved.max() > 0.002 and moved[was[:, 2] > 0.35].max() < 0.001     # only near the hem
+    edge = lambda v: np.linalg.norm(v[coat.edges_unique[:, 0]] - v[coat.edges_unique[:, 1]], axis=1)
+    assert np.percentile(edge(np.asarray(coat.vertices)) / edge(was), 99) < 1.6          # not torn out of shape
+
+
+def test_a_hem_nothing_comes_through_stays_where_it_is():
+    meshes, items = _jacket_over_pants(0.09)
+    rest, turns = _kneel(meshes, 0)
+    was = np.array(meshes[2][2].vertices)
+    undercloth.hang(meshes, items, {"pants", "torso"}, rest, turns)
+    assert np.array_equal(meshes[2][2].vertices, was)
+
+
 def test_clothes_of_different_zones_and_armor_are_left_alone():
     meshes, items = _jacket_over_pants(0.105)
     assert _order(meshes, items, {"torso"}) == []     # the other one is stiff
