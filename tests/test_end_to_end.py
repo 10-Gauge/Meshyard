@@ -196,3 +196,21 @@ def test_desktop_add_game_folder(env, tmp_path):
         assert app.index_state["LIVE"]["state"] == "done"
     finally:
         httpd.shutdown()
+
+
+def test_a_job_asked_for_twice_runs_once(env):
+    """The app asks again when the answer to a request got lost on the way."""
+    from scsandbox import server
+    app = server.App(env["settings"])
+    ran, go = [], threading.Event()
+
+    def ask(number):
+        app.asked.id = number
+        return app.submit("job", lambda log: (go.wait(5), ran.append(number)))
+    first = ask("one")
+    assert ask("one") == first
+    assert ask("two") != first
+    assert ask("") != ask("")
+    go.set()
+    app.pool.shutdown(wait=True)
+    assert sorted(ran) == ["", "", "one", "two"]

@@ -28,21 +28,43 @@ public sealed class Api(Uri baseUri)
     }
 
     public Task<JsonNode> GetAsync(string path, params (string Key, object? Value)[] q) =>
-        SendAsync(new HttpRequestMessage(HttpMethod.Get, path.TrimStart('/') + Query(q)));
+        SendAsync(() => new HttpRequestMessage(HttpMethod.Get, path.TrimStart('/') + Query(q)), Tries);
 
-    public Task<JsonNode> PostAsync(string path, JsonObject body) =>
-        SendAsync(new HttpRequestMessage(HttpMethod.Post, path.TrimStart('/'))
+    public Task<JsonNode> PostAsync(string path, JsonObject body) => PostAsync(path, body, 1);
+
+    Task<JsonNode> PostAsync(string path, JsonObject body, int tries)
+    {
+        var json = body.ToJsonString();
+        return SendAsync(() => new HttpRequestMessage(HttpMethod.Post, path.TrimStart('/'))
         {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
-        });
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
+        }, tries);
+    }
 
     /// <summary>Start a background job and return its id.</summary>
-    public async Task<string> StartJobAsync(string path, JsonObject body) =>
-        (await PostAsync(path, body))["job"]!.GetValue<string>();
-
-    async Task<JsonNode> SendAsync(HttpRequestMessage req)
+    public async Task<string> StartJobAsync(string path, JsonObject body)
     {
-        using var res = await _http.SendAsync(req);
+        // the engine starts a job once, however often it is asked with the same number
+        body["asked"] = Guid.NewGuid().ToString("N");
+        return (await PostAsync(path, body, Tries))["job"]!.GetValue<string>();
+    }
+
+    // While the engine is busy with a big model, Windows now and then cuts a connection to it.
+    // Asking again gets through; one lost request used to show a model as failed.
+    const int Tries = 5;
+
+    async Task<HttpResponseMessage> AskAsync(Func<HttpRequestMessage> make, int tries)
+    {
+        for (var n = 1; ; n++)
+        {
+            try { return await _http.SendAsync(make()); }
+            catch (HttpRequestException) when (n < tries) { await Task.Delay(200 * n); }
+        }
+    }
+
+    async Task<JsonNode> SendAsync(Func<HttpRequestMessage> make, int tries)
+    {
+        using var res = await AskAsync(make, tries);
         var text = await res.Content.ReadAsStringAsync();
         JsonNode? node = null;
         try { node = JsonNode.Parse(text); } catch (JsonException) { }

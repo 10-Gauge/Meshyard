@@ -97,7 +97,7 @@ export function createViewer(el, { onMessage } = {}) {
     redraw();
   }
 
-  function show(url) {
+  function show(url, tries = 3) {
     const seq = ++loadSeq;
     loading = true; pendingPeg = null;
     message("Loading model…");
@@ -170,7 +170,21 @@ export function createViewer(el, { onMessage } = {}) {
       message(`${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} m`, true);
       if (pendingPeg) { const p = pendingPeg; pendingPeg = null; setPeg(p); }
     }, (p) => { if (seq === loadSeq && p.total) message(`Downloading model… ${Math.round(100 * p.loaded / p.total)}%`); },
-    (err) => { if (seq === loadSeq) { loading = false; message("Could not load model: " + (err.message || err)); } });
+    (err) => {
+      if (seq !== loadSeq) return;
+      // a lost connection to the engine (no answer at all, unlike a missing file): ask again
+      if (tries > 1 && !err.response && err instanceof TypeError) {
+        setTimeout(() => {
+          if (seq !== loadSeq) return;
+          const p = pendingPeg;
+          show(url, tries - 1);
+          pendingPeg = p;
+        }, 500);
+        return;
+      }
+      loading = false;
+      message("Could not load model: " + (err.message || err));
+    });
   }
 
   // Where the print's stand peg will go (from /api/print/peg): the socket drawn in

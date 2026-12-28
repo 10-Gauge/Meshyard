@@ -1392,7 +1392,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 4
+STAND_PREVIEW_VERSION = 5
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
@@ -2279,6 +2279,7 @@ class StandSpec:
     posts: list = field(default_factory=list)   # more posts: (x, y, top_z, mouth_z) each
     balance: float | None = None  # mm the model's balance point sits inside the base edge
                                   # (negative: outside, it would tip over)
+    middle: tuple | None = None   # what the base is centered on (None: the posts)
 
 
 def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
@@ -2418,6 +2419,8 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         spec.base_r = max(spec.base_r, spread / 2 + post_r + 10.0)
         if opts.stand_base_w_mm > 0:
             spec.base_r = max(opts.stand_base_w_mm / 2, spread / 2 + post_r + 2.0)
+    if opts.figure:
+        _under_the_feet(spec, g, low, opts, room)
     # will it stand? the model's balance point against the base's edge
     cm = g.origin[:2] + (com[:2] + 0.5) * g.pitch
     x0, x1, y0, y1 = _base_box(spec)
@@ -2430,6 +2433,26 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         log(f"  the model's balance point is {-spec.balance:.0f} mm outside the base: it would tip over; "
             "make the base bigger or move the peg")
     return spec
+
+
+def _under_the_feet(s: StandSpec, g: Grid, low: np.ndarray, opts: PrintOptions, room: tuple[float, float]) -> None:
+    """Center the base of a figure's stand on its feet (or a knee) and make it wide enough for
+    them. The post often meets one leg, and a base around it left the other foot in the air."""
+    height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
+    ground = low[low >= 0].min() + max(1.5, 0.02 * height) / g.pitch
+    feet = g.origin[:2] + (np.argwhere((low >= 0) & (low <= ground)) + 0.5) * g.pitch
+    spots = np.vstack([feet] + [[[x - s.post_r, y - s.post_r], [x + s.post_r, y + s.post_r]] for x, y, _, _ in all_posts(s)])
+    lo, hi = spots.min(axis=0), spots.max(axis=0)
+    s.middle = tuple((lo + hi) / 2)
+    wide, deep = hi - lo + 2 * FEET_MARGIN_MM
+    if s.shape == "rect":
+        if opts.stand_base_w_mm <= 0:
+            s.base_w = max(s.base_w, min(wide, room[0]))
+        if opts.stand_base_d_mm <= 0:
+            s.base_d = max(s.base_d, min(deep + s.text_band, room[1]))
+    elif opts.stand_base_w_mm <= 0:
+        reach = np.linalg.norm(spots - s.middle, axis=1).max() + FEET_MARGIN_MM
+        s.base_r = max(s.base_r, min(reach, min(room) / 2))
 
 
 def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
@@ -2473,6 +2496,9 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
         s.base_t, s.text_band = 5.0, 0.0
 
 
+FEET_MARGIN_MM = 3.0      # of the base around a figure's feet
+
+
 def _has_plate(s: StandSpec) -> bool:
     return s.shape == "rect" and bool(s.text or s.text2 or s.logo)
 
@@ -2503,8 +2529,9 @@ def _bevel_run(s: StandSpec) -> float:
 
 
 def _base_box(s: StandSpec):
-    """(x0, x1, y0, y1) of the base in model coordinates, centered on the posts."""
-    ps = all_posts(s)
+    """(x0, x1, y0, y1) of the base in model coordinates, centered on the posts, or on the
+    feet of a figure."""
+    ps = all_posts(s) if s.middle is None else [s.middle]
     cx = sum(p[0] for p in ps) / len(ps)
     cy = sum(p[1] for p in ps) / len(ps)
     if s.shape == "rect":

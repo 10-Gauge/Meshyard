@@ -1729,3 +1729,35 @@ def test_filament_colors_do_not_hang_on_one_lucky_start():
         assert len({paint.slot[i] for i in (beige, dark, grey, glass)}) == 4, paint.hexes
         paint.choose_filaments(np.arange(6), about, 5, points)
         assert len({paint.slot[i] for i in (beige, dark, grey, red, glass)}) == 5, paint.hexes
+
+
+def test_a_figures_base_is_under_both_feet(tmp_path):
+    """The post goes up into one leg, and the base used to be centered there: the other foot
+    of a wide stance hung in the air beside it."""
+    import numpy as np
+    from dataclasses import replace
+    from scsandbox import printprep
+    legs = [trimesh.creation.box((0.16, 0.9, 0.24), trimesh.transformations.translation_matrix((x, 0.45, z)))
+            for x, z in ((-0.45, 0.0), (0.4, 0.25))]
+    body = trimesh.creation.box((1.05, 0.9, 0.5), trimesh.transformations.translation_matrix((0, 1.3, 0.1)))
+    glb = tmp_path / "figure.glb"
+    trimesh.Scene({"a": legs[0], "b": legs[1], "c": body}).export(glb)
+    for shape in ("round", "rect"):
+        opts = replace(printprep.PrintOptions(), figure=True, stand="attached", stand_shape=shape, size_mm=150, voxel_mm=1.0)
+        parts = printprep.load_parts(glb, [])
+        printprep._orient_and_scale(parts, 150, 0, 0, 0, False)
+        g = printprep.voxelize(parts, opts, extra_mm=0.0, log=lambda *_: None)
+        spec = printprep.plan_stand(g, opts, lambda *_: None)
+        x0, x1, y0, y1 = printprep._base_box(spec)
+        y0 += spec.text_band
+        v = np.vstack([m.vertices for _, m in parts])
+        feet = v[v[:, 2] < v[:, 2].min() + 1][:, :2]
+        if shape == "rect":
+            assert (feet >= (x0, y0)).all() and (feet <= (x1, y1)).all()
+        else:
+            assert (np.linalg.norm(feet - ((x0 + x1) / 2, (y0 + y1) / 2), axis=1) < spec.base_r).all()
+        # as wide as the base was asked to be, but still in the middle of the feet
+        spec = printprep.plan_stand(g, replace(opts, stand_base_w_mm=60, stand_base_d_mm=50), lambda *_: None)
+        x0, x1, _, _ = printprep._base_box(spec)
+        assert abs(x1 - x0 - 60) < 1e-6
+        assert abs((x0 + x1) / 2 - (feet[:, 0].min() + feet[:, 0].max()) / 2) < 2

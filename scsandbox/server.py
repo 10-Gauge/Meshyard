@@ -34,6 +34,7 @@ class App:
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.jobs: dict[str, dict] = {}
         self.lock = threading.Lock()
+        self.asked = threading.local()   # .id: the app's own number for the request being answered
         self._cons: dict[tuple, object] = {}
         self._installs: tuple[float, list] = (0.0, [])
         self.index_state: dict[str, dict] = {}  # channel -> {state, error}
@@ -63,9 +64,14 @@ class App:
 
     def submit(self, label: str, fn) -> str:
         jid = uuid.uuid4().hex[:12]
+        asked = getattr(self.asked, "id", "")
         job = {"id": jid, "label": label, "state": "running", "log": [], "result": None,
-               "error": None, "started": time.time()}
+               "error": None, "started": time.time(), "asked": asked}
         with self.lock:
+            # asked again because the answer got lost on the way: that job is running already
+            for old in self.jobs.values() if asked else ():
+                if old["asked"] == asked:
+                    return old["id"]
             self.jobs[jid] = job
             for old in sorted(self.jobs.values(), key=lambda j: j["started"])[:-100]:
                 self.jobs.pop(old["id"], None)
@@ -614,6 +620,7 @@ def make_handler(app: App):
                 return self.json({"error": "forbidden"}, 403)
             try:
                 b = self.body()
+                app.asked.id = str(b.pop("asked", ""))
                 if p == "/api/update":
                     return self.json({"job": app.job_update(b.get("channel"), bool(b.get("force")))})
                 if p == "/api/model":
@@ -660,6 +667,12 @@ def make_handler(app: App):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    # The window asks for many things at once while a model loads. With room for only 5 to
+    # wait (Python's default), some were turned away when the engine was busy.
+    request_queue_size = 128
+
+
 def start(settings: dict, port: int | None = None, auto: bool = True):
     """Start the server in a background thread; returns (httpd, app, url).
     Falls back to a free port when the configured one is taken."""
@@ -667,9 +680,9 @@ def start(settings: dict, port: int | None = None, auto: bool = True):
     port = settings["server"]["port"] if port is None else port
     app = App(settings)
     try:
-        httpd = ThreadingHTTPServer((host, port), make_handler(app))
+        httpd = Server((host, port), make_handler(app))
     except OSError:
-        httpd = ThreadingHTTPServer((host, 0), make_handler(app))
+        httpd = Server((host, 0), make_handler(app))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     if auto:
         try:

@@ -36,6 +36,9 @@ public sealed class Viewer
         };
         var hint = Uri.EscapeDataString("Pick an asset to preview it");
         _web.Source = new Uri(api.Url($"viewer?theme={(dark ? "dark" : "light")}&hint={hint}"));
+        // a part of the page can get lost on the way while the engine starts: load it again
+        for (var n = 1; n <= 3 && await Task.WhenAny(_ready.Task, Task.Delay(20000 * n)) != _ready.Task; n++)
+            _web.CoreWebView2.Reload();
         await _ready.Task;
     }
 
