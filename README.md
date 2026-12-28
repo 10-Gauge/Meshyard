@@ -97,7 +97,7 @@ Point defense turrets always print as part of the hull, and so does anything bui
 
 Each part is cut off flat at its neck, the narrowest spot where it meets the hull, and the hull keeps its own shape underneath. A turret's pin sits on the point it turns on in the game, so you can glue it on facing another way for a scene, as far as nothing on the hull is in its way.
 
-Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need.
+Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need. The holes are a little wider than the pins, by an amount that suits your nozzle size, and shaped so that no support ends up inside them. The pins slide in by hand, and a drop of glue keeps them there.
 
 **Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down. A cut moves a little along the ship, by up to 5% of its length, when that keeps the end of a gun or an engine whole.
 

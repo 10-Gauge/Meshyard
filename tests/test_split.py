@@ -235,6 +235,105 @@ def test_a_turret_lifts_out_and_can_point_another_way(on_necks):
     assert all(_overlap(turret, pieces[-1].mesh, j.axis, up=0.02, turn=a, at=j.pin.at) < 0.1 for a in range(30, 360, 30))
 
 
+PINS = (*split.PIN_RADII, split.FILAMENT_R)
+
+
+def _pin(r, lean=0.0, depth=9.0, way=1):
+    """A pin across the plane z = 0 with its item on top, and what's up when the hull prints:
+    that much (degrees) off the hole's own direction."""
+    a, R = math.radians(lean), r + (split.PIN_GAP if r > split.FILAMENT_R else split.FILAMENT_GAP)
+    axis, up = np.array([0, 0, 1.0]), way * np.array([math.sin(a), 0, math.cos(a)])
+    stands, leans = math.cos(a) > split.STANDS, math.cos(a) < split.UPRIGHT
+    return split.Pin(np.zeros(3), axis, r, depth, depth, ridges=(None, split._ridge(axis, up, np.eye(3))),
+                     cones=(R - split.CONE_TIP, 0.0 if not stands else R if leans else R - split.CONE_TIP),
+                     lean=up if stands and leans else None), up
+
+
+@pytest.mark.parametrize("kw,play", [({"nozzle_mm": 0.2}, 0.27), ({}, 0.30), ({"nozzle_mm": 0.6}, 0.33), ({"nozzle_mm": 0.8}, 0.36),
+                                     ({"material": "resin"}, 0.15)])
+def test_a_hole_is_wider_than_its_pin_by_what_the_nozzle_needs(kw, play):
+    assert abs(split.pin_play(_opts(**kw)) - play) < 1e-9
+    for r in PINS:
+        pin, _ = _pin(r)
+        hole = pin.hole(play).slice(-3.0).bounds()              # (its low and high x and y), under the ridges
+        width = split.make_pin(pin.thick(play), pin.length(play)).extents[1] if pin.printed else 1.75
+        assert abs((hole[3] - hole[1] - width) / 2 - play) < 0.01
+        if pin.printed:                     # and a new pin fits what was printed with thicker ones
+            assert abs(hole[3] - hole[1] - 2 * (r + 0.15)) < 0.01
+
+
+@pytest.mark.parametrize("lean", [0, 8, 15, 25, 38, 45, 70, 90])
+def test_a_pin_fits_into_its_hole_all_the_way(lean):
+    for r in PINS:
+        pin, _ = _pin(r, lean, min(9.0, max(4.5, 3 * r)))
+        thick, length = pin.thick(0.3), pin.length(0.3)
+        assert length >= pin.down
+        if pin.printed:
+            rod = split.make_pin(thick, length)
+            rod.apply_translation([0, 0, -0.8 * thick])
+            rod.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [0, 1, 0]))
+        else:
+            rod = trimesh.creation.cylinder(thick, length)
+        # it isn't stuck: it can move a little along the hole, but not much
+        hole, rod = pin.hole(0.3), split._solid(rod.vertices, rod.faces)
+        free = [(rod.translate((0, 0, z)) - hole).volume() < 1e-4 for z in np.arange(-3, 3.05, 0.1)]
+        assert 0.7 <= 0.1 * sum(free) < 1.5
+
+
+def _held_up(pin, way: int, up, layer: float) -> float:
+    """How much of a pin hole's roof (sq mm) the slicer puts support under, on the item's side
+    of the cut (1) or the hull's (-1): spots over 0.2 mm wide that stick out further over the
+    layer below than a 30 degree slope does."""
+    from manifold3d import JoinType, Manifold
+    F = split._frame(pin.axis)
+    side = Manifold.cube((80, 80, 40), True).translate((0, 0, 20 * way)).transform(np.hstack([F, pin.at[:, None]]))
+    turn = np.hstack([split._frame(np.asarray(up, float)).T, np.zeros((3, 1))])
+    hole, side = pin.hole(0.3, up=way > 0, down=way < 0).transform(turn), side.transform(turn)
+    far = layer / math.tan(math.radians(30))
+    z = np.arange(hole.bounding_box()[2] - 0.63 * layer, hole.bounding_box()[5] + layer, layer)
+    return max(((hole.slice(a).offset(-far, JoinType.Round, 2.0, 32) - hole.slice(b)) ^ side.slice(b))
+               .offset(-0.1, JoinType.Round, 2.0, 32).area() for a, b in zip(z, z[1:]))
+
+
+@pytest.mark.parametrize("lean", [0, 8, 12, 20, 30, 38, 42, 45, 55, 75, 90])
+def test_no_pin_hole_gets_support_inside(lean):
+    for r in PINS:
+        for way in (1, -1):             # the hull may print the other way up
+            pin, up = _pin(r, lean, way=way)
+            for layer in (0.12, 0.2, 0.28):
+                assert _held_up(pin, -1, up, layer) == 0
+            if lean in (0, 90) and way < 0 and pin.printed:     # the end of a plain hole gets some, or all of its roof
+                plain = dataclasses.replace(pin, ridges=(None, None), cones=(0.0, 0.0))
+                assert _held_up(plain, -1, up, 0.2) > 0.5
+
+
+@pytest.mark.parametrize("pose", split.POSES)
+def test_no_pin_hole_of_a_ship_gets_support_inside(tmp_path, pose):
+    _, _, plan = _planned(make_neck_ship(tmp_path / "s.glb"), pieces="guns", print_pose=pose)
+    assert len(plan.joints) == 3
+    for j in plan.joints:
+        assert _held_up(j.pin, -1, split.pose_rotation(pose)[2], 0.2) == 0
+        assert _held_up(j.pin, 1, -j.down, 0.2) == 0
+
+
+def test_the_pin_list_says_how_thick_the_pins_are(on_necks):
+    _, _, plan, _ = on_necks
+    pins = split.pin_pieces(plan)
+    size = 2 * next(j.pin for j in plan.joints if j.pin.printed).thick(0.3)
+    assert len(pins) == 2 and all(abs(p.mesh.extents[1] - size) < 0.01 and p.name.startswith(f"Pin {size:.1f} x ") for p in pins)
+    assert split.pin_list(plan)[0] == f"1 printed {size:.1f} mm pin(s)"
+    assert split.pin_list(plan)[1].startswith("2 piece(s) of 1.75 mm filament, ")
+
+
+@pytest.mark.parametrize("nozzle", [0.2, 0.4, 0.6, 0.8])
+def test_a_ring_around_a_pin_hole_is_thick_enough_for_the_nozzle(nozzle):
+    o = _opts(nozzle_mm=nozzle)
+    pin, _ = _pin(split.FILAMENT_R, 90)
+    _, _, distance = split._post(pin, -9, 0, split.pin_wall(o))
+    for x, y in pin.hole(split.pin_play(o), up=False).slice(-3.0).to_polygons()[0]:
+        assert distance(x, y, -3.0) < -max(0.4, 1.1 * nozzle)
+
+
 def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(on_necks):
     _, _, plan, pieces = on_necks
     guns = [j for j in plan.joints if j.item["kind"] == "gun"]
@@ -294,7 +393,7 @@ def test_standing_and_lying_cuts_are_even(ship, tmp_path):
     assert len(cuts.slabs) == 2 and all(not s.wide and not s.high for s in cuts.slabs)
     a, b = (s.hi - s.lo for s in cuts.slabs)
     assert abs(a - b) < 20
-    split.plan_pins(g, cuts, [])
+    split.plan_pins(g, cuts, [], split.pin_wall(o))
     y = sorted(p.at[1] for p in cuts.pins)
     assert len(y) % 2 == 0                                         # pairs, mirrored about the centerline
     assert all(abs(a + b) < 2 for a, b in zip(y, reversed(y)))
@@ -495,7 +594,8 @@ def test_a_cut_face_takes_the_color_around_it():
     paint = np.where(m.triangles_center[:, 2] > 5, 2, 3)
     paint[0] = 1
     solid, mid = split.model_solid(m)
-    low, high = [split._back(s, mid, paint) for s in (solid - split._cylinder([10, 0, 10], [1.0, 0, 0], -4, 1, 2.0)).split_by_plane([0, 0, 1.0], 0.0)][::-1]
+    hole = split._bore([6, 0, 10], np.array([1.0, 0, 0]), 2.0, 5.0, None, 0.0, None, 0.0)
+    low, high = [split._back(s, mid, paint) for s in (solid - hole).split_by_plane([0, 0, 1.0], 0.0)][::-1]
     for (mesh, colors), around in ((low, 3), (high, 3)):
         assert set(colors[_on(mesh, np.array([0, 0, 1.0]), 0.0)]) == {around}
     hole = np.linalg.norm(high[0].triangles_center[:, 1:] - [0, 10], axis=1) < 2.01
