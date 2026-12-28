@@ -13,6 +13,7 @@ on the sheet a point of the mesh lies is packed into its vertex color.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import xml.etree.ElementTree as ET
@@ -23,7 +24,7 @@ import numpy as np
 from . import models, tools
 from .installs import Install
 
-VERSION = 5         # bump when these colors change, so painted models are exported again
+VERSION = 6         # bump when these colors change, so painted models are exported again
 METAL_SPEC = 0.2    # a specular color this bright is metal: the color you see
 PLAIN_SPEC = 0.04   # what anything that isn't metal reflects
 # The blend map's red, green and blue place layers 1 to 3 and what they leave is layer 4.
@@ -137,17 +138,24 @@ def decal_uv(colors: np.ndarray) -> np.ndarray:
     return uv
 
 
-def _share_of_box(image: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """How much of the box around each triangle on a yes/no image (H x W, repeating) is yes."""
+def _totals(image: np.ndarray) -> np.ndarray:
+    """How much of a yes/no image is yes above and left of each pixel, for _share_of_box."""
+    h, w = image.shape
+    total = np.zeros((h + 1, w + 1), np.int32)
+    np.cumsum(np.cumsum(image, axis=0, dtype=np.int32), axis=1, out=total[1:, 1:])
+    return total
+
+
+def _share_of_box(total: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """How much of the box around each triangle on a yes/no image (its _totals, repeating)
+    is yes."""
     tri = uv[faces].astype(float)
     out = np.zeros(len(faces))
     ok = np.isfinite(tri).all(axis=(1, 2))
     if not ok.any():
         return out
     tri = tri[ok] - np.floor(tri[ok].mean(axis=1, keepdims=True))
-    h, w = image.shape
-    total = np.zeros((h + 1, w + 1), np.int32)
-    np.cumsum(np.cumsum(image, axis=0, dtype=np.int32), axis=1, out=total[1:, 1:])
+    h, w = total.shape[0] - 1, total.shape[1] - 1
     lo, hi = tri.min(axis=1), tri.max(axis=1)
     x0, y0 = (np.clip(np.floor(lo[:, k] * n), 0, n - 1).astype(int) for k, n in ((0, w), (1, h)))
     x1, y1 = (np.clip(np.floor(hi[:, k] * n), 0, n - 1).astype(int) + 1 for k, n in ((0, w), (1, h)))
@@ -157,7 +165,7 @@ def _share_of_box(image: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> np.nd
 
 def decal_faces(alpha: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> np.ndarray:
     """Which triangles have anything of a decal sheet (its alpha, H x W) on them."""
-    return _share_of_box(alpha >= SEEN, uv, faces) > 0
+    return _share_of_box(_totals(alpha >= SEEN), uv, faces) > 0
 
 
 def layer_image(mask: np.ndarray, present: list[int]) -> np.ndarray:
@@ -286,6 +294,8 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
     known: dict[int, dict] = {}
     masks: dict[str, np.ndarray | None] = {}
     sheets: dict[str, np.ndarray | None] = {}
+    inked: dict[str, np.ndarray] = {}
+    layered: dict[tuple, list[np.ndarray]] = {}
     marked: dict[tuple, list[tuple]] = {}      # what shows decals: (material, layer color...) -> [(part, uv, faces)]
     mixed: dict[int, dict[int, list[tuple]]] = {}   # what shows the blend map: material -> layer -> [(part, uv, faces)]
     looks: dict[tuple, np.ndarray] = {}        # layer images
@@ -321,7 +331,9 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
         if faces is None:
             faces = models._accessor(doc, bin_, p["indices"]).reshape(-1, 3).astype(np.uint32)
         uv = decal_uv(models._accessor(doc, bin_, at))
-        hit = decal_faces(sheet[..., 3], uv, faces)
+        if path not in inked:       # (adding up a large sheet once per part took most of the time)
+            inked[path] = _totals(sheet[..., 3] >= SEEN)
+        hit = _share_of_box(inked[path], uv, faces) > 0
         if not hit.any():
             return [plain]
         mark = dict(plain)
@@ -377,8 +389,9 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
                 key = (path, tuple(present))
                 if key not in looks:
                     looks[key] = layer_image(mask, present)
+                    layered[key] = [_totals(looks[key] == k) for k in present]
                 at = models._accessor(doc, bin_, uv)
-                share = np.stack([_share_of_box(looks[key] == k, at, faces) for k in present])
+                share = np.stack([_share_of_box(t, at, faces) for t in layered[key]])
                 several = np.sort(share, axis=0)[:-1].sum(axis=0) > MIXED
             for k in np.unique(which):
                 for patterned in (False, True):
@@ -404,7 +417,9 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
     def dressed(mi: int, image: int, shine: int | None, color) -> int:
         """The material showing an image of its own colors, and one of what is metal in it."""
         m = copy.deepcopy(mats[mi])
+        m["name"] = f"{m.get('name') or 'worn'}_{len(mats)}"        # its print color is looked up by name
         m.setdefault("extras", {})[SHOWN] = [round(float(v), 5) for v in color]
+        m["extras"][models.TONE] = {"": m["extras"][SHOWN]}
         pbr = m["pbrMetallicRoughness"]
         pbr["baseColorFactor"] = [1.0, 1.0, 1.0, pbr["baseColorFactor"][3]]
         pbr["baseColorTexture"] = {"index": image}
@@ -413,9 +428,18 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
         mats.append(m)
         return len(mats) - 1
 
-    # a print shows the patterns and decals it can, and the layer's color where they are too fine for it
-    def note(color) -> dict:
-        return {PATTERN_TONE: " ".join(f"{v:.5f}" for v in color), PATTERN_TILING: "1"}
+    # a print shows the patterns and decals it can, and the layer's color where they are too
+    # fine for it: that is in the material, so that layers can share an image
+    note = {PATTERN_TONE: "", PATTERN_TILING: "1"}
+    saved: dict[str, int] = {}
+
+    def texture(image, notes: dict | None = None) -> int:
+        nonlocal bin_
+        data = noted_png(_few_colors(image), notes)
+        key = hashlib.md5(data).hexdigest()
+        if key not in saved:
+            bin_, saved[key] = _add_texture(doc, bin_, data)
+        return saved[key]
 
     for mi, by_layer in mixed.items():
         layers = known[mi]
@@ -433,26 +457,152 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
                                                 % look.shape[::-1]).T[::-1])] for _, uv, f in by_layer[min(by_layer)]])
             tones = {min(by_layer): np.mean([layers[int(k)][0] for k in shown], axis=0)}
         if len({metal for _, metal in layers.values()}) > 1:
-            bin_, shine = _add_texture(doc, bin_, noted_png(_picture(metals[look], max(look.shape), px)))
+            shine = texture(_picture(metals[look], max(look.shape), px))
         for k, parts in by_layer.items():
-            bin_, t = _add_texture(doc, bin_, noted_png(image, note(tones[k])))
+            t = texture(image, note)
             i = dressed(parts[0][0]["material"], t, shine, tones[k])
             for part, _, _ in parts:
                 part["material"] = i
                 part["attributes"] = {**part["attributes"], PATTERN_UV: part["attributes"]["TEXCOORD_0"]}
 
+    shared, on_shared = _Shared(), []
     for (mi, color, metal, path), parts in marked.items():
         image, shine, uvs = _decal_images(sheets[path], list(color), metal, [(uv, f) for _, uv, f in parts],
                                             pixels(width(parts)))
-        bin_, t = _add_texture(doc, bin_, noted_png(image, note(color)))
+        t = texture(image, note)
         if shine is not None:
-            bin_, shine = _add_texture(doc, bin_, noted_png(shine))
+            shine = texture(shine)
         i = dressed(parts[0][0]["material"], t, shine, color)
-        for (part, _, _), uv in zip(parts, uvs):
-            bin_, ai = _add_array(doc, bin_, uv, False)
+        for (part, _, faces), uv in zip(parts, uvs):
+            at = shared.place(uv, np.unique(faces))
+            on_shared.append((part, at))
             part["material"] = i
-            part["attributes"] = {**part["attributes"], "TEXCOORD_0": ai, PATTERN_UV: ai}
+    placed = {}
+    for k, uv in enumerate(shared.arrays):
+        bin_, placed[k] = _add_array(doc, bin_, uv, False)
+    for part, k in on_shared:
+        part["attributes"] = {**part["attributes"], "TEXCOORD_0": placed[k], PATTERN_UV: placed[k]}
     return bin_, len(painted)
+
+
+class _Shared:
+    """Arrays that several parts of one mesh use for different points of it: each is as long
+    as the whole mesh, however few points a part has."""
+
+    def __init__(self):
+        self.arrays: list[np.ndarray] = []
+        self.taken: list[np.ndarray] = []
+
+    def place(self, values: np.ndarray, used: np.ndarray) -> int:
+        """The number of the array that now has these values at the used points."""
+        for k, (a, taken) in enumerate(zip(self.arrays, self.taken)):
+            if len(a) == len(values) and (not taken[used].any() or np.array_equal(a[used[taken[used]]], values[used[taken[used]]])):
+                break
+        else:
+            k = len(self.arrays)
+            self.arrays.append(np.zeros_like(values))
+            self.taken.append(np.zeros(len(values), bool))
+        self.arrays[k][used], self.taken[k][used] = values[used], True
+        return k
+
+
+def _few_colors(image):
+    """The same image with a palette if it has no more colors than fit in one."""
+    if image.mode != "RGB":
+        return image
+    small = image.quantize(256, method=0, dither=0) if image.getcolors(256) else None
+    return small if small is not None and small.convert("RGB").tobytes() == image.tobytes() else image
+
+
+def compact(doc: dict, bin_: bytes) -> bytes:
+    """Leave out what nothing in a glTF document uses: the export's bones (an item is shown
+    in the pose it was made in), arrays and images that were replaced. Returns the binary."""
+    if _drawn_as_made(doc, bin_):
+        doc.pop("skins", None)
+        for n in doc.get("nodes") or []:
+            n.pop("skin", None)
+        for mesh in doc.get("meshes") or []:
+            for p in mesh["primitives"]:
+                p["attributes"] = {k: v for k, v in p["attributes"].items() if not k.startswith(("JOINTS_", "WEIGHTS_"))}
+    if doc.get("animations") or any("sparse" in a for a in doc.get("accessors") or []):
+        return bin_
+    prims = [p for mesh in doc.get("meshes") or [] for p in mesh["primitives"]]
+    if any(p.get("targets") or p.get("extensions") for p in prims) or len(doc.get("buffers") or []) > 1:
+        return bin_
+    used = sorted({a for p in prims for a in [*p["attributes"].values(), p.get("indices")] if a is not None}
+                  | {s["inverseBindMatrices"] for s in doc.get("skins") or [] if "inverseBindMatrices" in s})
+    arrays, images = doc.get("accessors") or [], doc.get("images") or []
+    views, out, now = [], bytearray(), {}
+
+    def add(data: bytes, **more) -> int:
+        out.extend(b"\0" * (-len(out) % 4))
+        views.append({"buffer": 0, "byteOffset": len(out), "byteLength": len(data), **more})
+        out.extend(data)
+        return len(views) - 1
+    indices = {p["indices"] for p in prims if p.get("indices") is not None}
+    kept = []
+    for a in used:
+        acc = dict(arrays[a])
+        if "bufferView" in acc and acc["type"] in ("SCALAR", "VEC2", "VEC3", "VEC4") and acc["componentType"] in (5121, 5123, 5125, 5126):
+            data = models._accessor(doc, bin_, a)
+            if a in indices and acc["componentType"] == 5125 and len(data) and data.max() < 65535:
+                data, acc["componentType"] = data.astype(np.uint16), 5123
+            if data.dtype.itemsize * data.shape[1] % 4 and a not in indices:
+                return bin_         # (needs padding in every row: leave the file as it is)
+            acc["bufferView"], more = add(data.tobytes(), target=34963 if a in indices else 34962), acc.pop("byteOffset", 0)
+        elif "bufferView" in acc:
+            return bin_
+        now[a] = len(kept)
+        kept.append(acc)
+    shown = sorted({t["source"] for t in doc.get("textures") or [] if "source" in t})
+    if any("source" not in t for t in doc.get("textures") or []) or any("bufferView" not in images[i] for i in shown):
+        return bin_
+    for i in shown:
+        v = doc["bufferViews"][images[i]["bufferView"]]
+        start = v.get("byteOffset", 0)
+        images[i] = {**images[i], "bufferView": add(bin_[start:start + v["byteLength"]])}
+    for t in doc.get("textures") or []:
+        t["source"] = shown.index(t["source"])
+    if images:
+        doc["images"] = [images[i] for i in shown]
+    for p in prims:
+        p["attributes"] = {k: now[a] for k, a in p["attributes"].items()}
+        if p.get("indices") is not None:
+            p["indices"] = now[p["indices"]]
+    for s in doc.get("skins") or []:
+        if "inverseBindMatrices" in s:
+            s["inverseBindMatrices"] = now[s["inverseBindMatrices"]]
+    doc["accessors"], doc["bufferViews"] = kept, views
+    doc["buffers"] = [{**doc["buffers"][0], "byteLength": len(out)}]
+    return bytes(out)
+
+
+def _drawn_as_made(doc: dict, bin_: bytes) -> bool:
+    """Whether every mesh with bones looks the same without them."""
+    nodes, skins = doc.get("nodes") or [], doc.get("skins") or []
+    if not skins:
+        return False
+    from .rig import _local
+    parent = {c: i for i, n in enumerate(nodes) for c in n.get("children") or []}
+    world: dict[int, np.ndarray] = {}
+
+    def place(i: int) -> np.ndarray:
+        if i not in world:
+            world[i] = (place(parent[i]) if i in parent else np.eye(4)) @ _local(nodes[i])
+        return world[i]
+    for i, n in enumerate(nodes):
+        if "skin" not in n:
+            continue
+        s = skins[n["skin"]]
+        a = doc["accessors"][s["inverseBindMatrices"]] if "inverseBindMatrices" in s else None
+        if a is None or a["type"] != "MAT4" or a["componentType"] != 5126:
+            return False
+        v = doc["bufferViews"][a["bufferView"]]
+        inv = np.frombuffer(bin_, np.float32, 16 * a["count"], v.get("byteOffset", 0) + a.get("byteOffset", 0)).reshape(-1, 4, 4)
+        for joint, back in zip(s["joints"], inv):
+            if np.abs(place(joint) @ back.T - place(i)).max() > 1e-4:
+                return False
+    return True
 
 
 def _is_marked(marked: dict, part: dict) -> bool:
@@ -591,7 +741,7 @@ def paint_worn(glb: Path, install: Install, settings: dict, log=print) -> int:
         bin_, n = paint_doc(doc, bin_, _mask_loader(install, settings, log),
                             _means_loader(install, settings, log), _sheet_loader(install, settings, log))
         _mark(doc)
-        models._write_glb(glb, doc, bin_, version)
+        models._write_glb(glb, doc, compact(doc, bin_), version)
         return n
     except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
         log(f"  layer colors skipped: {e}")   # the export's own colors still show the item

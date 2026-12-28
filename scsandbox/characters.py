@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import pickle
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -363,24 +364,26 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
     return w
 
 
-def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log, pose=None):
+def _tuck_under(install, settings, meshes, worn_items: dict, painted: dict, log) -> tuple[list, dict]:
     """Keep skin under what is worn over it, and leave out what the game hides of a shirt
-    under a jacket (in painted too). Returns what to call at the end, after any posing."""
+    under a jacket (in painted too). Returns what undercloth.settle() needs at the end, after
+    any posing."""
     before = {k: undercloth._triangles(m).mean(axis=1) for k, (_, _, m) in enumerate(meshes)}
     try:
         items = {label: undercloth.covers(models._record(install, a)) for label, a in worn_items.items()}
         zones = {k: undercloth.mesh_zones(install, settings, skin)
                  for k, (label, skin, _) in enumerate(meshes) if label == "body" or items.get(label)} if any(items.values()) else {}
-        under, gone = undercloth.tuck(meshes, zones, items, {l for l in items if l.split("_")[0] in SOFT})
+        under, gone = undercloth.tuck_once(models.models_dir(install) / "skins", meshes, zones, items,
+                                           {l for l in items if l.split("_")[0] in SOFT})
     except (tools.ToolError, OSError, ValueError, IndexError) as e:
         log(f"  could not tell what lies under the clothes: {str(e)[-150:]}")
-        return lambda: None
+        return [], {}
     for label in {meshes[k][0] for k in gone} & painted.keys():
         painted[label] = _without([(before[k], gone.get(k)) for k, (l, _, _) in enumerate(meshes) if l == label], painted[label])
     if under or gone:
         log(f"  tucked in {sum(len(u.faces) for u in under):,} triangles under clothes, "
             f"left out {sum(int(g.sum()) for g in gone.values()):,}")
-    return lambda: undercloth.settle(under, meshes, items, posed=bool(pose))
+    return under, items
 
 
 def _without(faces: list[tuple], parts: list[tuple]) -> list[tuple]:
@@ -390,8 +393,9 @@ def _without(faces: list[tuple], parts: list[tuple]) -> list[tuple]:
     tree = cKDTree(np.concatenate([c for c, _ in faces]))
     away = np.concatenate([np.zeros(len(c), bool) if g is None else g for c, g in faces])
     out = []
-    for part, nn in parts:
-        d, i = tree.query(np.asarray(part.triangles_center), workers=-1)
+    ends = np.cumsum([len(part.faces) for part, _ in parts])[:-1]
+    near = tree.query(np.vstack([part.triangles_center for part, _ in parts]), workers=-1)
+    for (part, nn), d, i in zip(parts, *(np.split(x, ends) for x in near)):
         keep = ~(away[i] & (d < MATCH_M))
         if keep.all():
             out.append((part, nn))
@@ -462,6 +466,74 @@ def _rest_on_back(w, body_v, overlap=0.004):
     w.vertices[:, 2] -= g[:, 1].min() + overlap
 
 
+_last_dressed: tuple[str, bytes] | None = None
+
+
+def _dressed(install, settings, body: str, head: str | None, pieces: list, worn_items: dict, log) -> tuple:
+    """A figure up to its pose: (meshes, painted parts by label, their looks, their smooth and
+    own normals, the body's points, what lies under clothes, what each item covers). The
+    last one is kept: another pose of the same outfit starts from here."""
+    global _last_dressed
+    key = repr((str(models.models_dir(install)), body, pieces, PAINT_VERSION, WORN_VERSION))
+    last = _last_dressed
+    if last and last[0] == key:
+        return pickle.loads(last[1])
+    complete = True
+
+    def say(line):
+        nonlocal complete
+        complete &= not any(w in line for w in ("skipped", "unpainted", "no colors", "no painted", "no decals", "no blend", "could not", "can't"))
+        log(line)
+    out = _dress(install, settings, body, head, pieces, worn_items, say)
+    if complete:        # (a try that something went wrong in isn't worth keeping)
+        _last_dressed = key, pickle.dumps(out, pickle.HIGHEST_PROTOCOL)
+    return out
+
+
+def _dress(install, settings, body: str, head: str | None, pieces: list, worn_items: dict, log) -> tuple:
+    pieces, painter = [*pieces], skinpaint.Painter(install, settings, log)
+    if head:
+        pieces[2:2] = painter.extras(head, body)
+    meshes = []
+    for label, skin in pieces:
+        try:
+            meshes.append((label, skin, trimesh.load(str(export_skin(install, settings, skin, log)), force="mesh")))
+        except tools.ToolError as e:
+            if label in ("body", "head"):
+                raise
+            log(f"  skipped {Path(skin).name}: {str(e)[-200:]}")
+    # each item's own export, with its materials and colors, matched onto its plain meshes
+    painted = {}
+    for label, a in worn_items.items():
+        worn = [m for l, _, m in meshes if l == label]
+        if not worn:
+            continue
+        glb = export_worn(install, settings, a, body, log)
+        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
+                           np.concatenate([m.referenced_vertices for m in worn])) if glb else None
+        if match:
+            painted[label] = match
+        elif glb:
+            log(f"  {a['name']}: its painted model doesn't line up with the worn mesh, left unpainted")
+    for label, parts in _skin_parts(install, settings, painter, body, head, meshes, log).items():
+        painted[label] = parts
+    # their normals at rest: moving the points drops them, and the parts would show every triangle
+    rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
+    rest_body = np.array(next(m for l, _, m in meshes if l == "body").vertices)
+    under, items = _tuck_under(install, settings, meshes, worn_items, painted, log)
+    own_n = {label: [np.array(part.vertex_normals) for part, _ in parts] for label, parts in painted.items()}
+    rest_n = {label: [rest_n[label][nn] for _, nn in parts] for label, parts in painted.items()}
+    # what is worked out again, and images that come many times over, are far larger than the rest
+    for part in (part for parts in painted.values() for part, _ in parts):
+        painter.looks.keep(part)
+        part._cache.clear()
+    for label, _, m in meshes:
+        m._cache.clear()
+        if label in painted:
+            m.visual = trimesh.visual.ColorVisuals()
+    return meshes, painted, painter.looks, rest_n, own_n, rest_body, under, items
+
+
 def build(install: Install, settings: dict, con, body: str, picks: dict, head: str | None,
           log=print, pose: str | None = None, weapon: int | None = None) -> tuple[Path, str]:
     """Assemble the figure; returns (glb path, figure name). Cached by its contents."""
@@ -497,44 +569,15 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     out.parent.mkdir(exist_ok=True)
     if out.exists() and out.stat().st_size > 0:
         return out, name
-    painter = skinpaint.Painter(install, settings, log)
-    if head:
-        pieces[2:2] = painter.extras(head, body)
-    meshes = []
-    for label, skin in pieces:
-        try:
-            meshes.append((label, skin, trimesh.load(str(export_skin(install, settings, skin, log)), force="mesh")))
-        except tools.ToolError as e:
-            if label in ("body", "head"):
-                raise
-            log(f"  skipped {Path(skin).name}: {str(e)[-200:]}")
-    # each item's own export, with its materials and colors, matched onto its plain meshes
-    painted = {}
-    for label, a in worn_items.items():
-        worn = [m for l, _, m in meshes if l == label]
-        if not worn:
-            continue
-        glb = export_worn(install, settings, a, body, log)
-        match = match_worn(_worn_parts(glb), np.vstack([m.vertices for m in worn]),
-                           np.concatenate([m.referenced_vertices for m in worn])) if glb else None
-        if match:
-            painted[label] = match
-        elif glb:
-            log(f"  {a['name']}: its painted model doesn't line up with the worn mesh, left unpainted")
-    for label, parts in _skin_parts(install, settings, painter, body, head, meshes, log).items():
-        painted[label] = parts
-    # their normals at rest: moving the points drops them, and the parts would show every triangle
-    rest_n = {label: skinpaint.smooth_normals(*_stacked(meshes, label)) for label in painted}
-    rest_body = np.array(next(m for l, _, m in meshes if l == "body").vertices)
-    keep_under = _tuck_under(install, settings, meshes, worn_items, painted, log, pose)
-    own_n = {id(part): np.array(part.vertex_normals) for parts in painted.values() for part, _ in parts}
+    dressed = _dressed(install, settings, body, head, pieces, worn_items, log)
+    meshes, painted, looks, rest_n, own_n, rest_body, under, items = dressed
     extra = []
     if pose:
         log(f"posing: {rig.POSES[pose]}")
         w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body)
         if w is not None:
             extra.append(("weapon", None, w))
-    keep_under()
+    undercloth.settle(under, meshes, items, posed=bool(pose))
     for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head") and l not in painted]:
         _plain_paint(m, SKIN_TONE)
     scene = trimesh.Scene()
@@ -554,8 +597,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         now, faces = _stacked(meshes, label)   # posed, or at rest
         now_n = skinpaint.smooth_normals(now, faces)
         for i, (part, nn) in enumerate(parts):
-            painter.looks.keep(part)
-            normals = skinpaint.turn_along(own_n[id(part)], rest_n[label][nn], now_n[nn])
+            normals = skinpaint.turn_along(own_n[label][i], rest_n[label][i], now_n[nn])
             part.vertices = now[nn]
             part.apply_transform(turn)
             skinpaint.set_normals(part, normals @ turn[:3, :3].T)
@@ -563,7 +605,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
             added += 1
     tmp = out.with_name(out.stem + ".part.glb")
     scene.export(str(tmp))
-    painter.looks.write(tmp)
+    looks.write(tmp)
     models.replace_file(tmp, out)
     log(f"figure assembled from {added} meshes" + (f": {', '.join(labels)}" if labels else "")
         + (f"; {len(painted.keys() & worn_items.keys())} of {len(worn_items)} items painted" if worn_items else ""))
@@ -647,7 +689,7 @@ def _worn_parts(glb: Path) -> list:
         sc = trimesh.load(str(glb), force="scene")
     except Exception:
         return []
-    out = []
+    out, tones = [], models.true_colors(glb)
     for node in sc.graph.nodes_geometry:
         T, g = sc.graph[node]
         m = sc.geometry.get(g)
@@ -658,6 +700,7 @@ def _worn_parts(glb: Path) -> list:
             m.remove_unreferenced_vertices()
             m.apply_transform(T)
             skinpaint.set_normals(m, skinpaint._unit(normals))      # the file's own, which a copy forgets
+            m.metadata["tone"] = models.color_on(tones.get(getattr(getattr(m.visual, "material", None), "name", None)), g)
             out.append(m)
     return out
 
@@ -681,8 +724,9 @@ def match_worn(parts: list, rest: np.ndarray, used: np.ndarray | None = None, wh
     rest = rest[index]
     tree = cKDTree(rest)
     kept, covered = [], []
-    for p in parts:
-        d, nn = tree.query(np.asarray(p.vertices), workers=-1)
+    ends = np.cumsum([len(p.vertices) for p in parts])[:-1]      # all in one go: starting the threads takes longest
+    near = tree.query(np.vstack([p.vertices for p in parts]), workers=-1)
+    for p, d, nn in zip(parts, *(np.split(x, ends) for x in near)):
         if np.mean(d < MATCH_M) >= 0.99:
             kept.append((p, index[nn]))
             covered.append(np.asarray(p.vertices))

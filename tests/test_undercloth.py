@@ -41,8 +41,8 @@ def test_the_top_layer_of_a_zone_hides_the_ones_below():
 
 
 def _tube(radius, height, shift=0.0):
-    m = trimesh.creation.cylinder(radius=radius, height=height, sections=48)
-    m = m.subdivide_to_size(0.03)
+    m = trimesh.creation.cylinder(radius=radius, height=height, sections=32)
+    m = m.subdivide_to_size(0.04)
     m.apply_translation([0, 0, shift])
     return m
 
@@ -91,7 +91,7 @@ def test_after_a_pose_what_sticks_out_goes_back():
 
 
 def test_a_bare_speck_is_not_an_opening():
-    grid = trimesh.creation.box(extents=[1, 1, 0.01]).subdivide_to_size(0.03)
+    grid = trimesh.creation.box(extents=[1, 1, 0.01]).subdivide_to_size(0.04)
     tri = grid.triangles
     mid = tri.mean(axis=1)
     hidden = mid[:, 0] < 0.2
@@ -183,3 +183,25 @@ def test_a_bump_in_a_fold_is_flattened_to_the_skin_around_it():
     flat = undercloth._stretched(out, spot, np.asarray(m.faces), patch)
     assert bump.any() and np.linalg.norm(flat[bump][:, :2], axis=1).max() < 0.081
     assert np.array_equal(flat[~bump], v[~bump])
+
+
+def test_an_outfit_is_tucked_in_once(tmp_path, monkeypatch):
+    def dressed():
+        meshes, zones, items, _ = _leg_in_pants(0.075)
+        return meshes, undercloth.tuck_once(tmp_path, meshes, zones, items, {"pants"})
+    first, (under, gone) = dressed()
+    monkeypatch.setattr(undercloth, "tuck", None)               # from the file this time
+    again, (kept, _) = dressed()
+    assert not gone and len(kept) == len(under) == 1
+    for (_, _, a), (_, _, b) in zip(first, again):
+        assert np.array_equal(a.vertices, b.vertices) and np.array_equal(a.faces, b.faces)
+    assert np.array_equal(kept[0].faces, under[0].faces) and np.array_equal(kept[0].moving, under[0].moving)
+    assert np.array_equal(kept[0].edge[kept[0].moving], under[0].edge[under[0].moving]) and kept[0].folds
+
+
+def test_points_of_one_spot_get_one_number():
+    from scsandbox.rig import same_spots
+    p = np.array([[0, 0, 0], [1, 2, 3], [0.000001, 0, 0], [1, 2, 3.1], [-5, 2, 3], [1, 2, 3]])
+    n = same_spots(p)
+    assert n[0] == n[2] and n[1] == n[5] and len(set(n)) == 4
+    assert len(set(same_spots(p * 1e6))) == 5                   # far apart: counted the long way

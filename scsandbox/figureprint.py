@@ -202,7 +202,7 @@ def keep_features(paint, colors: int, choose, log=print) -> bool:
     def dark_slot():
         f, skin = lab(), paint.slot[number(skins[0])[0]]
         chroma = np.hypot(f[:, 1], f[:, 2])
-        ok = (f[:, 0] < DARK_L) & ((chroma < DARK_CHROMA) | (f[:, 0] < 12)) & (_apart(f, f[skin][None]) >= APART_DE)
+        ok = (f[:, 0] < min(DARK_L, f[skin, 0])) & ((chroma < DARK_CHROMA) | (f[:, 0] < 12)) & (_apart(f, f[skin][None]) >= APART_DE)
         want = _lab(np.asarray(dark, float))
         return int(np.argmin(np.where(ok, _apart(f, want[None]), np.inf))) if ok.any() else None
     slot = dark_slot()

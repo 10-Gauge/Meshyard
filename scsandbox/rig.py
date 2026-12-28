@@ -129,6 +129,19 @@ def _quat(q):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
+def same_spots(points: np.ndarray, digits: int = 5) -> np.ndarray:
+    """A number for each point that points of the same spot share. (np.unique by rows takes
+    many times as long.)"""
+    at = np.rint(np.asarray(points, float) * 10 ** digits).astype(np.int64)
+    if not len(at):
+        return np.zeros(0, np.int64)
+    at -= at.min(axis=0)
+    size = at.max(axis=0) + 1
+    if float(size[0]) * float(size[1]) * float(size[2]) >= 2 ** 63:
+        return np.unique(at, axis=0, return_inverse=True)[1].reshape(-1)
+    return np.unique((at[:, 0] * size[1] + at[:, 1]) * size[2] + at[:, 2], return_inverse=True)[1].reshape(-1)
+
+
 class Clips:
     """Animation clips baked onto a body skeleton by cgf-converter (a glTF with the
     body skin and the game's .dba stance databases)."""

@@ -280,3 +280,56 @@ def test_a_visor_takes_the_tint_of_its_glass():
     doc = {"materials": [glass("0.1,0.2,0.5"), glass("1,1,1"), glass("0.1,0.2,0.5", "%USE_TINT_PALETTE")]}
     wearpaint.paint_doc(doc, b"", lambda p: None)
     assert [m["pbrMetallicRoughness"]["baseColorFactor"][:3] for m in doc["materials"]] == [[.1, .2, .5], [1, 1, 1], [1, 1, 1]]
+
+
+def test_parts_share_long_arrays_for_different_points():
+    shared = wearpaint._Shared()
+    a, b, c = (np.full((6, 2), v, np.float32) for v in (1, 2, 3))
+    assert shared.place(a, np.array([0, 1])) == 0
+    assert shared.place(b, np.array([2, 3])) == 0
+    assert shared.place(c, np.array([3, 4])) == 1               # point 3 already says something else
+    assert shared.place(a, np.array([1, 5])) == 0               # the same there
+    assert shared.arrays[0][:, 0].tolist() == [1, 1, 2, 2, 0, 1]
+
+
+def test_images_of_few_colors_get_a_palette_and_stay_the_same():
+    from PIL import Image
+    few = Image.fromarray(np.random.default_rng(0).integers(0, 3, (40, 40, 3), np.uint8) * 100)
+    many = Image.fromarray(np.random.default_rng(0).integers(0, 255, (40, 40, 3), np.uint8))
+    small = wearpaint._few_colors(few)
+    assert small.mode == "P" and small.convert("RGB").tobytes() == few.tobytes()
+    assert wearpaint._few_colors(many) is many
+
+
+@pytest.mark.parametrize("bent", [False, True])
+def test_compact_leaves_out_what_nothing_uses(bent):
+    from scsandbox import models, paints
+    doc, bin_ = {"buffers": [{"byteLength": 0}]}, b""
+    pos = np.arange(12, dtype=np.float32).reshape(4, 3)
+    bin_, p = paints._add_array(doc, bin_, pos, True)
+    bin_, _ = paints._add_array(doc, bin_, pos + 1, False)              # replaced, nothing uses it
+    bin_, w = paints._add_array(doc, bin_, np.ones((4, 4), np.float32), False)
+    bin_, i = paints._add_array(doc, bin_, np.array([0, 1, 2, 1, 2, 3], np.uint32), False, indices=True)
+    bin_, old = paints._add_texture(doc, bin_, b"unused image")
+    bin_, new = paints._add_texture(doc, bin_, b"image")
+    doc["textures"] = [doc["textures"][new]]
+    back = np.eye(4, dtype=np.float32)
+    back[3, 0] = -1.0                                                   # (in columns)
+    doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": 64})
+    doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126, "count": 1, "type": "MAT4"})
+    bin_ += back.tobytes()
+    doc |= {"meshes": [{"primitives": [{"attributes": {"POSITION": p, "WEIGHTS_0": w}, "indices": i}]}],
+            "nodes": [{"mesh": 0, "skin": 0}, {"translation": [3.0 if bent else 1.0, 0, 0]}],
+            "skins": [{"joints": [1], "inverseBindMatrices": len(doc["accessors"]) - 1}]}
+    out = wearpaint.compact(doc, bin_)
+    if bent:                                                            # its bones move it: left alone
+        assert out == bin_ and "skins" in doc
+        return
+    prim = doc["meshes"][0]["primitives"][0]
+    assert "skins" not in doc and "skin" not in doc["nodes"][0] and list(prim["attributes"]) == ["POSITION"]
+    assert np.array_equal(models._accessor(doc, out, prim["attributes"]["POSITION"]), pos)
+    faces = models._accessor(doc, out, prim["indices"])
+    assert faces.dtype == np.uint16 and faces.ravel().tolist() == [0, 1, 2, 1, 2, 3]
+    v = doc["bufferViews"][doc["images"][doc["textures"][0]["source"]]["bufferView"]]
+    assert out[v["byteOffset"]:v["byteOffset"] + v["byteLength"]] == b"image"
+    assert len(doc["accessors"]) == 2 and len(out) < 80 and doc["buffers"][0]["byteLength"] == len(out)

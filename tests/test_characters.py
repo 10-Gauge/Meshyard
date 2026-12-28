@@ -290,7 +290,8 @@ def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
     out, _ = characters.build(None, {}, None, "male", {"arms": 7}, None, log=lambda *_: None)
     parts = {g.visual.material.name.split("_")[0]: g for g in trimesh.load(str(out), force="scene").geometry.values()}
     assert parts["body"].visual.material.baseColorTexture is not None
-    assert next(iter(models.true_colors(out).values()))[""] == pytest.approx([.4, .2, .1])     # what a print uses
+    prints = {name.split("_")[0]: c[""] for name, c in models.true_colors(out).items()}     # what a print uses
+    assert prints["body"] == pytest.approx([.4, .2, .1]) and prints["cloth"] == pytest.approx([.1, .2, .3])
     assert patterns.of_part(parts["cloth"]) is not None
     n = parts["body"].vertex_normals                        # smooth, not one per triangle
     v = parts["body"].vertices
@@ -326,3 +327,24 @@ def test_both_sides_of_a_visor_keep_their_normals():
     assert np.allclose(np.linalg.norm(turned, axis=1), 1) and np.allclose(turned[0], -turned[3])
     # nothing known about the turn (a point without triangles): left as it is, never zero
     assert np.allclose(skinpaint.turn_along(n, n * 0, n * 0), n)
+
+
+def test_the_last_outfit_is_kept_for_its_other_poses(tmp_path, monkeypatch):
+    said = []
+
+    def dress(install, settings, body, head, pieces, worn_items, log):
+        said.append(body)
+        if body == "female":
+            log("  skipped a_hat.skin: no such file")
+        return {"body": body}, [len(said)]
+    monkeypatch.setattr(characters, "_dress", dress)
+    monkeypatch.setattr(characters, "_last_dressed", None)
+    monkeypatch.setattr(characters.models, "models_dir", lambda install: tmp_path)
+    ask = lambda body, pieces: characters._dressed(None, {}, body, None, pieces, {}, lambda *_: None)
+    first = ask("male", [("body", "a.skin")])
+    first[1].append("changed")                                      # posing changes what it gets
+    assert ask("male", [("body", "a.skin")]) == ({"body": "male"}, [1])
+    ask("male", [("body", "b.skin")])
+    ask("female", [("body", "c.skin")])
+    ask("female", [("body", "c.skin")])                             # something was missing: tried again
+    assert said == ["male", "male", "female", "female"]

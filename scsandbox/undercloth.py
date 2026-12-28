@@ -9,15 +9,19 @@ A covered part of a shirt is left out, as in the game.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import struct
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 from . import catalog, models, tools
 from .installs import Install
+from .rig import same_spots
 
 # The meshes name their zones by a hash. These are the ones a body has, named by comparing
 # the meshes with the zones their records list.
@@ -30,6 +34,7 @@ ZONES = {2432608691: "vneck_zone", 3955070026: "torso01_zone", 320886823: "torso
          3044089349: "torso04_zone", 522799459: "underwear_zone", 232552810: "hips_zone",
          3553630895: "underwear_top_zone",
          **{h: f"{side}_{name}_zone" for name, pair in _SIDES.items() for side, h in zip("lr", pair)}}
+VERSION = 1             # bump when tuck() changes, so that what tuck_once() kept is made again
 SINK_M = 0.012          # how far a layer goes under the next one (meters)
 SINK_SHARE = 0.35       # but no more of a thin part (a wrist, a toe) than this
 POKE_M = 0.06           # skin with its cloth no deeper than this below it sticks through
@@ -44,6 +49,7 @@ OPENING_M2 = 0.006      # a bare spot this big in covered skin is an opening in 
 SETTLE = 4              # times to look again after a pose
 FADE_M = 0.03           # from what is visible to the full depth
 VIEWS = 3               # directions something has to be seen from; one may be a gap between samples
+AT_ONCE = 6             # directions looked from at a time
 SEEN_CELL_M = 0.006     # how fine the check of what can be seen is
 
 
@@ -151,7 +157,8 @@ def seen(tri: np.ndarray, cell: float = SEEN_CELL_M, ask: np.ndarray | None = No
     points = points.astype(np.float32)
     mine = np.arange(len(points)) if ask is None else np.flatnonzero(ask[owner])
     views = np.zeros(len(tri), int)
-    for d in _directions():
+
+    def look(d):
         side = np.cross(d, [0.0, 1.0, 0.0] if abs(d[1]) < 0.9 else [1.0, 0.0, 0.0])
         side /= np.linalg.norm(side)
         x, y = points @ side.astype(np.float32), points @ np.cross(d, side).astype(np.float32)
@@ -160,10 +167,15 @@ def seen(tri: np.ndarray, cell: float = SEEN_CELL_M, ask: np.ndarray | None = No
         depth = points @ d.astype(np.float32)
         front = np.full(at.max() + 1, -np.inf, np.float32)
         np.maximum.at(front, at, depth)
-        views[np.unique(owner[mine[depth[mine] >= front[at[mine]] - cell * 0.5]])] += 1
-        mine = mine[views[owner[mine]] < enough]     # the rest still to be seen
-        if not len(mine):
-            break
+        return np.unique(owner[mine[depth[mine] >= front[at[mine]] - cell * 0.5]])
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        ways = _directions()
+        for k in range(0, len(ways), AT_ONCE):
+            for shown in pool.map(look, ways[k:k + AT_ONCE]):
+                views[shown] += 1
+            mine = mine[views[owner[mine]] < enough]     # the rest still to be seen
+            if not len(mine):
+                break
     return views >= enough
 
 
@@ -276,6 +288,16 @@ class Under:
         v[self.moving] -= n * np.minimum(want, room)[:, None]
         mesh.vertices = v
 
+    @classmethod
+    def again(cls, mesh, faces: np.ndarray, edge: np.ndarray, folds: bool) -> "Under":
+        """One of a mesh that was tucked in before."""
+        self = cls.__new__(cls)
+        self.mesh, self.faces, self.folds = mesh, faces, folds
+        self.moving = np.unique(np.asarray(mesh.faces)[faces])
+        self.edge = np.full(len(mesh.vertices), np.inf)
+        self.edge[self.moving] = edge
+        return self
+
     def _way_in(self) -> tuple[np.ndarray, np.ndarray]:
         """(the way out, how far they can go in) at the points to move, evened out: the two
         sides of a hem have to move together, or it crumples."""
@@ -313,8 +335,7 @@ class Under:
         start = sum(len(t) for t in tri[:at])
         f = np.asarray(self.mesh.faces)
         v = np.array(self.mesh.vertices, float)
-        _, spot = np.unique(np.round(v, 6), axis=0, return_inverse=True)
-        spot = spot.reshape(-1)
+        spot = same_spots(v, 6)
         free = np.zeros(len(v), bool)
         free[self.moving] = True
         free = np.bincount(spot, ~(free & (self.edge > FADE_M))) == 0      # with all its copies
@@ -528,6 +549,50 @@ def tuck(meshes: list, zones: dict[int, list], items: dict[str, dict], soft: set
     return skin, gone
 
 
+def tuck_once(folder: Path, meshes: list, zones: dict[int, list], items: dict[str, dict], soft: set[str]) -> tuple[list, dict[int, np.ndarray]]:
+    """tuck(), kept in folder: an outfit lies the same way under every pose."""
+    said = hashlib.md5(repr((VERSION, sorted(soft), sorted(zones.items()), [l for l, _, _ in meshes], sorted(
+        (l, sorted((z, n, sorted(v)) for z, (n, v) in c.items())) for l, c in items.items()))).encode())
+    for _, _, m in meshes:
+        said.update(np.ascontiguousarray(m.vertices))
+        said.update(np.ascontiguousarray(m.faces))
+    kept = folder / f"under_{said.hexdigest()[:16]}.npz"
+    try:
+        with np.load(kept) as f:
+            data = dict(f)
+        gone = {}
+        for k, (_, _, m) in enumerate(meshes):
+            if f"at{k}" in data:
+                v = np.array(m.vertices, float)
+                v[data[f"at{k}"]] = data[f"to{k}"]
+                m.vertices = v
+            if f"gone{k}" in data:
+                gone[k] = data[f"gone{k}"]
+                m.faces = np.asarray(m.faces)[~gone[k]]
+        return [Under.again(meshes[k][2], data[f"faces{k}"], data[f"edge{k}"], bool(soft))
+                for k in range(len(meshes)) if f"faces{k}" in data], gone
+    except (OSError, ValueError, KeyError, IndexError, EOFError, zipfile.BadZipFile):
+        pass
+    before = [np.array(m.vertices, float) for _, _, m in meshes]
+    under, gone = tuck(meshes, zones, items, soft)
+    data = {f"gone{k}": g for k, g in gone.items()}
+    for k, (_, _, m) in enumerate(meshes):
+        at = np.flatnonzero((np.asarray(m.vertices) != before[k]).any(axis=1))
+        if len(at):
+            data |= {f"at{k}": at, f"to{k}": np.asarray(m.vertices)[at]}
+        for u in under:
+            if u.mesh is m:
+                data |= {f"faces{k}": u.faces, f"edge{k}": u.edge[u.moving]}
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        part = kept.with_suffix(".part.npz")
+        np.savez(part, **data)
+        part.replace(kept)
+    except OSError:
+        pass                    # worked out again next time
+    return under, gone
+
+
 def settle(under: list, meshes: list, items: dict[str, dict], posed: bool = True) -> None:
     """The last step of a figure: put skin that a pose pushed out through the clothes back
     under them, and flatten what still shows. under: from tuck()."""
@@ -547,8 +612,8 @@ def _pieces(tri: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     n = len(tri)
     if not n:
         return np.zeros(0, int), np.zeros(0)
-    _, spot = np.unique(np.round(tri.reshape(-1, 3), 5), axis=0, return_inverse=True)
-    link = coo_matrix((np.ones(3 * n), (np.repeat(np.arange(n), 3), n + spot.reshape(-1))), shape=(n + spot.max() + 1,) * 2)
+    spot = same_spots(tri.reshape(-1, 3))
+    link = coo_matrix((np.ones(3 * n), (np.repeat(np.arange(n), 3), n + spot)), shape=(n + spot.max() + 1,) * 2)
     piece = connected_components(link, directed=False)[1][:n]
     return piece, np.bincount(piece, _area(tri))[piece]
 

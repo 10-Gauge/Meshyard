@@ -19,6 +19,7 @@ import numpy as np
 
 from . import models, tools, wearpaint
 from .installs import Install
+from .rig import same_spots
 
 HEADS = "Objects/Characters/Human/heads"
 # Eyebrows of the game's default man and woman, for the heads that come without any (the
@@ -179,13 +180,13 @@ class Looks:
     def __init__(self):
         self.by_name: dict[str, dict] = {}
         self.images: dict[str, tuple[bytes, str]] = {}
+        self.kept: dict[str, str] = {}
 
-    def add(self, name: str, image: str | None = None, color=None, mask: bool = False, note: bool = False) -> str:
+    def add(self, name: str, image: str | None = None, color=None, mask: bool = False) -> str:
         """A material for a part: an image of self.images, the one color (linear) a print
-        gives it, whether the image's alpha cuts it out, and whether the image itself has
-        notes for the print."""
+        gives it, and whether the image's alpha cuts it out."""
         name = f"{name}_{len(self.by_name)}"
-        self.by_name[name] = {"image": image, "color": color, "mask": mask, "print": color is not None and not note}
+        self.by_name[name] = {"image": image, "color": color, "mask": mask, "print": color is not None}
         return name
 
     def picture(self, key: str, color: np.ndarray, alpha: np.ndarray | None = None) -> str:
@@ -208,13 +209,25 @@ class Looks:
         note = getattr(image, "info", None) or {}
         if PATTERN_TONE not in note:
             return
-        data = wearpaint.noted_png(image, {k: v for k, v in note.items() if isinstance(v, str)})
-        key = hashlib.md5(data).hexdigest()
-        self.images[key] = (data, "image/png")
+        color = part.metadata.get("tone") or [float(v) for v in note[PATTERN_TONE].split()] or None
+        shine = getattr(mat, "metallicRoughnessTexture", None)
         mat = mat.copy()
-        mat.baseColorTexture, mat.name = None, self.add(
-            mat.name or "worn", key, [float(v) for v in note[PATTERN_TONE].split()], note=True)
+        mat.name = self.add(mat.name or "worn", self._once(image, note), color)
+        if shine is not None:
+            self.by_name[mat.name]["shine"] = self._once(shine, {})
+        mat.baseColorTexture = mat.metallicRoughnessTexture = None
         part.visual.material = mat
+
+    def _once(self, image, note: dict) -> str:
+        """The key of a PIL image in self.images, written the first time: parts that share
+        one each bring a copy."""
+        note = {k: v for k, v in note.items() if isinstance(v, str)}
+        seen = hashlib.md5(image.tobytes() + repr((image.size, image.mode, image.getpalette(), sorted(note.items()))).encode()).hexdigest()
+        if seen not in self.kept:
+            data = wearpaint.noted_png(image, note)
+            self.kept[seen] = hashlib.md5(data).hexdigest()
+            self.images[self.kept[seen]] = (data, "image/png")
+        return self.kept[seen]
 
     def write(self, glb: Path) -> None:
         """Give the materials of a finished figure their textures and print colors."""
@@ -227,18 +240,20 @@ class Looks:
             look = self.by_name.get(m.get("name") or "")
             if not look or not look["image"]:
                 continue
-            if look["image"] not in made:
-                data, mime = self.images[look["image"]]
-                bin_, made[look["image"]] = _add_texture(doc, bin_, data)
-                doc["images"][-1]["mimeType"] = mime
-            m.setdefault("pbrMetallicRoughness", {})["baseColorTexture"] = {"index": made[look["image"]]}
+            for slot, key in (("baseColorTexture", look["image"]), ("metallicRoughnessTexture", look.get("shine"))):
+                if key and key not in made:
+                    data, mime = self.images[key]
+                    bin_, made[key] = _add_texture(doc, bin_, data)
+                    doc["images"][-1]["mimeType"] = mime
+                if key:
+                    m.setdefault("pbrMetallicRoughness", {})[slot] = {"index": made[key]}
             if look["color"] is not None:
                 m.setdefault("extras", {})[wearpaint.SHOWN] = [round(float(v), 5) for v in look["color"]]
             if look["mask"]:
                 m.update(alphaMode="MASK", alphaCutoff=CUTOFF, doubleSided=True)
             elif look["print"]:
                 m.setdefault("extras", {})[models.TONE] = {"": [round(float(v), 5) for v in look["color"]]}
-        models._write_glb(glb, doc, bin_, version)
+        models._write_glb(glb, doc, wearpaint.compact(doc, bin_), version)
 
 
 def _material(name: str, color=(1.0, 1.0, 1.0), metal: bool = False, rough: float = 0.6):
@@ -560,8 +575,7 @@ def _shows(alpha: np.ndarray, tri: np.ndarray) -> np.ndarray:
 def smooth_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     """Vertex normals that carry on over the seams where points of one spot are listed twice.
     The two sides of a pane (a visor) share their spots but keep their own."""
-    _, spot = np.unique(np.round(vertices, 5), axis=0, return_inverse=True)
-    spot = spot.reshape(-1)
+    spot = same_spots(vertices)
     t = vertices[faces]
     n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
     total, size, own = np.zeros((spot.max() + 1, 3)), np.zeros(spot.max() + 1), np.zeros((len(vertices), 3))
