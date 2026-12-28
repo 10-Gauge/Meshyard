@@ -257,6 +257,21 @@ def test_a_triangle_with_two_layers_shows_the_blend_map(tmp_path):
     assert not doc.get("images")
 
 
+def test_a_thin_line_of_stitches_leaves_a_color_edge_whole():
+    look = np.zeros((64, 64), np.uint8)
+    look[32:] = 1                                       # two colors, half and half
+    colors = np.array([[1, 1, 1], [0, 0, .5], [0, 0, 0], [0, 0, 0]], np.float32)
+    uv, faces = np.array([[0, 0], [1, 0], [0, 1]], float), np.array([[0, 1, 2]])
+    stitches, logo = np.ones((64, 64, 4)) * [.5, .5, .5, 0], np.ones((64, 64, 4)) * [.8, 0, 0, 0]
+    stitches[4:7, :, 3] = 1
+    logo[4:, :, 3] = 1
+    matters = lambda sheet: wearpaint.edge_matters_more(look, colors, uv, sheet, uv, faces, 0)  # noqa: E731
+    assert matters(stitches).all() and not matters(logo).any()
+    # ink over the edge hides it, also in the color of the layer
+    logo[..., :3] = 1
+    assert not matters(logo).any()
+
+
 def test_worn_models_with_older_colors_are_made_again(tmp_path, monkeypatch):
     glb, doc, bin_ = _doc(tmp_path, JACKET)
     models._write_glb(glb, doc, bin_, 2)

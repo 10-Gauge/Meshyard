@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -183,6 +184,43 @@ def _run(exe: Path, settings: dict, command: str, install, cwd: Path | None, tim
         tail = (proc.stderr or proc.stdout).strip()[-2000:]
         raise ToolError(f"{' '.join(argv[:4])} ... failed ({proc.returncode}):\n{tail}")
     return proc.stdout
+
+
+CALL_GB = 1.5       # memory a StarBreaker run may take: about 0.9 for the archive's file list
+
+
+def side_by_side(jobs: list) -> None:
+    """Do light tool work ahead, a few at a time: nearly all of a StarBreaker run's time goes
+    to opening the archive. What fails is left to the place that needs it, which tells why."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def quietly(job):
+        try:
+            job()
+        except Exception:
+            pass
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max(1, min(4, int(_free_gb() / CALL_GB)))) as pool:
+            list(pool.map(quietly, jobs))
+
+
+def _free_gb() -> float:
+    """Free memory, or enough for two runs where it can't be told."""
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                        *((n, ctypes.c_ulonglong) for n in ("total", "free", "c", "d", "e", "f", "g"))]
+        s = Status(ctypes.sizeof(Status))
+        return s.free / 2 ** 30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)) else 2 * CALL_GB
+    except (AttributeError, OSError):
+        return 2 * CALL_GB
+
+
+def any_case(path: str) -> str:
+    """A regular expression for a path in the archive, whichever slashes it is listed with."""
+    return r"[\\/]".join(re.escape(p) for p in path.replace("\\", "/").split("/"))
 
 
 # --- updating the tools themselves -------------------------------------------

@@ -24,7 +24,7 @@ import numpy as np
 from . import models, tools
 from .installs import Install
 
-VERSION = 6         # bump when these colors change, so painted models are exported again
+VERSION = 7         # bump when these colors change, so painted models are exported again
 METAL_SPEC = 0.2    # a specular color this bright is metal: the color you see
 PLAIN_SPEC = 0.04   # what anything that isn't metal reflects
 # The blend map's red, green and blue place layers 1 to 3 and what they leave is layer 4.
@@ -175,6 +175,26 @@ def layer_image(mask: np.ndarray, present: list[int]) -> np.ndarray:
     return np.asarray(present, np.uint8)[np.argmax(weight, axis=0)]
 
 
+def _on_faces(image: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """What an image (H x W...) shows at some spots spread over each triangle."""
+    n = 12
+    a, b = np.array([(i + 1 / 3, j + 1 / 3) for i in range(n) for j in range(n - i)]).T / n
+    at = np.einsum("sw,twc->tsc", np.stack([a, b, 1 - a - b], axis=1), np.nan_to_num(uv)[faces].astype(float)) % 1.0
+    h, w = image.shape[:2]
+    return image[(at[..., 1] * h).astype(int).clip(0, h - 1), (at[..., 0] * w).astype(int).clip(0, w - 1)]
+
+
+def edge_matters_more(look: np.ndarray, colors: np.ndarray, uv: np.ndarray, sheet: np.ndarray, decal_uv: np.ndarray,
+                      faces: np.ndarray, layer: int) -> np.ndarray:
+    """Which triangles would lose more in one layer's color with their decal than without
+    it: a line of stitches runs beside many a color edge. look: a layer image, colors: of
+    the layers, sRGB, uv: on the look."""
+    under, ink = colors[_on_faces(look, uv, faces)], _on_faces(sheet, decal_uv, faces)
+    cover = ink[..., 3]
+    edge = (np.abs(under - colors[layer]).sum(axis=2) * (1 - cover)).mean(axis=1)
+    return edge > 1.2 * (np.abs(ink[..., :3] - under).sum(axis=2) * cover).mean(axis=1)
+
+
 def _image_width(pos: np.ndarray, uv: np.ndarray, faces: np.ndarray) -> float:
     """How wide a whole image is on these triangles (meters)."""
     def area(p):
@@ -316,8 +336,9 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
             mats.append(m)
         return made[key]
 
-    def lay(p: dict, mi: int, color: list[float], metal: bool, faces) -> list[dict]:
-        """The part in a layer's color, the triangles with a decal on them split off."""
+    def lay(p: dict, mi: int, color: list[float], metal: bool, faces, pattern=None) -> list[dict]:
+        """The part in a layer's color, the triangles with a decal on them split off.
+        pattern: where the blend map shows too, its (image, colors, uv, this layer)."""
         nonlocal bin_
         plain = {**p, "material": material(mi, color, metal)}
         path, at = decal_sheet_path(mats[mi]), (p.get("attributes") or {}).get("COLOR_0")
@@ -334,6 +355,9 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
         if path not in inked:       # (adding up a large sheet once per part took most of the time)
             inked[path] = _totals(sheet[..., 3] >= SEEN)
         hit = _share_of_box(inked[path], uv, faces) > 0
+        if pattern and hit.any():
+            look, colors, at, k = pattern
+            hit[hit] = ~edge_matters_more(look, colors, at, sheet, uv, faces[hit], k)
         if not hit.any():
             return [plain]
         mark = dict(plain)
@@ -401,7 +425,8 @@ def paint_doc(doc: dict, bin_: bytes, load_mask, load_means=lambda layer: None,
                     part = dict(p)
                     if not sel.all():
                         bin_, part["indices"] = _add_array(doc, bin_, faces[sel].reshape(-1), False, indices=True)
-                    laid = lay(part, mi, *layers[int(k)], faces[sel])
+                    shades = np.array([_srgb(layers[i][0]) if i in layers else (0, 0, 0) for i in range(4)], np.float32)
+                    laid = lay(part, mi, *layers[int(k)], faces[sel], (looks[key], shades, at, int(k)) if patterned else None)
                     prims += laid
                     if patterned and not (len(laid) == 1 and _is_marked(marked, laid[0])):
                         f = models._accessor(doc, bin_, laid[0]["indices"]).reshape(-1, 3).astype(np.uint32)
@@ -622,18 +647,44 @@ def noted_png(image, note: dict | None = None) -> bytes:
     return buf.getvalue()
 
 
-def _texture(install: Install, settings: dict, path: str) -> np.ndarray:
-    """A game texture as an H x W x 3 array in 0..1 (decoded once per game build)."""
-    from PIL import Image
+def _texture_file(install: Install, settings: dict, path: str, end: str = ".png") -> Path:
+    """A game texture as PNG (decoded once per game build)."""
     rel = path.replace("\\", "/").removeprefix("Data/")
     rel = rel.rsplit(".", 1)[0] + ".dds"
-    png = models.models_dir(install) / "masks" / (models._safe(rel[-110:]) + ".png")
+    png = models.models_dir(install) / "masks" / (models._safe(rel[-110:]) + end)
     if not png.is_file():
         png.parent.mkdir(parents=True, exist_ok=True)
         tmp = png.with_name(png.stem + ".part.png")
         tools.run(settings, "decode_stencil", install, input="Data\\" + rel.replace("/", "\\"), out=str(tmp))
         tmp.replace(png)
-    return np.asarray(Image.open(png).convert("RGB"), np.float32) / 255.0
+    return png
+
+
+def _texture(install: Install, settings: dict, path: str) -> np.ndarray:
+    """A game texture as an H x W x 3 array in 0..1."""
+    from PIL import Image
+    return np.asarray(Image.open(_texture_file(install, settings, path)).convert("RGB"), np.float32) / 255.0
+
+
+def layer_files(install: Install, path: str, submaterial: str) -> list[str]:
+    """The textures whose average colors a layer needs, if its material file is there."""
+    src = models._find_case_insensitive(models.models_dir(install) / "masks" / "layers",
+                                        "Data/" + path.replace("\\", "/").removeprefix("Data/")) if path else None
+    slots = layer_textures(src.read_text(encoding="utf-8", errors="replace"), submaterial) if src else {}
+    return [slots[s] for s in ("TexSlot1", "TexSlot6") if slots.get(s)]
+
+
+def textures_of(glb: Path, install: Install) -> set[tuple[str, str]]:
+    """What paint_worn() will ask _texture_file() for: {(game path, end of the file name)}."""
+    out = set()
+    for m in models._read_glb(glb)[0].get("materials") or []:
+        if str((m.get("extras") or {}).get("shader") or "").lower() != "layerblend_v2":
+            continue
+        out |= {(p, end) for p, end in ((blend_map_path(m), ".png"), (decal_sheet_path(m), ".decals.png")) if p}
+        for la in _semantic(m).get("layer_manifest") or []:
+            if la.get("name") in LAYERS:
+                out |= {(p, ".png") for p in layer_files(install, la.get("path") or "", la.get("submaterial_name") or "")}
+    return out
 
 
 def _sheet_loader(install: Install, settings: dict, log):
@@ -641,15 +692,8 @@ def _sheet_loader(install: Install, settings: dict, log):
     from PIL import Image
 
     def load(path: str):
-        rel = path.replace("\\", "/").removeprefix("Data/").rsplit(".", 1)[0] + ".dds"
-        png = models.models_dir(install) / "masks" / (models._safe(rel[-110:]) + ".decals.png")
         try:
-            if not png.is_file():
-                png.parent.mkdir(parents=True, exist_ok=True)
-                tmp = png.with_name(png.stem + ".part.png")
-                tools.run(settings, "decode_stencil", install, input="Data\\" + rel.replace("/", "\\"), out=str(tmp))
-                tmp.replace(png)
-            return np.asarray(Image.open(png).convert("RGBA"), np.float32) / 255.0
+            return np.asarray(Image.open(_texture_file(install, settings, path, ".decals.png")).convert("RGBA"), np.float32) / 255.0
         except (tools.ToolError, OSError, ValueError) as e:
             log(f"  no decals {path.rsplit('/', 1)[-1]}: {str(e)[-150:]}")
             return None

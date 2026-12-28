@@ -116,10 +116,14 @@ def heads(install: Install, settings: dict, body: str) -> list[dict]:
     return out
 
 
+def _skin_file(install: Install, skin: str) -> Path:
+    rel = skin.replace("\\", "/").removeprefix("Data/")
+    return models.models_dir(install) / "skins" / (re.sub(r"[^A-Za-z0-9._-]+", "_", rel)[:150] + ".glb")
+
+
 def export_skin(install: Install, settings: dict, skin: str, log=print) -> Path:
     """One worn mesh as GLB in the body's bind pose (cached per build)."""
-    rel = skin.replace("\\", "/").removeprefix("Data/")
-    out = models.models_dir(install) / "skins" / (re.sub(r"[^A-Za-z0-9._-]+", "_", rel)[:150] + ".glb")
+    rel, out = skin.replace("\\", "/").removeprefix("Data/"), _skin_file(install, skin)
     out.parent.mkdir(exist_ok=True)
     if out.exists() and out.stat().st_size > 0:
         return out
@@ -162,7 +166,7 @@ def export_rig(install: Install, settings: dict, skin: str, log=print):
     out = models.models_dir(install) / "skins" / (re.sub(r"[^A-Za-z0-9._-]+", "_", rel)[:150] + ".rig.glb")
     if not (out.exists() and out.stat().st_size > 0):
         try:
-            models._convert_raw(install, settings, rel, out)
+            models._convert_raw(install, settings, rel, out, extracted=True)
         except tools.ToolError as e:
             log(f"  no skeleton for {Path(rel).name}: {str(e)[-150:]}")
             return None
@@ -279,9 +283,9 @@ def stance_clips(install: Install, settings: dict, body: str, log=print):
             folder = BODIES[body]["folders"][0].strip("/")
             anims = f"Data/Animations/Characters/Human/{folder}"
             log("reading the game's stance animations (first time only)")
-            for flt in (f"Data/{skin.rsplit('/', 1)[0]}/{Path(skin).stem}.skin*", f"Data/{SKELETONS[body]}",
-                        *(f"{anims}/{d}" for d in STANCE_DBAS)):
-                tools.run(settings, "extract_files", install, out=str(work), filter=flt)
+            want = "|".join([tools.any_case(f"Data/{skin}") + "m?", *(tools.any_case(p) for p in (
+                f"Data/{SKELETONS[body]}", *(f"{anims}/{d}" for d in STANCE_DBAS)))])
+            tools.run(settings, "extract_many", install, out=str(work), regex=f"(?i)(?:{want})$")
             data = models._find_case_insensitive(work, "Data")
             src = models._find_case_insensitive(work, "Data/" + skin)
             params = models._find_case_insensitive(work, "Data/" + SKELETONS[body])
@@ -349,6 +353,8 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
     if rest_body is None:
         rest_body = next(m for l, _, m in meshes if l == "body").vertices.copy()
     body_tree, rigged = None, []
+    tools.side_by_side([lambda s=s: export_rig(install, settings, s, lambda *_: None) for l, s, _ in meshes
+                        if l != "body" and not _skin_file(install, s).with_suffix(".rig.glb").exists()])
     for label, skin, m in meshes:
         r = body_rig if label == "body" else export_rig(install, settings, skin, log)
         rows = _rows(m, r.count) if r is not None else None
@@ -522,10 +528,40 @@ def _dressed(install, settings, body: str, head: str | None, pieces: list, worn_
     return out
 
 
+def _fetch(install, settings, painter, pieces: list, worn_items: dict, body: str, head: str | None) -> None:
+    """Get what an outfit needs from the game's archive that isn't there yet, several at once."""
+    folder = models.models_dir(install) / "skins"
+    skins = [s for _, s in pieces]
+    if any(s in (skinpaint.BROWS[body][0], skinpaint.LASHES[body]) for s in skins):
+        skins.append(skinpaint.BROWS[body][1])      # the head they were made on
+    quiet = lambda *_: None  # noqa: E731
+    jobs = [lambda s=s: export_skin(install, settings, s, quiet) for s in dict.fromkeys(skins) if not _skin_file(install, s).exists()]
+    root = catalog.build_dir(install) / "extracted"
+    folders = {s.replace("\\", "/").removeprefix("Data/").rsplit("/", 1)[0].lower() for _, s in pieces
+               if not all(models._find_case_insensitive(root, "Data/" + s.replace("\\", "/").removeprefix("Data/") + end) for end in ("", "m"))}
+    if folders:         # for their skeletons and zones
+        found = "|".join(tools.any_case(f) for f in sorted(folders))
+        jobs.append(lambda: tools.run(settings, "extract_many", install, out=str(root), regex=rf"(?i)data[\\/](?:{found})[\\/][^\\/]*$"))
+    worn = [a for a in worn_items.values() if _worn_tag(install, a, body) and not _worn_file(install, a, body).exists()]
+    jobs += [lambda a=a: _worn_raw(install, settings, a, body) for a in worn]
+    try:
+        jobs += painter.texture_jobs(pieces, head, body)
+        tools.side_by_side(jobs)
+        textures = set()
+        for a in worn:
+            raw = _worn_file(install, a, body).with_suffix(".raw.glb")
+            textures |= wearpaint.textures_of(raw, install) if raw.exists() else set()
+        tools.side_by_side([lambda p=p, end=end: wearpaint._texture_file(install, settings, p, end) for p, end in sorted(textures)])
+    except (tools.ToolError, OSError, ValueError, KeyError, ET.ParseError):
+        pass            # asked for again where it's needed
+
+
 def _dress(install, settings, body: str, head: str | None, pieces: list, worn_items: dict, log) -> tuple:
     pieces, painter = [*pieces], skinpaint.Painter(install, settings, log)
+    painter.fetch(head, body, BODIES[body]["body"])
     if head:
         pieces[2:2] = painter.extras(head, body)
+    _fetch(install, settings, painter, pieces, worn_items, body, head)
     meshes = []
     for label, skin in pieces:
         try:
@@ -760,6 +796,25 @@ def _skin_parts(install, settings, painter, body: str, head: str | None, meshes:
     return out
 
 
+def _worn_tag(install, asset: dict, body: str) -> str | None:
+    tag = models.worn_geometry_tag(models._record(install, asset), body)
+    return tag if tag and tag.lower() == body else None
+
+
+def _worn_file(install, asset: dict, body: str) -> Path:
+    return models.models_dir(install) / "skins" / f"{models._safe(asset['record'])}.{body}.worn{WORN_VERSION}.glb"
+
+
+def _worn_raw(install, settings, asset: dict, body: str) -> None:
+    """export_worn() before it is colored."""
+    raw = _worn_file(install, asset, body).with_suffix(".raw.glb")
+    raw.parent.mkdir(exist_ok=True)
+    part = raw.with_suffix(".part.glb")
+    tools.run(settings, "export_worn", install, name=asset["record"], out=str(part), extra=["--geometry-tag", _worn_tag(install, asset, body)])
+    if part.exists() and part.stat().st_size > 0:
+        part.replace(raw)
+
+
 def export_worn(install: Install, settings: dict, asset: dict, body: str, log=print) -> Path | None:
     """The item as worn on this body, with its materials and the colors of its own color
     version (cached per build), or None when the item or the tools can't give one.
@@ -767,15 +822,18 @@ def export_worn(install: Install, settings: dict, asset: dict, body: str, log=pr
     Armor and clothing records keep a loot crate as their main model. The worn piece and
     its tint palette are the record's Male or Female sub-geometry, which StarBreaker 0.4.0
     and later export with --geometry-tag."""
-    tag = models.worn_geometry_tag(models._record(install, asset), body)
-    if not tag or tag.lower() != body:
+    if not _worn_tag(install, asset, body):
         return None
-    out = models.models_dir(install) / "skins" / f"{models._safe(asset['record'])}.{body}.worn{WORN_VERSION}.glb"
+    out = _worn_file(install, asset, body)
     out.parent.mkdir(exist_ok=True)
     if out.exists() and out.stat().st_size > 0:
         return out
     try:
-        tools.run(settings, "export_worn", install, name=asset["record"], out=str(out), extra=["--geometry-tag", tag])
+        raw = out.with_suffix(".raw.glb")
+        if not raw.exists():
+            _worn_raw(install, settings, asset, body)
+        if raw.exists():
+            raw.replace(out)
     except tools.ToolError as e:
         if "geometry-tag" in str(e) or "geometry_tag" in str(e):
             log("  this StarBreaker can't export worn armor colors (update the tools): left unpainted")

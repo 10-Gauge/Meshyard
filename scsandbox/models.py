@@ -458,15 +458,18 @@ def complete_weapon(glb: Path, install: Install, settings: dict, asset: dict, lo
     return replaced
 
 
-def _convert_raw(install: Install, settings: dict, geo_path: str, out: Path) -> Path:
+def _convert_raw(install: Install, settings: dict, geo_path: str, out: Path, extracted: bool = False) -> Path:
+    """extracted: use the files of a worn mesh (.skin and .skinm) if they are there already."""
     geo_path = geo_path.replace("\\", "/").lstrip("/")
     if not geo_path.lower().startswith("data/"):
         geo_path = "Data/" + geo_path
     folder = geo_path.rsplit("/", 1)[0]
     extract_root = catalog.build_dir(install) / "extracted"
-    # Pull the whole folder: CryEngine splits meshes across .cga/.cgam/.cgf/.cgfm files.
-    tools.run(settings, "extract_files", install, out=str(extract_root), filter=f"{folder}/*")
-    src = _find_case_insensitive(extract_root, geo_path)
+    src = _find_case_insensitive(extract_root, geo_path) if extracted and _find_case_insensitive(extract_root, geo_path + "m") else None
+    if src is None:
+        # Pull the whole folder: CryEngine splits meshes across .cga/.cgam/.cgf/.cgfm files.
+        tools.run(settings, "extract_files", install, out=str(extract_root), filter=f"{folder}/*")
+        src = _find_case_insensitive(extract_root, geo_path)
     if src is None:
         # The archive's filter is case-sensitive and some records spell paths in lower
         # case (objects/characters/...): find the file's real spelling by its name.

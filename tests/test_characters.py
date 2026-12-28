@@ -81,6 +81,7 @@ def test_figure_wears_the_items_own_colors(monkeypatch, tmp_path):
 
     item = {"id": 7, "name": "Arms", "record": "kap_arms_01_01_10",
             "geometry": json.dumps(["Objects/Characters/Human/male_v7/armor/kap/m_arms.skin"])}
+    monkeypatch.setattr(characters, "_fetch", lambda *_: None)
     monkeypatch.setattr(characters, "export_skin", export_skin)
     monkeypatch.setattr(characters, "export_worn", export_worn)
     monkeypatch.setattr(catalog, "get", lambda con, aid: item)
@@ -262,6 +263,52 @@ def test_a_worn_mesh_loads_without_its_spare_points(tmp_path):
     assert total == 11 and used.tolist() == list(range(3, 11)) and np.allclose(m.vertices, box.vertices)
 
 
+def test_an_outfits_files_come_from_the_game_a_few_at_a_time(tmp_path, monkeypatch):
+    from scsandbox import catalog, config, models, skinpaint, tools
+    ran = []
+
+    def run(settings, command, install=None, **v):
+        ran.append(command)
+        if command in ("export_skin", "export_worn"):
+            open(v["out"], "wb").write(b"glb")
+        elif command == "extract_many":
+            import re
+            for name in ("m_arms.skin", "m_arms.skinm", "m_body.skin", "m_body.skinm"):
+                path = f"Data/Objects/{'body' if 'body' in name else 'Arms'}/{name}"
+                assert re.search(v["regex"], path.replace("/", "\\")) and re.search(v["regex"], path.lower())
+                to = tmp_path / "extracted" / path
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(b"x")
+            assert not re.search(v["regex"], "Data/Objects/Arms/other/x.skin")
+        return ""
+    monkeypatch.setattr(tools, "run", run)
+    monkeypatch.setattr(models, "models_dir", lambda install: tmp_path)
+    monkeypatch.setattr(catalog, "build_dir", lambda install: tmp_path)
+    monkeypatch.setattr(characters, "_worn_tag", lambda *_: "Male")
+    monkeypatch.setattr(characters.wearpaint, "textures_of", lambda *_: set())
+    monkeypatch.setattr(skinpaint.Painter, "texture_jobs", lambda *_: [])
+    (tmp_path / "skins").mkdir()
+    settings, pieces = config.DEFAULTS, [("body", "Objects/body/m_body.skin"), ("arms_x", "objects/arms/m_arms.skin")]
+    painter, items = skinpaint.Painter(None, settings), {"arms_x": {"record": "x", "name": "Arms"}}
+    characters._fetch(None, settings, painter, pieces, items, "male", None)
+    assert sorted(ran) == ["export_skin", "export_skin", "export_worn", "extract_many"]
+    monkeypatch.setattr(characters.wearpaint, "paint_worn", lambda *_: 0)
+    monkeypatch.setattr(models, "clean_wear", lambda *_: 0)
+    assert characters.export_worn(None, settings, items["arms_x"], "male").read_bytes() == b"glb"
+    characters._fetch(None, settings, painter, pieces, items, "male", None)
+    assert len(ran) == 4                                    # nothing is asked for twice
+
+
+def test_work_ahead_that_fails_is_left_for_later():
+    from scsandbox import tools
+    done = []
+
+    def bad():
+        raise tools.ToolError("no such file")
+    tools.side_by_side([lambda: done.append(1), bad, lambda: done.append(2)])
+    assert sorted(done) == [1, 2]
+
+
 def test_what_an_item_needs_is_worked_out_once(tmp_path, monkeypatch):
     monkeypatch.setattr(characters.models, "models_dir", lambda install: tmp_path)
     (tmp_path / "skins").mkdir()
@@ -319,6 +366,7 @@ def test_figure_wears_its_skin_and_the_items_decals(monkeypatch, tmp_path):
             "params": {"FinalSkinTone": "0.4,0.2,0.1", "SourceAverageColor": "0.4,0.2,0.1", "SourceDetail": "1"}}
     monkeypatch.setattr(skinpaint.Painter, "materials", lambda self, path: [skin])
     monkeypatch.setattr(skinpaint.Painter, "texture", lambda self, path: np.ones((8, 8, 4), np.float32) * .5)
+    monkeypatch.setattr(characters, "_fetch", lambda *_: None)
     monkeypatch.setattr(characters, "export_skin", export_skin)
     monkeypatch.setattr(characters, "export_worn", export_worn)
     item = {"id": 7, "name": "Arms", "record": "kap_arms", "geometry": json.dumps(["Objects/Characters/Human/male_v7/m_arms.skin"])}

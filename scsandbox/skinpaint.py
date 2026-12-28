@@ -315,13 +315,55 @@ class Painter:
             known = {}
         key = folder.lower()
         if key not in known:
-            listing = "\n".join(tools.run(self.settings, "list_files", self.install, filter=f"Data/{folder}/*.{ext}")
-                                for ext in ("skin", "mtl"))
+            listing = tools.run(self.settings, "list_files", self.install, filter=f"Data/{folder}/*")
             paths = [line.split("\t")[0].strip().replace("\\", "/") for line in listing.splitlines()]
-            known[key] = {p.rsplit("/", 1)[-1].lower(): p.removeprefix("Data/") for p in paths if p}
+            known[key] = {p.rsplit("/", 1)[-1].lower(): p.removeprefix("Data/") for p in paths if p.lower().endswith((".skin", ".mtl"))}
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(known), encoding="utf-8")
         return known[key]
+
+    def fetch(self, head: str | None, body: str, body_skin: str) -> None:
+        """Get all the material files of a head and a body from the archive in one go."""
+        root = models.models_dir(self.install) / "masks" / "layers"
+        single = [body_skin.removesuffix(".skin") + ".mtl"] + ([EYES[body], LASH_MATERIAL, BROWS[body][0].removesuffix(".skin") + ".mtl"] if head else [])
+        want = [tools.any_case(p) for p in single if models._find_case_insensitive(root, "Data/" + p) is None]
+        if head and models._find_case_insensitive(root, "Data/" + head.rsplit("/", 1)[0]) is None:
+            want.append(tools.any_case(head.rsplit("/", 1)[0]) + r"[\\/][^\\/]*\.mtl")
+        if models._find_case_insensitive(root, "Data/Materials/Layers") is None:
+            want.append(r"materials.layers.*\.mtl")
+        if len(want) > 1:
+            try:
+                tools.run(self.settings, "extract_xml", self.install, out=str(root), regex=f"(?i)(?:{'|'.join(want)})$")
+            except tools.ToolError:
+                pass        # each is asked for again where it's needed
+
+    def texture_jobs(self, pieces: list, head: str | None, body: str) -> list:
+        """What gets the textures the skin of a figure needs, one call each. pieces: [(label, mesh)]."""
+        mats, paths = [], []
+        for label, skin in pieces:
+            if label == "head":
+                mats += [m for m in (self.head_material(head),) if m]
+            elif label == "eyes":
+                stem = Path(head).stem.lower().removesuffix("_head")
+                paths.append(self.files(head.rsplit("/", 1)[0]).get(f"{stem}_eyes_material.mtl") or EYES[body])
+            elif label in ("body", "eyebrows"):
+                paths.append(skin.removesuffix(".skin") + ".mtl")
+            elif label == "eyelashes":
+                paths.append(LASH_MATERIAL)
+        root = models.models_dir(self.install) / "masks" / "layers"
+        for path in paths:
+            src = models._find_case_insensitive(root, "Data/" + path)
+            mats += read_materials(src.read_text(encoding="utf-8", errors="replace")) if src else []
+        own, layered = {HEAD_MASK} if head else set(), set()
+        for m in mats:
+            slots = (("TexSlot1", "TexSlot7") if _is_skin(m) else ("TexSlot1",) if m["shader"] in ("eye", "hairpbr")
+                     else ("TexSlot12",) if m["layers"] else ())
+            own |= {m["textures"][s] for s in slots if s in m["textures"]}
+            for la in m["layers"]:
+                if la.get("Name") in wearpaint.LAYERS:
+                    layered |= set(wearpaint.layer_files(self.install, la.get("Path") or "", la.get("Submtl") or ""))
+        return ([lambda p=p: self.texture(p) for p in sorted(own)]
+                + [lambda p=p: wearpaint._texture_file(self.install, self.settings, p) for p in sorted(layered)])
 
     def materials(self, path: str) -> list[dict]:
         root = models.models_dir(self.install) / "masks" / "layers"
