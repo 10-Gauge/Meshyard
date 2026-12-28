@@ -472,8 +472,8 @@ def test_socket_is_full_depth_on_a_tilted_model(tmp_path, monkeypatch):
     seen = {}
     plan, layout = printprep.plan_stand, printprep._layout
 
-    def spy_plan(g, o, log=print):
-        seen["spec"] = plan(g, o, log)
+    def spy_plan(g, o, *args, **more):
+        seen["spec"] = plan(g, o, *args, **more)
         return seen["spec"]
 
     def spy_layout(bodies):
