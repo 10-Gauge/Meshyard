@@ -34,13 +34,13 @@ ZONES = {2432608691: "vneck_zone", 3955070026: "torso01_zone", 320886823: "torso
          3044089349: "torso04_zone", 522799459: "underwear_zone", 232552810: "hips_zone",
          3553630895: "underwear_top_zone",
          **{h: f"{side}_{name}_zone" for name, pair in _SIDES.items() for side, h in zip("lr", pair)}}
-VERSION = 1             # bump when tuck() changes, so that what tuck_once() kept is made again
+VERSION = 2             # bump when tuck() changes, so that what tuck_once() kept is made again
 SINK_M = 0.012          # how far a layer goes under the next one (meters)
 SINK_SHARE = 0.35       # but no more of a thin part (a wrist, a toe) than this
 POKE_M = 0.06           # skin with its cloth no deeper than this below it sticks through
 MARGIN_M = 0.006        # how far under the cloth what stuck out goes
 PUSH_M = 0.03           # clothes no farther out through others than this stick through too
-DEEP_M = 0.06           # clothes this far inside others are left out
+DEEP_M = 0.09           # clothes this far inside others are left out: a kneeling hem moves up by less
 AROUND_M = (0.03, 0.008)    # how much of the surface says which way is out; between fingers
 FLATTEN = (1, 3)        # how many triangles around what still shows are flattened, each time
 STEP_M = 0.004          # and how far that goes in as well
