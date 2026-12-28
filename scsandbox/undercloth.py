@@ -35,7 +35,7 @@ ZONES = {2432608691: "vneck_zone", 3955070026: "torso01_zone", 320886823: "torso
          3044089349: "torso04_zone", 522799459: "underwear_zone", 232552810: "hips_zone",
          3553630895: "underwear_top_zone",
          **{h: f"{side}_{name}_zone" for name, pair in _SIDES.items() for side, h in zip("lr", pair)}}
-VERSION = 4             # bump when tuck() changes, so that what tuck_once() kept is made again
+VERSION = 5             # bump when tuck() changes, so that what tuck_once() kept is made again
 SINK_M = 0.012          # how far a layer goes under the next one (meters)
 SINK_SHARE = 0.35       # but no more of a thin part (a wrist, a toe) than this
 POKE_M = 0.06           # skin with its cloth no deeper than this below it sticks through
@@ -140,15 +140,24 @@ def _directions(n: int = 42) -> np.ndarray:
 
 
 def _samples(tri: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
-    """Points all over some triangles, no farther apart than step, and their triangle."""
-    longest = np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2).max(axis=1)
-    pieces = np.clip(np.ceil(longest / step), 1, 64).astype(int)
+    """Points all over some triangles, about step apart, and their triangle: in rows along
+    the longest edge, none on the edges, where the next triangle would have them too."""
+    edges = np.linalg.norm(np.roll(tri, -1, axis=1) - tri, axis=2)
+    at, first = np.arange(len(tri)), edges.argmax(axis=1)
+    tri = np.stack([tri[at, (first + k) % 3] for k in range(3)], axis=1)
+    longest = edges.max(axis=1)
+    high = 2 * _area(tri) / np.maximum(longest, 1e-12)
+    along, rows = (np.clip(np.ceil(size / step), 1, 64).astype(int) for size in (longest, high))
     points, owner = [], []
-    for k in np.unique(pieces):
-        which = np.flatnonzero(pieces == k)
-        i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
-        keep = i + j <= k
-        w = np.stack([i[keep], j[keep], k - i[keep] - j[keep]], axis=1) / k
+    for code in np.unique(along * 100 + rows):
+        which = np.flatnonzero(along * 100 + rows == code)
+        n, m = divmod(int(code), 100)
+        w = []
+        for up in (np.arange(m) + 0.5) / m:
+            k = max(int(np.ceil(n * (1 - up))), 1)
+            x = (np.arange(k) + 0.5) / k * (1 - up)
+            w.append(np.stack([1 - up - x, x, np.full(k, up)], axis=1))
+        w = np.concatenate(w)
         points.append(np.einsum("sw,twx->tsx", w, tri[which]).reshape(-1, 3))
         owner.append(np.repeat(which, len(w)))
     return np.concatenate(points), np.concatenate(owner)
