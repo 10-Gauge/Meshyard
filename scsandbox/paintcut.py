@@ -91,6 +91,11 @@ SAME_SHARES = 0.25
 # As long as it covers no more than this share of a disc about as wide as a printed line, it is
 # just a line that runs a little to one side, and stays.
 SEEN = 0.4
+# Where nothing is wide enough, the color that covers most of the ground gets it: the one that
+# does after blurring the colors by about this much (share of the smallest paint detail).
+BUSY = 0.7
+# ...or this many times as much as the one that is there, when it is the color around it.
+BUSY_GROUND = 3.0
 # The corners of patches that those steps round off are given back this far (mm).
 CORNER_MM = 0.3
 # A paint line turns a corner where smoothing it moves it by more than the first of these (as a
@@ -568,6 +573,73 @@ def _wide_enough(V, N, edges, lab, kept, width: float, slack: float = LINE_EDGE_
         same = np.einsum("ij,ikj->ik", N[thin], N[rest[near]]) > 0.3
         lab[thin] = lab[rest[near[np.arange(len(thin)), same.argmax(axis=1)]]]
     return lab
+
+
+def _edges_among(edges, some, n: int):
+    """The edges between the vertices `some` (of n), each numbered by its place in there."""
+    nth = np.full(n, -1)
+    nth[some] = np.arange(len(some))
+    edges = nth[edges]
+    return edges[(edges >= 0).all(axis=1)]
+
+
+def _most_of_it(V, va, N, edges, source, lab, kept, k: int, width: float, slack: float = LINE_EDGE_MM):
+    """The colors with busy ground in the color that covers most of it. Where nothing is wide
+    enough to be printed, all of it went to whatever was around: the slats on the Redeemer's
+    guns came out in the black of the gaps between them. va: see _vertex_areas, source: the
+    model's colors, slack: see _too_narrow."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    def patches(on, edges):
+        e = edges[on[edges].all(axis=1)]
+        e = e[most[e[:, 0]] == most[e[:, 1]]]
+        return connected_components(sp.coo_matrix((np.ones(len(e)), e.T), shape=(len(on),) * 2), directed=False)
+    lost, most, out = (lab != source) & ~kept, lab.copy(), lab.copy()
+    if not lost.any():
+        return out
+    some = np.flatnonzero(parallel.close_by(V, V[lost], 2 * width))
+    share = np.zeros((len(V), k), np.float32)
+    share[some] = _blurred_colors(V[some], _edges_among(edges, some, len(V)), source[some], k, BUSY * width)
+    most[some] = share[some].argmax(axis=1)
+    off, least = (most != lab) & ~kept, NARROW[-1] * width
+    count, patch = patches(off, edges)
+    off &= (np.bincount(patch, va, count) >= np.pi / 4 * least ** 2)[patch]
+    if not off.any():
+        return out
+    some = np.flatnonzero(parallel.close_by(V, V[off], 3 * width))
+    edges = _edges_among(edges, some, len(V))
+    V, va, N, source, lab, kept, share, most, off = (x[some] for x in (V, va, N, source, lab, kept, share, most, off))
+    # only where a printed line fits in: the edge of any color may be a bit off
+    own = np.where(off, k + most, lab)
+    a, b = edges[own[edges[:, 0]] != own[edges[:, 1]]].T
+    if len(a):
+        off &= ~_too_narrow(V, N, own, (V[a] + V[b]) / 2, _unit(N[a] + N[b]), np.stack([own[a], own[b]], axis=1), least / 2, slack)
+    # and not where the model has the color that is there now: a dot covers less than half of
+    # the ground around it, too. In the color of that ground nothing is left to see of a hatch
+    # with bars across it: that one has to cover a lot more
+    count, patch = patches(off, edges)
+    end = edges[off[edges[:, 0]] != off[edges[:, 1]]]
+    inside, beside = np.where(off[end[:, :1]], end, end[:, ::-1]).T
+    ground = 2 * np.bincount(patch[inside], lab[beside] == most[inside], count) > np.bincount(patch[inside], minlength=count)
+    has, had = (np.bincount(patch, va * (source == x), count) for x in (most, lab))
+    off &= (has > had * np.where(ground, BUSY_GROUND, 1))[patch]
+    if off.any():
+        # such ground ends where the blurred color has half the share it has farther in
+        full, on = np.zeros(count, np.float32), np.flatnonzero(off)
+        np.maximum.at(full, patch[on], share[on, most[on]])
+        dist, i = cKDTree(V[on]).query(V, distance_upper_bound=BUSY * width, workers=-1)
+        rim = np.flatnonzero(np.isfinite(dist) & ~off & ~kept)
+        of = on[i[rim]]
+        ok = (2 * share[rim, most[of]] >= full[patch[of]]) & (np.einsum("ij,ij->i", N[rim], N[of]) > 0.3)
+        lab = np.where(off, most, lab)
+        lab[rim[ok]] = most[of[ok]]
+        # scraps beside it may be too narrow now
+        near = parallel.close_by(V, V[on], 2 * width)
+        lab[near] = _wide_enough(V, N, edges, lab, kept, width, slack)[near]
+        out[some] = lab
+    return out
 
 
 def _corners_back(V, edges, source, lab, kept, reach: float):
@@ -1295,6 +1367,7 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     lab, kept, off = _whole_lines(V, N, edges, lab, color_at, detail_mm, stripe_mm, middle)
     lab = np.where(kept, lab, _clear_specks(edges, lab, k))
     lab = _wide_enough(V, N, edges, lab, kept, max(LINE_MM, detail_mm), max(LINE_EDGE_MM, spacing))
+    lab = _most_of_it(V, _vertex_areas(V, F), N, edges, source, lab, kept, k, max(LINE_MM, detail_mm), max(LINE_EDGE_MM, spacing))
     lab = _corners_back(V, edges, source, lab, kept, CORNER_MM)
 
     def cut_along(lab, kept, off):

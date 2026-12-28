@@ -1731,6 +1731,20 @@ def test_small_panels_in_a_thin_frame_keep_their_color():
         assert sum(black) < 0.1 * 9.3, size
 
 
+def test_ground_too_busy_to_print_takes_the_color_most_of_it_has():
+    """The slats on the Redeemer's rear guns are too fine to be printed one by one, and the guns
+    came out all black there, the color of the gaps between them."""
+    from scipy.spatial import cKDTree
+    def ground(x, y):
+        return (np.abs(x) < 2) & (np.abs(y) < 1.5)
+    for share in (0.15, 0.65):
+        for seed in range(3):
+            rng = np.random.default_rng(seed)
+            grains, some = cKDTree(rng.uniform(-3, 3, (3000, 2))), rng.random(3000) < share
+            painted = sum(_painted_sheet(lambda x, y: ground(x, y) & some[grains.query(np.c_[x, y])[1]], only=ground, size=8)) / 12
+            assert painted > 0.8 if share > 0.5 else painted < 0.1, (share, seed)
+
+
 def test_a_patch_of_paint_keeps_its_corners():
     painted = []
     for x0, y0 in ((-3, 2.6), (3.1, 2.6), (-3, 7.7), (3.1, 7.7)):
