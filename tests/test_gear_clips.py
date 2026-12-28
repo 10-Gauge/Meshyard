@@ -302,6 +302,26 @@ def test_both_bomb_doors_open_when_one_has_another_clips_name(tmp_path, monkeypa
     assert "Bomb_Bay_Cap_Geo2" not in run(tmp_path, monkeypatch, "weapons_in", objects, clips, listed)["objects"]
 
 
+def test_raising_the_gear_leaves_the_bomb_doors_shut(tmp_path, monkeypatch):
+    # the A2's gear clip has its left bomb door open at the end that lifts the legs
+    objects, clips, _ = _bay()
+    objects.append(Obj("landing_gear_leg", -6, 1))
+    clips = {"landing_gear_extend": ({"Bomb_Bay_Cap_Geo2": 2.0, "landing_gear_leg": -2}, {})}
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, [action("landing_gear_extend", "Deploy")])
+    assert set(up["objects"]) == {"landing_gear_leg"}
+
+
+def test_a_clip_made_for_another_turret_is_not_played(tmp_path, monkeypatch):
+    # the Starlifter's "turret_main_deploy" has other turrets' part names: both its ends
+    # scramble them, and it kept the turret's own clip from playing
+    objects = [Obj("body", 0, 5), Obj("turret_left", 0, 1), Obj("turret_right", 0, 1), Obj("arm", 0, 1)]
+    clips = {"turret_main_deploy": ({"turret_left": 4.8, "turret_right": -4.8, "arm": 1}, {"turret_left": 5.1, "turret_right": -5.1, "arm": 1}),
+             "turret_deploy": ({}, {"arm": -2.5})}
+    listed = [{"name": n, "fragments": [{"fragment": "Turret", "frag_tags": ["Deploy"]}]} for n in clips]
+    assert set(run(tmp_path, monkeypatch, "weapons_out", objects, clips, listed)["objects"]) == {"arm"}
+    assert run(tmp_path, monkeypatch, "weapons_in", objects, clips, listed)["objects"] == {}
+
+
 def test_only_a_clip_that_matches_the_other_bomb_door_is_borrowed(tmp_path, monkeypatch):
     # one that takes the door somewhere else, or moves other parts with it, is left alone
     objects, clips, listed = _bay(left=(0, 0.4))

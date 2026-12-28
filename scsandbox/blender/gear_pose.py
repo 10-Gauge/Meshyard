@@ -728,34 +728,43 @@ try:
                 o.location, o.rotation_mode, o.rotation_quaternion = was
         return moved_now()
 
+    def in_bay_door(o):
+        while o is not None and not BAY_DOOR.search(o.name):
+            o = o.parent
+        return o is not None
+
+    def shifts(n, mode):
+        """{mesh: how far this end of the clip takes it (meters)}, and every part it moves"""
+        reset()
+        try:
+            parts = play(n, mode)
+            return {k: max(abs(v) for c in bpy.data.objects[k].bound_box for v in
+                           bpy.data.objects[k].matrix_world @ Vector(c) - bind[k] @ Vector(c))
+                    for k in parts if bpy.data.objects[k].type == "MESH"}, parts
+        except Exception:
+            return {}, set()
+        finally:
+            reset()
+
+    def made_for_another(n):
+        """Does a clip put its parts far from where the export has them at both ends? It was
+        made for another item whose parts share their names: the Starlifter's
+        "turret_main_deploy" swaps the guns of its remote turrets around. A weapon's own clip
+        has one end at or near the export. (Launchers with a clip for each missile are left
+        alone: those carry on from one another.)"""
+        if re.match(r"item_|.*missile_\d", n, re.I):
+            return False
+        near, far = sorted(max(shifts(n, mode)[0].values(), default=0.0) for mode in ("snap_first", "snap_last"))
+        return near > 0.5 and near > 0.8 * far
+
     def other_bay_doors(opened):
         """Clips that open a weapon bay's other door under a name that has nothing to do with
         it: the Starlifter's right bomb bay door opens in "Bomb_Bay_Right_Deploy", its left one
         in "nacelles_retract" (StarBreaker 0.3.2 mixes up clip names). Such a clip moves
         nothing but bay doors that no weapon clip moves, as far as the door it matches."""
-        doors = set()
-        for o in objs:
-            chain = o if o.type == "MESH" else None
-            while chain is not None and not BAY_DOOR.search(chain.name):
-                chain = chain.parent
-            if chain is not None:
-                doors.add(o.name)
-
-        def slid(n, mode):
-            """{mesh: how far this end of the clip takes it}, and every part it moves"""
-            reset()
-            try:
-                parts = play(n, mode)
-                return {k: max(abs(v) for c in bpy.data.objects[k].bound_box for v in
-                               bpy.data.objects[k].matrix_world @ Vector(c) - bind[k] @ Vector(c))
-                        for k in parts if bpy.data.objects[k].type == "MESH"}, parts
-            except Exception:
-                return {}, set()
-            finally:
-                reset()
-
+        doors = {o.name for o in objs if o.type == "MESH" and in_bay_door(o)}
         moved = set().union(*(parts for _, _, parts in opened)) if opened else set()
-        far = [max(m.values()) for m, _ in (slid(n, mode) for n, mode, parts in opened if parts & doors)
+        far = [max(m.values()) for m, _ in (shifts(n, mode) for n, mode, parts in opened if parts & doors)
                if m and set(m) <= doors]
         out = []
         if not any(f > 0.05 for f in far) or doors <= moved:
@@ -764,7 +773,7 @@ try:
             if is_gear_clip(n) or any(n == c[0] for c in opened):
                 continue
             for mode in ("snap_last", "snap_first"):
-                m, parts = slid(n, mode)
+                m, parts = shifts(n, mode)
                 if m and set(m) <= doors and not parts & moved and any(abs(max(m.values()) - f) < 0.1 * f for f in far if f > 0.05):
                     out.append((n, mode, parts))
                     moved |= parts
@@ -799,6 +808,7 @@ try:
                     pass
                 po._restore_bind_pose(root)
         tried = [t for t in tried if not any(v and len(v & shown(t[2])) > 0.9 * len(v | shown(t[2])) for v in vtol)]
+        tried = [t for t in tried if not made_for_another(t[0])]
         if kind == "weapons_out":
             tried += other_bay_doors(tried)
     taken = set()
@@ -824,6 +834,8 @@ try:
                 result["clips"].append({"name": n, "mode": mode, "objects": len(parts), "layered": True})
     bpy.context.view_layer.update()
     for o in objs:
+        if kind in ("gear", "landed") and in_bay_door(o):
+            continue  # the Starlifter's gear clip opens a bomb bay door too: that's for the Weapons switch
         b, p = bind[o.name], o.matrix_world
         if any(abs(b[r][c] - p[r][c]) > 1e-5 for r in range(4) for c in range(4)):
             result["objects"][o.name] = {"bind": mat(b), "posed": mat(p),

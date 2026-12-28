@@ -2,9 +2,16 @@ import json
 import struct
 
 import numpy as np
+import pytest
 import trimesh
 
 from scsandbox import gear, models
+
+
+@pytest.fixture(autouse=True)
+def no_variant_items(monkeypatch):
+    """These ships have no items of a variant's own (see test_item_clips.py)."""
+    monkeypatch.setattr(gear.itemclips, "open_items", lambda *a, **k: 0)
 
 
 def _nodes(path):

@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import blendertools, gearclips, models, tools
+from . import blendertools, gearclips, itemclips, models, tools
 from .installs import Install
 
 POSE_VERSION = 28
@@ -862,6 +862,8 @@ def posed_glb(install: Install, settings: dict, asset: dict, variant: str, gear_
                     if n == 0:
                         tmp.unlink(missing_ok=True)
                         raise NoPose(f"none of the {KINDS[kind][2]} parts were found in the model")
+                    if kind == "weapons_out":
+                        itemclips.open_items(tmp, install, settings, asset, log)
                 except (NoPose, tools.ToolError) as e:
                     if kind == "gear" and exported_gear_up(install, asset):
                         continue  # the export already has the gear up (Reclaimer, Stingray)
