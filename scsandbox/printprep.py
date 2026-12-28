@@ -1316,6 +1316,7 @@ def _cached_parts(glb: Path, exclude: list[str]):
 
 # the peg preview works on a coarser grid than the print: same choice of spot, seconds not minutes
 PEG_PREVIEW_VOXEL_MM = 1.0
+PEG_PREVIEW_FIGURE_VOXEL_MM = 0.3    # legs and feet are thin: a coarse grid picks another spot
 PEG_PREVIEW_MAX_VOXELS = 8_000_000
 
 
@@ -1341,10 +1342,13 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
         plo, phi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(phi - plo)))
     parts = apply_overrides(parts, opts, log)
-    coarse = replace(opts, voxel_mm=max(opts.voxel_mm, PEG_PREVIEW_VOXEL_MM),
+    least = PEG_PREVIEW_FIGURE_VOXEL_MM if opts.figure else PEG_PREVIEW_VOXEL_MM
+    coarse = replace(opts, voxel_mm=max(opts.voxel_mm, least),
                      max_voxels=min(opts.max_voxels, PEG_PREVIEW_MAX_VOXELS))
     g = voxelize(parts, coarse, extra_mm=0.0, log=lambda *_: None)
     spec = plan_stand(g, opts, log=lambda *_: None)
+    if opts.figure:
+        opts = replace(opts, stand_height_mm=_figure_post(spec, g, opts))
     # model = A @ (print - t): solve the linear part from the probe's three edges
     A_print = (moved[1:] - moved[0]).T          # print-space edges
     A_model = (probe[1:] - probe[0]).T          # model-space edges
@@ -1392,7 +1396,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 5
+STAND_PREVIEW_VERSION = 6
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
@@ -2435,6 +2439,13 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
     return spec
 
 
+def _figure_post(s: StandSpec, g: Grid, opts: PrintOptions) -> float:
+    """How tall the post is on a figure's stand. A figure stands on the base: the base's top
+    sits at its lowest point (the feet) and the post rises from there to where it meets it."""
+    feet_z = g.origin[2] + np.nonzero(g.v.any(axis=(0, 1)))[0][0] * g.pitch
+    return max(0.0, s.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
+
+
 def _under_the_feet(s: StandSpec, g: Grid, low: np.ndarray, opts: PrintOptions, room: tuple[float, float]) -> None:
     """Center the base of a figure's stand on its feet (or a knee) and make it wide enough for
     them. The post often meets one leg, and a base around it left the other foot in the air."""
@@ -3179,11 +3190,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             report["balance_mm"] = None if spec.balance is None else round(spec.balance, 1)
         stand_h = opts.stand_height_mm
         if spec and opts.figure:
-            # A figure stands on the base: the base top sits at its lowest point (the
-            # feet) and the post rises from there to where it meets the figure.
-            zs = np.nonzero(g.v.any(axis=(0, 1)))[0]
-            feet_z = g.origin[2] + zs[0] * g.pitch
-            stand_h = max(0.0, spec.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
+            stand_h = _figure_post(spec, g, opts)
         if opts.hollow_mm > 0:
             # a resin surface settles closer to the model than the grid puts it: leave that much more
             closer = max(SKIN_MM, 0.9 * g.pitch) - RESIN_SKIN_MM if opts.material == "resin" else 0.0

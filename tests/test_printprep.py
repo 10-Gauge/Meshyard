@@ -1761,3 +1761,19 @@ def test_a_figures_base_is_under_both_feet(tmp_path):
         x0, x1, _, _ = printprep._base_box(spec)
         assert abs(x1 - x0 - 60) < 1e-6
         assert abs((x0 + x1) / 2 - (feet[:, 0].min() + feet[:, 0].max()) / 2) < 2
+
+
+def test_the_viewer_shows_a_figure_standing_on_its_base(tmp_path):
+    """The preview put the base a ship's stand height below the figure, not at its feet."""
+    from dataclasses import replace
+    from scsandbox import printprep
+    boxes = [((0.16, 0.9, 0.24), (-0.3, 0.45, 0.0)), ((0.16, 0.9, 0.24), (0.3, 0.45, 0.1)), ((0.8, 0.9, 0.5), (0, 1.3, 0.1))]
+    glb = tmp_path / "figure.glb"
+    trimesh.Scene({str(i): trimesh.creation.box(size, trimesh.transformations.translation_matrix(at))
+                   for i, (size, at) in enumerate(boxes)}).export(glb)
+    for stand in ("attached", "peg"):
+        opts = replace(printprep.PrintOptions(), figure=True, stand=stand, size_mm=150, stand_height_mm=30)
+        r = printprep.peg_preview(glb, opts, lambda *_: None)
+        assert abs(r["base"]["top"][1]) < 0.01        # meters: at the soles
+        stand_mesh = trimesh.load(r["stand_glb"], force="mesh")
+        assert stand_mesh.bounds[0][1] < -0.03 and stand_mesh.bounds[1][1] >= r["top"][1] - 0.01

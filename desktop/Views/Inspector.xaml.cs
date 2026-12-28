@@ -198,6 +198,8 @@ public sealed partial class Inspector : UserControl
 
     // ---------- selection ----------
 
+    bool _lastWasFigure;
+
     void OnSelection(Target? t)
     {
         Placeholder.Visibility = t == null ? Visibility.Visible : Visibility.Collapsed;
@@ -219,7 +221,10 @@ public sealed partial class Inspector : UserControl
         ExportResult.IsOpen = false;
         PlateText.Text = t.Name;
         _ = ShowLastPrint(t);
-        if (t.IsFigure && Picked(LogoBox) == "auto") Pick(LogoBox, "");  // a figure has no maker of its own
+        // what suits a figure is set for the first one; a new pose keeps what was picked since
+        var firstFigure = t.IsFigure && !_lastWasFigure;
+        _lastWasFigure = t.IsFigure;
+        if (firstFigure && Picked(LogoBox) == "auto") Pick(LogoBox, "");  // a figure has no maker of its own
         ClearThin();
         ClearItems();
         SizeBox.Header = t.IsFigure ? "Height (mm)" : "Longest side (mm)";
@@ -231,14 +236,14 @@ public sealed partial class Inspector : UserControl
         if (t.IsFigure)
         {
             // figures: size is the height; finer detail and a stand under the feet suit them
-            if (_sizeBy == "size" && SizeBox.Value > 120)
+            if (firstFigure && _sizeBy == "size" && SizeBox.Value > 120)
             {
                 _syncingSize = true;  // a figure-sized default, not the user's own choice
                 SizeBox.Value = 75;
                 _syncingSize = false;
             }
-            if (VoxelBox.Value > 0.12 && Picked(MaterialBox) != "resin") VoxelBox.Value = 0.1;
-            if (Picked(StandBox) == "none") Pick(StandBox, "attached");
+            if (firstFigure && VoxelBox.Value > 0.12 && Picked(MaterialBox) != "resin") VoxelBox.Value = 0.1;
+            if (firstFigure && Picked(StandBox) == "none") Pick(StandBox, "attached");
             _loadSeq++;
             _ = _state!.Viewer.Show(_state.Api.Url(t.FigureUrl!));
             _ = Measure(t, "preview");
