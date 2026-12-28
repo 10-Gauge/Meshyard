@@ -299,10 +299,10 @@ def pose_rotation(pose: str) -> np.ndarray:
 
 def pin_play(opts) -> float:
     """How much wider than its pin a hole is, each side, for a pin that goes in by hand once
-    both are printed. Upright round holes come out 0.1 to 0.2 mm tighter than drawn (Bambu's
-    filament profiles list how much), and a pin prints lying down, so its layers stick out at
-    their edges: more so the thicker they are, and a wide nozzle prints thick ones."""
-    return 0.15 if opts.material == "resin" else 0.24 + 0.15 * opts.nozzle_mm
+    both are printed. Upright round holes come out 0.1 to 0.2 mm tighter than drawn whatever
+    the nozzle (Bambu's filament profiles list how much), and a pin prints lying down, so its
+    layers stick out at their edges: more so the thicker they are, with a wide nozzle."""
+    return 0.15 if opts.material == "resin" else max(0.3, 0.24 + 0.15 * opts.nozzle_mm)
 
 
 def pin_wall(opts) -> float:

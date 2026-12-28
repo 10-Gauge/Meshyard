@@ -249,7 +249,7 @@ def _pin(r, lean=0.0, depth=9.0, way=1):
                      lean=up if stands and leans else None), up
 
 
-@pytest.mark.parametrize("kw,play", [({"nozzle_mm": 0.2}, 0.27), ({}, 0.30), ({"nozzle_mm": 0.6}, 0.33), ({"nozzle_mm": 0.8}, 0.36),
+@pytest.mark.parametrize("kw,play", [({"nozzle_mm": 0.2}, 0.30), ({}, 0.30), ({"nozzle_mm": 0.6}, 0.33), ({"nozzle_mm": 0.8}, 0.36),
                                      ({"material": "resin"}, 0.15)])
 def test_a_hole_is_wider_than_its_pin_by_what_the_nozzle_needs(kw, play):
     assert abs(split.pin_play(_opts(**kw)) - play) < 1e-9
