@@ -1549,6 +1549,20 @@ PEG_PREVIEW_FIGURE_VOXEL_MM = 0.3    # legs and feet are thin: a coarse grid pic
 PEG_PREVIEW_MAX_VOXELS = 8_000_000
 
 
+def _preview_grid(parts, opts: PrintOptions) -> Grid:
+    least = PEG_PREVIEW_FIGURE_VOXEL_MM if opts.figure else PEG_PREVIEW_VOXEL_MM
+    coarse = replace(opts, voxel_mm=max(opts.voxel_mm, least),
+                     max_voxels=min(opts.max_voxels, PEG_PREVIEW_MAX_VOXELS))
+    return voxelize(parts, coarse, extra_mm=0.0, log=lambda *_: None)
+
+
+def _figure_spot(parts, opts: PrintOptions) -> tuple[float, float]:
+    """Where the post goes on a figure, as the viewer shows it. A finer grid could pick another
+    spot, up between the legs instead of under a foot."""
+    spec = plan_stand(_preview_grid(parts, opts), opts, log=lambda *_: None)
+    return spec.x, spec.y
+
+
 def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     """Where the stand's peg will go, in the model's own coordinates (the viewer's), for
     the current print settings: the same pick as the print (plan_stand), on a coarser grid.
@@ -1571,10 +1585,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
         plo, phi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(phi - plo)))
     parts = apply_overrides(parts, opts, log)
-    least = PEG_PREVIEW_FIGURE_VOXEL_MM if opts.figure else PEG_PREVIEW_VOXEL_MM
-    coarse = replace(opts, voxel_mm=max(opts.voxel_mm, least),
-                     max_voxels=min(opts.max_voxels, PEG_PREVIEW_MAX_VOXELS))
-    g = voxelize(parts, coarse, extra_mm=0.0, log=lambda *_: None)
+    g = _preview_grid(parts, opts)
     spec = plan_stand(g, opts, log=lambda *_: None)
     if opts.figure:
         opts = replace(opts, stand_height_mm=_figure_post(spec, g, opts))
@@ -2537,10 +2548,11 @@ def _base_room(opts: PrintOptions) -> tuple[float, float]:
     return opts.bed_w_mm - 2 * split.BED_MARGIN - 1.0, opts.bed_d_mm - 2 * split.BED_MARGIN - 1.0 - tower
 
 
-def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
+def plan_stand(g: Grid, opts: PrintOptions, log=print, at: tuple[float, float] | None = None) -> StandSpec:
     """Pick where the post meets the model: under the center of mass (moved by the
     stand_forward_mm / stand_side_mm offsets), where the model is thick enough to take the
-    peg socket and the underside is broad, not the edge of a thin fin or antenna."""
+    peg socket and the underside is broad, not the edge of a thin fin or antenna.
+    at: a spot picked already, only the closest one to it will do."""
     from scipy import ndimage
     size = opts.size_mm
     post_r = float(np.clip(size * 0.03, 3.0, 8.0))
@@ -2602,6 +2614,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
             raise ValueError("Nothing to put on a stand")
         return best
 
+    def nearest(at: tuple[float, float]) -> tuple[int, int]:
+        i, j = cols[np.argmin(((g.origin[:2] + (cols + 0.5) * g.pitch - at) ** 2).sum(axis=1))]
+        col = g.v[i, j, low[i, j]:]
+        run[i, j] = np.argmin(col) if not col.all() else len(col)
+        return int(i), int(j)
+
     def mouth(i: int, j: int) -> tuple[float, float]:
         # On a sloped underside (an incline or tilt) the socket's far edge is higher than
         # its near edge: measure the depth from the highest point of the mouth, and open
@@ -2623,7 +2641,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print) -> StandSpec:
         half = int(round(min(0.22 * length, max(most, 2 * post_r)) / g.pitch))
         cells = [pick(int(np.clip(cx + k * half, 0, g.shape[0] - 1)), cy, max(2, rad // 2)) for k in (-1, 1)]
     else:
-        cells = [pick(cx, cy, rad)]
+        cells = [pick(cx, cy, rad) if at is None else nearest(at)]
     fit = min(run[i, j] for i, j in cells) * g.pitch
     if fit < peg_depth + 1.0:
         peg_depth = max(2.0, fit - 1.0)
@@ -3409,7 +3427,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             plan = split.plan_items(g, parts, opts, _file_turn(opts), log)
             shapes = split.shapes(plan, g)
             g = shapes[0].grid          # the hull: the post goes into it, not into a turret that comes off
-        spec = plan_stand(g, opts, log) if opts.stand != "none" else None
+        spec = plan_stand(g, opts, log, _figure_spot(parts, opts) if opts.figure else None) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
             split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.reach) for x, y, z, _ in all_posts(spec)]

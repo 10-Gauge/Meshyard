@@ -1958,3 +1958,28 @@ def test_the_viewer_shows_a_figure_standing_on_its_base(tmp_path):
         assert abs(r["base"]["top"][1]) < 0.01        # meters: at the soles
         stand_mesh = trimesh.load(r["stand_glb"], force="mesh")
         assert stand_mesh.bounds[0][1] < -0.03 and stand_mesh.bounds[1][1] >= r["top"][1] - 0.01
+
+
+def test_a_figures_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch):
+    """At 150 mm the print's finer grid picked a spot between the legs, the viewer one under a foot."""
+    from dataclasses import replace
+    from scsandbox import printprep
+    boxes = [((0.2, 0.9, 0.3), (-0.3, 0.45, 0.0)), ((0.2, 0.9, 0.3), (0.3, 0.45, 0.1)), ((0.8, 0.9, 0.5), (0, 1.3, 0.1))]
+    glb = tmp_path / "figure.glb"
+    trimesh.Scene({str(i): trimesh.creation.box(size, trimesh.transformations.translation_matrix(at))
+                   for i, (size, at) in enumerate(boxes)}).export(glb)
+    planned, plan = [], printprep.plan_stand
+
+    def watched(g, opts, *a, **k):
+        # the finer grid would rather have it elsewhere
+        if (a[1:] or [k.get("at")])[0] is None and g.pitch > 0.6:
+            opts = replace(opts, stand_side_mm=12.0, stand_forward_mm=25.0)
+        spec = plan(g, opts, *a, **k)
+        planned.append((spec.x, spec.y))
+        return spec
+    monkeypatch.setattr(printprep, "plan_stand", watched)
+    opts = replace(printprep.PrintOptions(), figure=True, stand="attached", size_mm=100, voxel_mm=0.8, paint_colors=0)
+    printprep.prepare(glb, tmp_path / "out", opts, log=lambda *_: None)
+    assert len(planned) == 2 and np.allclose(planned[0], planned[1], atol=1.0)
+    printprep.peg_preview(glb, opts, lambda *_: None)
+    assert np.allclose(planned[2], planned[1], atol=1.0)
