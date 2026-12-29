@@ -2669,10 +2669,10 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     front_w = 0.0 if opts.figure else 1.0
 
     def trouble(i: int, j: int) -> float:
-        """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging into
-        its path, and half of what the hull rises away from its end."""
+        """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging
+        lower than its end, there or anywhere else in its path."""
         down, up = drop[i, j] * g.pitch, rise[i, j] * g.pitch
-        return min(down, 15.0) + min(up, 15.0) / 2 if up > post_r or down > 1.0 else 0.0
+        return min(down + up, 25.0) if up > post_r or down > 1.0 else 0.0
 
     def pick(cx: int, cy: int, rad: int) -> tuple[int, int]:
         best, best_score = None, -1e18
