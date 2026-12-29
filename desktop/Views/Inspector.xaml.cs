@@ -927,6 +927,7 @@ public sealed partial class Inspector : UserControl
         Prefs.Set("printFit", FitSwitch.IsOn ? "1" : "0");
         Prefs.Set("printPose", Picked(PoseBox));
         Prefs.Set("printer", Picked(PrinterBox));
+        RefreshPeg();  // no post goes into a turret that comes off, and the base has to fit the plate
     }
 
     void Pieces_Changed(object sender, SelectionChangedEventArgs e) => SavePieces();
@@ -986,6 +987,7 @@ public sealed partial class Inspector : UserControl
         grid.Children.Add(stack);
         var action = new ComboBox { MinWidth = 120 };
         Fill(action, ("auto", "Auto"), ("separate", "Separate"), ("keep", "On the hull"), ("remove", "Leave out"));
+        action.SelectionChanged += (_, _) => RefreshPeg();
         Grid.SetColumn(action, 1);
         grid.Children.Add(action);
         ItemRows.Children.Add(grid);
@@ -1049,7 +1051,7 @@ public sealed partial class Inspector : UserControl
         Fill(action, ("auto", "Auto"), ("thicken", "Thicken to"), ("remove", "Remove"));
         var mm = new NumberBox { Value = Math.Round(Math.Max(min * 1.5, thick), 1), Minimum = 0.2, Maximum = 20, SmallChange = 0.1,
                                  SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, IsEnabled = false, Margin = new Thickness(0, 6, 0, 0) };
-        action.SelectionChanged += (_, _) => mm.IsEnabled = Picked(action) == "thicken";
+        action.SelectionChanged += (_, _) => { mm.IsEnabled = Picked(action) == "thicken"; RefreshPeg(); };
         Grid.SetColumn(action, 1);
         grid.Children.Add(action);
         Grid.SetRow(mm, 1);
