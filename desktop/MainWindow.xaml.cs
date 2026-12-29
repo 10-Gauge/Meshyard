@@ -4,6 +4,7 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Meshyard.Services;
@@ -81,6 +82,7 @@ public sealed partial class MainWindow : Window
             var api = new Api(uri);
             var jobs = new Jobs(api);
             Activity.ItemsSource = jobs.Items;
+            jobs.Changed += ShowClearJobs;
             SplashText.Text = "Loading the viewer…";
             var viewer = new Viewer(ViewerWeb);
             await viewer.InitAsync(api, IsDark);
@@ -571,17 +573,30 @@ public sealed partial class MainWindow : Window
     public void ShowError(string title, string message)
     {
         if (_state == null) return;
-        _state.Jobs.Items.Insert(0, new JobItem { Label = title, Detail = message, State = "error", IsNotice = true });
+        _state.Jobs.Notice(title, message, error: true);
     }
 
     public void ShowInfo(string title, string message)
     {
         if (_state == null) return;
-        _state.Jobs.Items.Insert(0, new JobItem { Label = title, Detail = message, State = "done", IsNotice = true });
+        _state.Jobs.Notice(title, message, error: false);
     }
 
     void Job_Close(InfoBar sender, object args)
     {
-        if (sender.DataContext is JobItem j) _state?.Jobs.Items.Remove(j);
+        if (sender.DataContext is JobItem j) _state?.Jobs.Remove(j);
     }
+
+    void Job_PointerEntered(object sender, PointerRoutedEventArgs e) => Hold(sender, true);
+    void Job_PointerExited(object sender, PointerRoutedEventArgs e) => Hold(sender, false);
+
+    static void Hold(object sender, bool on)
+    {
+        if ((sender as FrameworkElement)?.DataContext is JobItem j) j.Held = on;
+    }
+
+    void ClearJobs_Click(object sender, RoutedEventArgs e) => _state?.Jobs.Clear();
+
+    void ShowClearJobs() =>
+        ClearJobs.Visibility = _state != null && _state.Jobs.Items.Count(i => !i.IsRunning) > 1 ? Visibility.Visible : Visibility.Collapsed;
 }

@@ -36,6 +36,9 @@ PRINTERS: dict[str, tuple[float, float, float]] = {
     "Bambu Lab H2S": (340, 320, 340),
     "Bambu Lab H2D": (300, 320, 325),
     "Bambu Lab H2C": (300, 320, 320),
+    "Bambu Lab X2D": (235.5, 256, 256),
+    "Bambu Lab P3C": (256, 256, 260),
+    "Bambu Lab H3C": (330, 320, 325),
 }
 # Bambu Studio lays its plates out in a grid with a fifth of a plate between them
 PLATE_GAP = 0.2

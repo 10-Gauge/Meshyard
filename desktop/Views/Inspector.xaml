@@ -262,6 +262,7 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <ComboBox x:Name="ShapeBox" Header="Base" HorizontalAlignment="Stretch" SelectionChanged="Stand_Changed" />
                             <NumberBox x:Name="StandHBox" Grid.Column="1" Header="Stand height (mm)" Minimum="5" Maximum="300" SmallChange="5"
@@ -291,12 +292,14 @@
                                        SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
                                        ToolTipService.ToolTip="Rectangular base depth, front to back. 0 sizes it from the model" />
                             <ComboBox x:Name="BaseColorBox" Grid.Row="5" Header="Base color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF (Paint colors on): the base and post filament" />
-                            <ComboBox x:Name="LogoColorBox" Grid.Row="5" Grid.Column="1" Header="Logo color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                      ToolTipService.ToolTip="Painted 3MF (Paint colors on): the base's filament" />
+                            <ComboBox x:Name="PostColorBox" Grid.Row="5" Grid.Column="1" Header="Peg color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                      ToolTipService.ToolTip="Painted 3MF: the filament of the post that holds the ship up, peg included. Pick Clear and load a clear filament for it" />
+                            <ComboBox x:Name="LogoColorBox" Grid.Row="6" Header="Logo color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
                                       ToolTipService.ToolTip="Painted 3MF: the logo's filament" />
-                            <ComboBox x:Name="TextColorBox" Grid.Row="6" Header="Text color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                            <ComboBox x:Name="TextColorBox" Grid.Row="6" Grid.Column="1" Header="Text color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
                                       ToolTipService.ToolTip="Painted 3MF: the plate's first line" />
-                            <ComboBox x:Name="Text2ColorBox" Grid.Row="6" Grid.Column="1" Header="Second line color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                            <ComboBox x:Name="Text2ColorBox" Grid.Row="7" Header="Second line color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
                                       ToolTipService.ToolTip="Painted 3MF: the plate's second line" />
                         </Grid>
                         <ToggleSwitch x:Name="StandViewSwitch" Header="Show on stand" OnContent="On" OffContent="Off"
@@ -329,8 +332,15 @@
                         <TextBlock Style="{StaticResource Secondary}" TextWrapping="Wrap"
                                    Text="For personal use only. Don't share, upload or sell exported files, or prints made from them." />
                         <StackPanel x:Name="PrintBusy" Spacing="6" Visibility="Collapsed">
-                            <ProgressBar IsIndeterminate="True" />
-                            <TextBlock x:Name="PrintBusyText" Style="{StaticResource Secondary}" />
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ProgressBar x:Name="PrintBusyBar" IsIndeterminate="True" VerticalAlignment="Center" />
+                                <TextBlock x:Name="PrintPercentText" Grid.Column="1" />
+                            </Grid>
+                            <TextBlock x:Name="PrintBusyText" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
                         </StackPanel>
                         <InfoBar x:Name="PrintResult" IsClosable="True" />
                         <HyperlinkButton Content="Print history…" Padding="0" Click="History_Click"

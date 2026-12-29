@@ -1171,13 +1171,26 @@ def test_stand_faces_are_labeled_base_and_text_and_take_their_filaments():
     printprep._plan_rect(s, 150, 60, "STINGRAY", "Kruger")
     m = printprep.make_stand_mesh(s, 30.0, peg=True)
     lab = m.metadata["stand_parts"]
-    assert len(lab) == len(m.faces) and set(lab) == {0, 2, 3}
+    assert len(lab) == len(m.faces) and set(lab) == {0, 2, 3, 4}
     first, second = (m.triangles_center[lab == k] for k in (2, 3))
     assert first[:, 2].min() > second[:, 2].max()           # the first line sits above the second
     opts = printprep.PrintOptions(stand_base_color="#000000", stand_text_color="#E4BD68")
     colors, slots = printprep.stand_filaments(opts, ["#8A8C8E", "#000000"])
     assert colors == ["#8A8C8E", "#000000", "#E4BD68"]      # black reused, gold added
-    assert slots == {0: 2, 1: 2, 2: 3, 3: 2}                # logo and second line follow the base
+    assert slots == {0: 2, 1: 2, 2: 3, 3: 2, 4: 2}          # logo, second line and post follow the base
+
+
+@pytest.mark.parametrize("peg", [True, False])
+def test_the_stand_post_takes_a_filament_of_its_own(peg):
+    s = printprep.StandSpec(0.0, 0.0, 40.0, 4.0, 2.2, 6.0, 30.0)
+    m = printprep.make_stand_mesh(s, 30.0, peg=peg)
+    post = m.metadata["stand_parts"] == printprep.STAND_PARTS.index("post")
+    z = m.triangles[:, :, 2]
+    assert z[post].min() >= s.base_t - 1e-6 and z[~post].max() <= s.base_t + 1e-6   # all of it, and none of the base
+    opts = printprep.PrintOptions(stand_post_color=printprep.CLEAR)
+    colors, slots = printprep.stand_filaments(opts, ["#FFFFFF", "#000000"])
+    assert colors == ["#FFFFFF", "#000000", printprep.CLEAR] and slots[4] == 3 and slots[0] == 1
+    assert [printprep.closest_filament(c) for c in colors] == ["Jade White", "Black", "Clear"]
 
 
 def test_colors_nobody_can_tell_apart_share_a_filament():
@@ -1285,7 +1298,7 @@ def test_attached_stand_is_one_solid_and_keeps_the_paint(tmp_path):
     printprep._plan_rect(s, 100, 80, "Hi there", "1:100")
     m, part, source = printprep.join_stand(ball, s, 30.0, log=lambda *_: None)
     assert m.is_watertight and m.body_count == 1
-    assert set(part) == {-1, 0, 2, 3} and ((source >= 0) == (part < 0)).all()
+    assert set(part) == {-1, 0, 2, 3, 4} and ((source >= 0) == (part < 0)).all()
     # each model face still lies on the face it says it came from
     k = np.nonzero(part < 0)[0]
     off = np.einsum("ij,ij->i", m.triangles_center[k] - ball.triangles_center[source[k]], ball.face_normals[source[k]])

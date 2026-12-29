@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -21,7 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import (bambu, blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
-               printlog, printprep, rig, sandbox, split, tools)
+               printlog, printprep, progress, rig, sandbox, split, tools)
 
 WEB = Path(__file__).parent / "web"
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -34,6 +35,7 @@ class App:
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.jobs: dict[str, dict] = {}
         self.lock = threading.Lock()
+        self.writing: set[Path] = set()  # names of print exports that aren't on disk yet
         self.asked = threading.local()   # .id: the app's own number for the request being answered
         self._cons: dict[tuple, object] = {}
         self._installs: tuple[float, list] = (0.0, [])
@@ -62,11 +64,12 @@ class App:
                 self._cons[key] = catalog.connect(inst)
             return self._cons[key]
 
-    def submit(self, label: str, fn) -> str:
+    def submit(self, label: str, fn, along: progress.Progress | None = None) -> str:
+        """Run fn(log) in the background. along: tells how far it is, for jobs that know."""
         jid = uuid.uuid4().hex[:12]
         asked = getattr(self.asked, "id", "")
         job = {"id": jid, "label": label, "state": "running", "log": [], "result": None,
-               "error": None, "started": time.time(), "asked": asked}
+               "error": None, "started": time.time(), "asked": asked, "along": along}
         with self.lock:
             # asked again because the answer got lost on the way: that job is running already
             for old in self.jobs.values() if asked else ():
@@ -89,6 +92,16 @@ class App:
                 log(traceback.format_exc(limit=3))
         self.pool.submit(runner)
         return jid
+
+    def job(self, jid: str) -> dict | None:
+        """A job as the page sees it. percent: how far it is, None for jobs that can't tell."""
+        job = self.jobs.get(jid)
+        if not job:
+            return None
+        out = {k: v for k, v in job.items() if k != "along"}
+        along = job["along"]
+        out["percent"] = None if along is None else 100 if out["state"] == "done" else along.percent
+        return out
 
     # --- job bodies ---
     def job_update(self, channel: str, force: bool):
@@ -254,7 +267,11 @@ class App:
         if logo.lower() == "auto":
             logo = maker
 
+        along = progress.Progress()
+
         def fn(log):
+            along.plan({"stand": 1, "model": 2}, upto=0.1)
+            along.step("stand")
             o = dict(opts)
             if logo and opts.get("stand_shape") == "rect":
                 mask = logos.mask_for(inst, self.settings, logo)
@@ -270,12 +287,26 @@ class App:
                     po.stand_at = printprep.stand_spots(Path(glb_for(variant, log)), po)
                 except Exception as e:  # noqa: BLE001  the print picks a spot by itself
                     log(f"couldn't place the stand on the viewer's model: {e}")
+            along.step("model")
             log("exporting untextured full-detail model")
             glb = glb_for(printprep.model_variant(po), log)
+            along.step("model", 1.0)
             log(f"converting ({po.mode}, " + (f"1:{po.scale:g}" if po.scale > 0 else f"{po.size_mm:g} mm") + ")")
             stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "model"
-            out = config.home() / "exports" / f"{stem}_{printprep.file_tag(po)}_{printprep.body_tag(po)}"
-            rep = printprep.prepare(glb, out, po, log=log)
+            base = config.home() / "exports" / f"{stem}_{printprep.file_tag(po)}_{printprep.body_tag(po)}"
+            ending = "." + po.format.lower()
+            with self.lock:
+                out = exporters.unused(base, "", ending, taken=self.writing)
+                self.writing.add(out)
+            try:
+                rep = printprep.prepare(glb, out, po, log=log, along=along)
+            except BaseException:
+                # half a file isn't an export, and doesn't use up a number
+                out.with_name(out.name + ending).unlink(missing_ok=True)
+                shutil.rmtree(out, ignore_errors=True)
+                raise
+            finally:
+                self.writing.discard(out)
             try:
                 printlog.add(name, key, po, rep)
             except OSError as e:
@@ -283,7 +314,7 @@ class App:
             rep["downloads"] = [f"/files/export/{quote(Path(f).relative_to(config.home() / 'exports').as_posix())}"
                                 for f in rep["files"]]
             return rep
-        return self.submit(f"Print {name}", fn)
+        return self.submit(f"Print {name}", fn, along)
 
     def job_analyze(self, channel: str, b: dict, opts: dict):
         inst = self.install(channel)
@@ -450,7 +481,7 @@ PRINT_OPTS = {"material": str, "size_mm": float, "scale": float, "mode": str, "v
               "stand_shape": str, "stand_text": lambda v: str(v)[:60], "stand_text2": lambda v: str(v)[:60],
               "stand_scale": bool, "stand_forward_mm": float, "stand_side_mm": float, "paint_colors": int, "paint_detail_mm": lambda v: min(max(float(v), 0.0), 5.0),
               "stand_posts": lambda v: 2 if int(v) >= 2 else 1, "stand_base_w_mm": float, "stand_base_d_mm": float,
-              "stand_base_color": _hex, "stand_logo_color": _hex, "stand_text_color": _hex, "stand_text2_color": _hex,
+              "stand_base_color": _hex, "stand_logo_color": _hex, "stand_text_color": _hex, "stand_text2_color": _hex, "stand_post_color": _hex,
               "pieces": str, "item_choices": _choices, "fit_printer": bool, "print_pose": str,
               "printer": lambda v: v if v in bambu.PRINTERS else "", "bed_w_mm": _bed, "bed_d_mm": _bed, "bed_h_mm": _bed,
               "stand_logo": lambda v: re.sub(r"[^A-Za-z]", "", str(v))[:8]}  # manufacturer code or "auto"
@@ -598,7 +629,7 @@ def make_handler(app: App):
                     return self.json({"slots": [{k: v for k, v in s.items() if k != "path"} for s in found]})
                 m = re.fullmatch(r"/api/jobs/(\w+)", p)
                 if m:
-                    job = app.jobs.get(m.group(1))
+                    job = app.job(m.group(1))
                     return self.json(job) if job else self.json({"error": "not found"}, 404)
                 if p == "/api/print/log":  # past print exports (all, or one item's)
                     return self.json({"items": printlog.entries(q.get("key") or None),

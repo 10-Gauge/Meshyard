@@ -66,7 +66,7 @@ public sealed partial class Inspector : UserControl
              ("guns", "Turrets and single guns separate"), ("kit", "Kit: racks, tool arms and landing gear too"));
         Fill(PoseBox, ("flat", "Horizontal"), ("nose_up", "Vertical, nose up"), ("nose_down", "Vertical, nose down"),
              ("nose_up_45", "45°, nose up"), ("nose_down_45", "45°, nose down"));
-        foreach (var (box, unset) in new[] { (BaseColorBox, "Filament 1"), (LogoColorBox, "Same as base"),
+        foreach (var (box, unset) in new[] { (BaseColorBox, "Filament 1"), (PostColorBox, "Same as base"), (LogoColorBox, "Same as base"),
                                              (TextColorBox, "Same as base"), (Text2ColorBox, "Same as base") })
             Fill(box, new[] { ("", unset) }.Concat(Filaments).ToArray());
         state.SelectionChanged += OnSelection;
@@ -74,9 +74,10 @@ public sealed partial class Inspector : UserControl
         state.InstallsLoaded += () => _ = LoadLogos();
     }
 
-    // the stand's filament choices (painted 3MF): Bambu Lab PLA Basic colors
+    // the stand's filament choices (painted 3MF): clear, then the Bambu Lab PLA Basic colors
     static readonly (string Id, string Label)[] Filaments =
     [
+        ("#EAF4F8", "Clear"),
         ("#FFFFFF", "Jade White"), ("#D1D3D5", "Light Gray"), ("#A6A9AA", "Silver"), ("#8E9089", "Gray"),
         ("#545454", "Dark Gray"), ("#000000", "Black"), ("#5B6579", "Blue Gray"), ("#F7E6DE", "Beige"),
         ("#E4BD68", "Gold"), ("#847D48", "Bronze"), ("#9D432C", "Brown"), ("#6F5034", "Cocoa Brown"),
@@ -165,6 +166,7 @@ public sealed partial class Inspector : UserControl
         BaseWBox.Value = p.Num("stand_base_w_mm", 0);
         BaseDBox.Value = p.Num("stand_base_d_mm", 0);
         Pick(BaseColorBox, p.Str("stand_base_color", ""));
+        Pick(PostColorBox, p.Str("stand_post_color", ""));
         Pick(LogoColorBox, p.Str("stand_logo_color", ""));
         Pick(TextColorBox, p.Str("stand_text_color", ""));
         Pick(Text2ColorBox, p.Str("stand_text2_color", ""));
@@ -694,7 +696,7 @@ public sealed partial class Inspector : UserControl
         BaseDBox.IsEnabled = !none && Picked(ShapeBox) == "rect";
         // the stand's colors go into a painted 3MF only
         var painted = Picked(FormatBox) == "3mf" && Picked(ColorsBox) is var c && c != "" && c != "0";
-        BaseColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
+        BaseColorBox.IsEnabled = PostColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
         PaintDetailBox.IsEnabled = painted;
     }
 
@@ -724,6 +726,7 @@ public sealed partial class Inspector : UserControl
             ["stand_base_w_mm"] = Safe(BaseWBox.Value), ["stand_base_d_mm"] = Safe(BaseDBox.Value),
             ["stand_base_color"] = Picked(BaseColorBox), ["stand_logo_color"] = Picked(LogoColorBox),
             ["stand_text_color"] = Picked(TextColorBox), ["stand_text2_color"] = Picked(Text2ColorBox),
+            ["stand_post_color"] = Picked(PostColorBox),
         };
         // a scale the user chose wins, so every model comes out at that scale
         if (_sizeBy == "scale" && Safe(ScaleBox.Value) > 0) o["scale"] = ScaleBox.Value;
@@ -828,10 +831,17 @@ public sealed partial class Inspector : UserControl
         PrintResult.IsOpen = false;
         PrintBusy.Visibility = Visibility.Visible;
         PrintBusyText.Text = "Working… large ships can take a few minutes.";
+        PrintPercentText.Text = "";
+        PrintBusyBar.IsIndeterminate = true;
         try
         {
             var job = await s.Api.StartJobAsync("api/print", Request(t, new JsonObject { ["variant"] = _variant, ["options"] = PrintOptions() }));
-            var r = await s.Jobs.RunAsync(job, line => PrintBusyText.Text = line.Trim());
+            var r = await s.Jobs.RunAsync(job, line => PrintBusyText.Text = line.Trim(), onPercent: p =>
+            {
+                PrintBusyBar.IsIndeterminate = false;
+                PrintBusyBar.Value = p;
+                PrintPercentText.Text = $"{p}%";
+            });
             var size = string.Join(" × ", (r["size_mm"] as JsonArray ?? []).Select(x => $"{x!.GetValue<double>():0}"));
             var parts = new List<string> { $"{r.Long("triangles"):N0} triangles" };
             if (r.Str("mode") == "solid")

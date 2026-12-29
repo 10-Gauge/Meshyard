@@ -55,16 +55,36 @@ def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "model"
 
 
+def unused(base: Path, *endings: str, taken=()) -> Path:
+    """base, or base with (1), (2)... after its name when something with one of these
+    endings is already there, so an export never replaces an earlier one."""
+    n, out = 0, Path(base)
+    while out in taken or any(out.with_name(out.name + e).exists() for e in endings):
+        n += 1
+        out = Path(base).with_name(f"{Path(base).name} ({n})")
+    return out
+
+
 def export_asset(glb: Path, out_dir: Path, name: str, fmt: str, settings: dict, log=print) -> dict:
     """Write `name.fmt` (plus any side files) into out_dir. Returns {"files", "download"}:
-    the download is the file itself, or a .zip when the format needs side files."""
+    the download is the file itself, or a .zip when the format needs side files. Exporting
+    the same thing again makes `name (1).fmt`."""
     fmt = fmt.lower()
     if fmt not in FORMATS:
         raise ValueError(f"format must be one of {', '.join(FORMATS)}")
     stem = _safe(name)
-    folder = Path(out_dir) / f"{stem}_{fmt}"
-    shutil.rmtree(folder, ignore_errors=True)
+    first = Path(out_dir) / f"{stem}_{fmt}"
+    folder = unused(first, "", ".zip")
     folder.mkdir(parents=True)
+    try:
+        return _export_into(folder, stem + folder.name[len(first.name):], glb, fmt, settings, log)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)     # a failed export doesn't use up a number
+        folder.with_name(folder.name + ".zip").unlink(missing_ok=True)
+        raise
+
+
+def _export_into(folder: Path, stem: str, glb: Path, fmt: str, settings: dict, log) -> dict:
     dst = folder / f"{stem}.{fmt}"
     if fmt == "glb":
         shutil.copy2(glb, dst)

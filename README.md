@@ -99,7 +99,7 @@ Each part is cut off flat at its neck, the narrowest spot where it meets the hul
 
 Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need. The holes are a little wider than the pins, by an amount that suits your nozzle size, and shaped so that no support ends up inside them. The pins slide in by hand, and a drop of glue keeps them there.
 
-**Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down. A cut moves a little along the ship, by up to 5% of its length, when that keeps the end of a gun or an engine whole.
+**Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer (the Bambu Lab ones are listed) or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down. A cut moves a little along the ship, by up to 5% of its length, when that keeps the end of a gun or an engine whole.
 
 The pieces are cut after painting, so every one keeps its colors, right up to the edges of a cut. Inside those edges a cut face is all one color, which saves filament changes. If Bambu Studio is installed on the same PC, a 3MF comes out as a finished project for your printer, with each hull piece on its own plate and the small parts sharing one. Open it with File > Open Project (don't import it). It comes with supports switched on, because nearly every ship needs some. Without Bambu Studio you get a folder with one 3MF per plate. A stand is only ever built for the hull, with one set of sockets.
 
@@ -109,7 +109,7 @@ Some other options worth knowing:
 - **Base.** *Round*, or *Rectangle with name plate*. The name plate has a sloped front with raised lettering: the name, an optional smaller second line (a nickname, a motto, a date), and the maker's logo from the game files embossed beside the text. Turn on **Scale on the plate** to add the print scale too, like 1:85.
 - **On the stand, the nose points to the right** when you face the stand's front (the name plate side), with the right wing toward you.
 - **Base width** and **Base depth** set the base size (0 sizes it from the model). **Posts** adds a second post, fore and aft, for long or heavy prints. The note under the stand settings says how far the model's balance point sits inside the base edge, and warns if it would tip over.
-- With **Paint colors** on, **Base color**, **Logo color**, **Text color** and **Second line color** pick the stand's filaments from the Bambu PLA Basic colors. They're added to the 3MF's filament list, reusing a model color that matches.
+- With **Paint colors** on, **Base color**, **Peg color**, **Logo color**, **Text color** and **Second line color** pick the stand's filaments from the Bambu PLA Basic colors. The peg color covers the whole post that holds the model up. Pick *Clear* and load a clear filament in that slot to make the model look like it floats. They're added to the 3MF's filament list, reusing a model color that matches.
 - **Incline** lifts the nose (negative dips it). **Tilt** banks the model: positive drops the right wing toward the front of the stand, negative drops the left wing away from it. The socket still comes out full depth at any angle.
 
 ![A ship on its stand in the 3D view, seen from the stand's front: landing gear up, weapons deployed, a black rectangular base with the maker's logo and the name in white, inclined 10 degrees and tilted 15 degrees](docs/images/show-on-stand.png)
@@ -123,7 +123,7 @@ Some other options worth knowing:
 - **Hollow walls** for resin prints. Remember to add drain holes in your slicer.
 - **Separate parts (kit)** gives you every part as its own body instead of one solid, for painting or building it up like a model kit.
 
-Finished files go to `%LOCALAPPDATA%\Meshyard\exports`, and **Show in folder** takes you straight there.
+Finished files go to `%LOCALAPPDATA%\Meshyard\exports`, and **Show in folder** takes you straight there. A percentage shows how far a print export is. Export the same thing twice and the second file gets a (1) after its name, so nothing you made earlier is replaced.
 
 Every print export is also written to a log (`print-log.csv` in the same folder), so you can always look up what scale you printed something at. The print panel shows when you last printed the selected item and at what scale, and **Print history…** lists everything. From the command line it's `meshyard prints`.
 

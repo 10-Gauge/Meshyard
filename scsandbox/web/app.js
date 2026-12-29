@@ -49,24 +49,33 @@ function refreshPeg(delay = 0) {
 }
 
 // ---------- jobs ----------
-function trackJob(id, onDone, onError) {
+function trackJob(id, onDone, onError, onPercent) {
   const el = document.createElement("div");
   el.className = "job";
   $("jobs").prepend(el);
+  // a finished message goes by itself, but not while the pointer is on it
+  const leave = (ms) => setTimeout(() => el.matches(":hover") ? leave(1000) : (el.remove(), showClearJobs()), ms);
   const tick = async () => {
     let j;
-    try { j = await api(`/api/jobs/${id}`); } catch (e) { el.textContent = e.message; return; }
+    try { j = await api(`/api/jobs/${id}`); } catch (e) { el.className = "job error"; el.textContent = e.message; showClearJobs(); leave(10000); onError && onError(e.message); return; }
     el.className = "job " + j.state;
     el.innerHTML = `<b></b> <span class="muted"></span><pre></pre>`;
     el.querySelector("b").textContent = j.label;
-    el.querySelector("span").textContent = j.state === "running" ? "working…" : j.state === "done" ? "done" : "failed";
+    el.querySelector("span").textContent = j.state === "running" ? (j.percent == null ? "working…" : j.percent + "%") : j.state === "done" ? "done" : "failed";
     el.querySelector("pre").textContent = (j.error ? j.error + "\n" : "") + j.log.slice(-6).join("\n");
-    if (j.state === "running") return setTimeout(tick, 1000);
-    if (j.state === "done") { onDone && onDone(j.result); setTimeout(() => el.remove(), 6000); }
-    else { el.onclick = () => el.remove(); onError && onError(j.error || "failed"); }
+    if (j.state === "running") {
+      if (j.percent != null && onPercent) onPercent(j.percent);
+      return setTimeout(tick, 1000);
+    }
+    showClearJobs();
+    if (j.state === "done") { onDone && onDone(j.result); leave(6000); }
+    else { el.onclick = () => { el.remove(); showClearJobs(); }; onError && onError(j.error || "failed"); leave(Math.min(20000, Math.max(10000, 6000 + 50 * (j.error || "").length))); }
   };
   tick();
 }
+const finishedJobs = () => [...document.querySelectorAll("#jobs .job.done, #jobs .job.error")];
+function showClearJobs() { $("jobs-clear").hidden = finishedJobs().length < 2; }
+$("jobs-clear").onclick = () => { finishedJobs().forEach((el) => el.remove()); showClearJobs(); };
 
 // ---------- installs ----------
 async function loadInstalls() {
@@ -304,8 +313,8 @@ $("b-spawn-anim").onclick = () => loadModel("animated", true);
 const PRINT_FIELDS = { size_mm: "p-size", voxel_mm: "p-voxel", nozzle_mm: "p-nozzle", min_feature_nozzles: "p-minn",
   stand_height_mm: "p-standh", tilt_deg: "p-tilt", roll_deg: "p-roll", hollow_mm: "p-hollow",
   stand_forward_mm: "p-standfwd", stand_side_mm: "p-standside", stand_base_w_mm: "p-basew", stand_base_d_mm: "p-based" };
-// the stand's filament choices (painted 3MF): Bambu Lab PLA Basic colors
-const FILAMENTS = [["Jade White", "#FFFFFF"], ["Light Gray", "#D1D3D5"], ["Silver", "#A6A9AA"], ["Gray", "#8E9089"],
+// the stand's filament choices (painted 3MF): clear, then the Bambu Lab PLA Basic colors
+const FILAMENTS = [["Clear", "#EAF4F8"], ["Jade White", "#FFFFFF"], ["Light Gray", "#D1D3D5"], ["Silver", "#A6A9AA"], ["Gray", "#8E9089"],
   ["Dark Gray", "#545454"], ["Black", "#000000"], ["Blue Gray", "#5B6579"], ["Beige", "#F7E6DE"], ["Gold", "#E4BD68"],
   ["Bronze", "#847D48"], ["Brown", "#9D432C"], ["Cocoa Brown", "#6F5034"], ["Red", "#C12E1F"], ["Maroon Red", "#9D2235"],
   ["Magenta", "#EC008C"], ["Pink", "#F55A74"], ["Orange", "#FF6A13"], ["Pumpkin Orange", "#FF9016"], ["Yellow", "#F4EE2A"],
@@ -313,7 +322,7 @@ const FILAMENTS = [["Jade White", "#FFFFFF"], ["Light Gray", "#D1D3D5"], ["Silve
   ["Turquoise", "#00B1B7"], ["Cyan", "#0086D6"], ["Cobalt Blue", "#0056B8"], ["Blue", "#0A2989"], ["Purple", "#5E43B7"],
   ["Indigo Purple", "#482960"]];
 const STAND_COLORS = { stand_base_color: "p-colbase", stand_logo_color: "p-collogo", stand_text_color: "p-coltext",
-  stand_text2_color: "p-coltext2" };
+  stand_text2_color: "p-coltext2", stand_post_color: "p-colpost" };
 for (const id of Object.values(STAND_COLORS)) {
   const sel = $(id);
   sel.append(new Option(id === "p-colbase" ? "Filament 1" : "Same as base", ""));
@@ -429,7 +438,7 @@ function updateMinMm() {
 for (const id of ["p-nozzle", "p-minn", "p-stand", "p-standshape", "p-format", "p-colors"]) $(id).addEventListener("input", updateMinMm);
 // settings that move the peg: show where it goes now
 for (const id of ["p-stand", "p-standfwd", "p-standside", "p-size", "p-tilt", "p-roll", "p-standh", "p-standshape", "p-standtext", "p-standtext2",
-                  "p-posts", "p-basew", "p-based", "p-pieces", "p-items", "p-thin", "p-fit", "p-colbase", "p-collogo", "p-coltext", "p-coltext2"])
+                  "p-posts", "p-basew", "p-based", "p-pieces", "p-items", "p-thin", "p-fit", "p-colbase", "p-collogo", "p-coltext", "p-coltext2", "p-colpost"])
   $(id).addEventListener("input", () => refreshPeg(600));
 $("p-standview").addEventListener("change", () => viewer.setStandView($("p-standview").checked));
 
@@ -554,7 +563,8 @@ $("b-print").onclick = async () => {
         }
       }
       showFiles(box, r.downloads);
-    }, (err) => { $("p-result").textContent = err.split("\n").slice(-3).join(" "); });
+    }, (err) => { $("p-result").textContent = err.split("\n").slice(-3).join(" "); },
+    (p) => { $("p-result").textContent = `Working… ${p}%`; });
   } catch (e) { $("p-result").textContent = e.message; }
 };
 

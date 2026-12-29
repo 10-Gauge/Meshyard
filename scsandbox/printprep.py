@@ -51,7 +51,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import bambu, figureprint, finemesh, hoses, models, paintcut, paints, panellines, parallel, patterns, relief, split, thicken
+from . import bambu, figureprint, finemesh, hoses, models, paintcut, paints, panellines, parallel, patterns, progress, relief, split, thicken
 from .glbscene import load_scene
 
 Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0])
@@ -171,7 +171,8 @@ class PrintOptions:
     stand_posts: int = 1            # 1, or 2 posts (fore and aft) for long or heavy prints
     stand_base_w_mm: float = 0.0    # base width along the ship (round: its diameter); 0 = auto
     stand_base_d_mm: float = 0.0    # rectangular base depth (front to back); 0 = auto
-    stand_base_color: str = ""      # painted 3MF: base and post filament (#rrggbb); "" = filament 1
+    stand_base_color: str = ""      # painted 3MF: base filament (#rrggbb); "" = filament 1
+    stand_post_color: str = ""      # painted 3MF: filament of the post and its pin; "" = the base's
     stand_logo_color: str = ""      # painted 3MF: logo filament
     stand_text_color: str = ""      # painted 3MF: first plate line filament
     stand_text2_color: str = ""     # painted 3MF: second plate line filament
@@ -1331,10 +1332,17 @@ BAMBU_PLA_BASIC = {
 }
 
 
+# Clear filament, for the stand. A color of its own, so it never shares a slot with the
+# model's white; Bambu Studio shows it as this pale blue.
+CLEAR = "#EAF4F8"
+
+
 def closest_filament(hex_color: str) -> str:
     """The Bambu PLA Basic color that looks nearest to hex_color (CIEDE2000: by plain RGB
     distance near-black and dark green came out as Indigo Purple)."""
     from skimage.color import deltaE_ciede2000
+    if hex_color.upper() == CLEAR:
+        return "Clear"
 
     def rgb(h):
         h = h.lstrip("#")
@@ -1715,7 +1723,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 6
+STAND_PREVIEW_VERSION = 7
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
@@ -1725,7 +1733,7 @@ def _stand_preview_glb(glb: Path, spec: StandSpec, opts: PrintOptions, base_bott
     import hashlib
     key = json.dumps([STAND_PREVIEW_VERSION, glb.name, glb.stat().st_mtime_ns, repr(spec), opts.stand,
                       opts.stand_height_mm, opts.stand_base_color, opts.stand_logo_color,
-                      opts.stand_text_color, opts.stand_text2_color], default=str)
+                      opts.stand_text_color, opts.stand_text2_color, opts.stand_post_color], default=str)
     out = glb.parent / "stand_previews" / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".glb")
     if out.exists():
         return out
@@ -1739,18 +1747,21 @@ def _stand_preview_glb(glb: Path, spec: StandSpec, opts: PrintOptions, base_bott
     base = opts.stand_base_color or STAND_GREY
     colors = [base, opts.stand_logo_color or (base if opts.stand_base_color else PLATE_GREY),
               opts.stand_text_color or (base if opts.stand_base_color else PLATE_GREY),
-              opts.stand_text2_color or (base if opts.stand_base_color else PLATE_GREY)]
+              opts.stand_text2_color or (base if opts.stand_base_color else PLATE_GREY),
+              opts.stand_post_color or base]
     scene = trimesh.Scene()
-    for k in range(4):
+    for k in range(len(STAND_PARTS)):
         sel = np.nonzero(lab == k)[0]
         if not len(sel):
             continue
         part = trimesh.Trimesh(mv, np.asarray(m.faces)[sel], process=False)
         part.remove_unreferenced_vertices()
         h = colors[k].lstrip("#")
-        rgba = [int(h[i:i + 2], 16) for i in (0, 2, 4)] + [255]
+        clear = colors[k].upper() == CLEAR
+        rgba = [int(h[i:i + 2], 16) for i in (0, 2, 4)] + [110 if clear else 255]
         part.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
-            name=f"stand_{STAND_PARTS[k]}", baseColorFactor=rgba, metallicFactor=0.0, roughnessFactor=0.6))
+            name=f"stand_{STAND_PARTS[k]}", baseColorFactor=rgba, metallicFactor=0.0, roughnessFactor=0.6,
+            alphaMode="BLEND" if clear else "OPAQUE"))
         scene.add_geometry(part, node_name=f"stand_{STAND_PARTS[k]}")
     tmp = out.with_name(out.name + ".part")
     tmp.write_bytes(scene.export(file_type="glb"))
@@ -3073,7 +3084,7 @@ def _plate_layout(s: StandSpec) -> PlateLayout | None:
                        face_len / 2 + h_mm / 2, w_mm, h_mm, items)   # and up the face
 
 
-STAND_PARTS = ("base", "logo", "text", "text2")   # what the numbers in stand_parts mean
+STAND_PARTS = ("base", "logo", "text", "text2", "post")   # what the numbers in stand_parts mean
 CURVE_TOL_MM = 0.003      # round shapes and letter curves are this close to exact
 
 
@@ -3133,7 +3144,7 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
         top = s.base_t + height + (ptz - s.top_z)
         # posts start inside the base, so its underside stays one flat face
         add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
-            .translate((px, py, s.base_t / 2)))
+            .translate((px, py, s.base_t / 2)), "post")
         if peg:
             r, seg = s.peg_r, _circle_segments(s.peg_r)
             tip = top + s.peg_depth - 0.4
@@ -3142,7 +3153,7 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
             pin = Manifold.batch_hull([pin, point])         # the tip finds the socket
             if s.roof is not None:                          # and stays under the socket's cone
                 pin ^= _under_roof(s).translate((0, 0, top))
-            add(pin.translate((px, py, 0)))
+            add(pin.translate((px, py, 0)), "post")
     for item in plate.items if plate else ():
         shape = _outline(item)
         if shape.is_empty():
@@ -3214,7 +3225,7 @@ def join_stand(mesh: trimesh.Trimesh, s: StandSpec, height: float, log=print) ->
 def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str], dict[int, int]]:
     """The filament list with the stand's colors added (a color already in the list is
     reused), and stand part -> filament number. Unset: the base takes filament 1, the
-    logo and text the base's."""
+    post, logo and text the base's."""
     colors = list(colors)
 
     def slot(hex_: str) -> int:
@@ -3224,10 +3235,11 @@ def stand_filaments(opts: "PrintOptions", colors: list[str]) -> tuple[list[str],
                 return i + 1
         colors.append(hex_)
         return len(colors)
-    want = [opts.stand_base_color, opts.stand_logo_color, opts.stand_text_color, opts.stand_text2_color]
+    want = [opts.stand_base_color, opts.stand_logo_color, opts.stand_text_color, opts.stand_text2_color,
+            opts.stand_post_color]
     base = slot(want[0]) if want[0] else 1
     out = {0: base}
-    for k in (1, 2, 3):
+    for k in range(1, len(STAND_PARTS)):
         out[k] = slot(want[k]) if want[k] else base
     return colors, out
 
@@ -3327,24 +3339,29 @@ def decimate(mesh: trimesh.Trimesh, max_faces: int, log=print) -> trimesh.Trimes
         return mesh
 
 
-def finish_shapes(meshes: list, labels: list | None, shapes: list, parts, sheets, middle, opts: PrintOptions, log=print):
+def finish_shapes(meshes: list, labels: list | None, shapes: list, parts, sheets, middle, opts: PrintOptions, log=print,
+                  mark=lambda part: None):
     """finish() for every shape of the model: the hull, then what comes off it. Each gets
     the details that lie on it, and its share of the triangles. labels: the paint colors of
-    each, or None. middle: see voxelize. Returns (meshes, labels)."""
+    each, or None. middle: see voxelize. mark: told how much of it is done, 0 to 1. Returns (meshes, labels)."""
     lo, hi = _bounds(parts)
     model = panellines.Model(float(np.max(hi - lo)), middle)
-    total, out = max(1, sum(len(m.faces) for m in meshes)), []
+    total, out, done = max(1, sum(len(m.faces) for m in meshes)), [], 0
     for i, (mesh, shape) in enumerate(zip(meshes, shapes)):
         own = sheets.only(shape.takes, shape.grid.pitch) if sheets is not None and len(shapes) > 1 else sheets
         some = replace(opts, max_faces=math.ceil(opts.max_faces * len(mesh.faces) / total))
+        size = len(mesh.faces)      # finish() may change the mesh
         out.append(finish(mesh, labels[i] if labels else None, parts, own, shape.grid, some, model,
-                          log if i == 0 else lambda *_: None))
+                          log if i == 0 else lambda *_: None, lambda part: mark((done + part * size) / total)))
+        done += size
+        mark(done / total)
     if len(out) > 1:
         log(f"  finished {len(out) - 1} item(s) the same way")
     return [m for m, _ in out], [c for _, c in out] if labels else None
 
 
-def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOptions, model: "panellines.Model", log=print):
+def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOptions, model: "panellines.Model", log=print,
+           mark=lambda part: None):
     """The finer work on a meshed shape: cut the panel details into the surface, for resin
     settle it onto the model, and drop the triangles flat areas can do without. labels is
     the paint color per triangle, or None. Returns (mesh, labels); a closed mesh stays
@@ -3399,6 +3416,7 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
                 h[k] += np.maximum(drawn.heights(x[k], n[k]), -most) * loose[k]
             return h
         if drawn is not None:
+            mark(0.3 if resin else 0.5)
             log("  cutting in the panel details" + ("" if sheets is not None else " (modeled seams only)"))
             look = np.arange(len(f))
             while len(look):    # no line may slip between the vertices
@@ -3465,7 +3483,17 @@ def write_bodies(bodies: list[tuple[str, trimesh.Trimesh]], out: Path, fmt: str)
     return files
 
 
-def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
+def _steps(opts: PrintOptions, painted: bool) -> dict[str, float]:
+    """The steps of an export and how long each takes next to the others (timed on fighters)."""
+    if opts.mode != "solid":
+        return {"load": 5, "thicken": 16, "write": 6}
+    resin = opts.material == "resin"
+    return {"load": 3, "shape": 8, "surface": 14 if resin else 11, "paint": 52 if painted else 0,
+            "details": 130 if resin else 56 if opts.panel_details else 10, "write": 3}
+
+
+def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress.Progress | None = None) -> dict:
+    """Turn a model into printable files. along: kept up to date with how far this is."""
     glb, out = Path(glb), Path(out)
     fmt = opts.format.lower()
     if fmt not in PRINT_FORMATS:
@@ -3489,7 +3517,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
     out = out.with_suffix("." + fmt)
     out.parent.mkdir(parents=True, exist_ok=True)
     min_mm = opts.min_feature_mm
+    along = along or progress.Progress()
+    along.plan(_steps(opts, opts.paint_colors > 0 and fmt == "3mf"))
 
+    along.step("load")
     parts = load_parts(glb, opts.exclude_nodes, opts.mount_kinds)
     log(f"  {len(parts)} parts loaded")
     sheets = relief.load(glb, opts.exclude_nodes) if opts.panel_details and opts.mode == "solid" else None
@@ -3514,6 +3545,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
     if opts.mode == "solid":
         # a resin printer prints a thin fin as it is
         flat = opts.thicken and min_mm > 0 and opts.material != "resin"
+        along.step("shape")
         g = voxelize(parts, replace(opts, voxel_mm=_grid_pitch(parts, opts)), extra_mm=min_mm / 2 if flat else 0.0, log=log, middle=middle)
         report["voxel_mm"] = round(opts.voxel_mm if opts.material == "resin" else g.pitch, 3)
         drawn = g.v.copy() if in_pieces else None
@@ -3552,6 +3584,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
         meshes = []
+        along.step("surface")
         for shape in shapes:
             split.go_past_the_cut(shape)
             whole = shape.joint is None
@@ -3571,10 +3604,12 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
         face_paint = {}
         # before laying the bodies out: the model still sits where the original parts are
         if opts.paint_colors > 0 and fmt == "3mf":
+            along.step("paint")
             meshes, labels, hexes = paint_meshes([(m, None if len(shapes) == 1 else shape.takes) for m, shape in zip(meshes, shapes)],
                                                  figureprint.prepare(parts, opts.nozzle_mm, log, opts.paint_detail_mm) if opts.figure else parts,
                                                  opts.paint_colors, log, opts.paint_detail_mm, opts.nozzle_mm, middle, report)
-        meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log)
+        meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log, partial(along.step, "details"))
+        along.step("write")
         mesh = meshes[0]
         bodies[0] = ("model", mesh)
         if labels is not None:
@@ -3583,7 +3618,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             if spec:
                 colors, part_slot = stand_filaments(opts, painted[1])
                 painted = (painted[0], colors)
-                lookup = np.array([part_slot[k] for k in range(4)], np.int32)
+                lookup = np.array([part_slot[k] for k in range(len(STAND_PARTS))], np.int32)
                 if len(bodies) > 1:
                     face_paint["stand"] = lookup[bodies[1][1].metadata["stand_parts"]]
         if plan:
@@ -3615,7 +3650,8 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
     else:
         meshes = []
         thickened = 0
-        for n, m in parts:
+        for i, (n, m) in enumerate(parts):
+            along.step("thicken", i / len(parts))
             m = repair(m)
             if opts.thicken and min_mm > 0 and (opts.part_overrides.get(n) or {}).get("action", "auto") == "auto":
                 if any(d["name"] == n and d["too_thin"] for d in slender_parts([(n, m)], min_mm)):
@@ -3623,6 +3659,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             meshes.append((n, m))
         if thickened:
             log(f"  thickened {thickened} slender parts to {min_mm:g} mm")
+        along.step("write")
         combined = trimesh.util.concatenate([m for _, m in meshes])
         lo, hi = combined.bounds
         offset = [-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]]

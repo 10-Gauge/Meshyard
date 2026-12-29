@@ -193,23 +193,27 @@
         </Grid>
 
         <!-- Activity: background jobs and errors -->
-        <ItemsControl x:Name="Activity" Grid.Row="1" Width="400" Margin="0,0,24,24"
-                      HorizontalAlignment="Right" VerticalAlignment="Bottom">
-            <ItemsControl.ItemContainerTransitions>
-                <TransitionCollection>
-                    <AddDeleteThemeTransition />
-                </TransitionCollection>
-            </ItemsControl.ItemContainerTransitions>
-            <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="svc:JobItem">
-                    <InfoBar IsOpen="True" Margin="0,8,0,0" Title="{x:Bind Title, Mode=OneWay}"
-                             Message="{x:Bind Detail, Mode=OneWay}" Severity="{x:Bind Severity, Mode=OneWay}"
-                             Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
-                             CloseButtonClick="Job_Close">
-                        <ProgressBar IsIndeterminate="True" Visibility="{x:Bind IsRunning, Mode=OneWay}" Margin="0,0,0,10" />
-                    </InfoBar>
-                </DataTemplate>
-            </ItemsControl.ItemTemplate>
-        </ItemsControl>
+        <StackPanel Grid.Row="1" Width="400" Margin="0,0,24,24" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+            <Button x:Name="ClearJobs" Content="Clear all" HorizontalAlignment="Right" Visibility="Collapsed"
+                    Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}" Click="ClearJobs_Click"
+                    ToolTipService.ToolTip="Closes these messages. Anything still running carries on" />
+            <ItemsControl x:Name="Activity">
+                <ItemsControl.ItemContainerTransitions>
+                    <TransitionCollection>
+                        <AddDeleteThemeTransition />
+                    </TransitionCollection>
+                </ItemsControl.ItemContainerTransitions>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="svc:JobItem">
+                        <InfoBar IsOpen="True" Margin="0,8,0,0" Title="{x:Bind Title, Mode=OneWay}"
+                                 Message="{x:Bind Detail, Mode=OneWay}" Severity="{x:Bind Severity, Mode=OneWay}"
+                                 Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
+                                 CloseButtonClick="Job_Close" PointerEntered="Job_PointerEntered" PointerExited="Job_PointerExited">
+                            <ProgressBar IsIndeterminate="{x:Bind NoPercent, Mode=OneWay}" Value="{x:Bind PercentValue, Mode=OneWay}" Visibility="{x:Bind IsRunning, Mode=OneWay}" Margin="0,0,0,10" />
+                        </InfoBar>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
     </Grid>
 </Window>

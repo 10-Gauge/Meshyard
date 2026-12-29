@@ -39,3 +39,23 @@ def test_blender_formats_need_blender(textured_glb, tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "find", missing)
     with pytest.raises(tools.ToolError, match="needs Blender"):
         exporters.export_asset(textured_glb, tmp_path / "out", "x", "fbx", {}, log=lambda *_: None)
+
+
+@pytest.mark.parametrize("fmt", ["glb", "obj"])
+def test_exporting_again_keeps_the_first_file(textured_glb, tmp_path, fmt):
+    def export():
+        return exporters.export_asset(textured_glb, tmp_path / "out", "Gladius", fmt, {}, log=lambda *_: None)
+    reps = [export() for _ in range(3)]
+    assert [r["main"].rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for r in reps] == [f"Gladius.{fmt}", f"Gladius (1).{fmt}", f"Gladius (2).{fmt}"]
+    assert len({r["download"] for r in reps}) == 3
+    for r in reps:
+        assert len(trimesh.load(r["main"], force="mesh").faces) == 12
+
+
+def test_a_failed_export_leaves_no_folder(textured_glb, tmp_path, monkeypatch):
+    def broken(*a):
+        raise tools.ToolError("not found")
+    monkeypatch.setattr(tools, "find", broken)
+    with pytest.raises(tools.ToolError):
+        exporters.export_asset(textured_glb, tmp_path / "out", "x", "fbx", {}, log=lambda *_: None)
+    assert not list((tmp_path / "out").iterdir())

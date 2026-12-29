@@ -10,9 +10,28 @@ public sealed class JobFailedException(string message) : Exception(message);
 public sealed class JobItem : Observable
 {
     string _label = "", _detail = "", _state = "running";
+    int _percent = -1;
 
     public string Label { get => _label; set { if (Set(ref _label, value)) Raise(nameof(Title)); } }
     public string Detail { get => _detail; set => Set(ref _detail, value); }
+
+    /// <summary>How far it is, or -1 for a job that can't tell.</summary>
+    public int Percent
+    {
+        get => _percent;
+        set
+        {
+            if (!Set(ref _percent, value)) return;
+            Raise(nameof(PercentValue));
+            Raise(nameof(NoPercent));
+            Raise(nameof(Title));
+        }
+    }
+    public double PercentValue => Math.Max(0, Percent);
+    public bool NoPercent => Percent < 0;
+
+    /// <summary>The pointer is on it: it stays until it can be read.</summary>
+    public bool Held { get; set; }
 
     public string State
     {
@@ -35,7 +54,7 @@ public sealed class JobItem : Observable
     };
     /// <summary>An error notice rather than a job: its label is already the title.</summary>
     public bool IsNotice { get; init; }
-    public string Title => IsNotice ? Label : State switch { "done" => $"{Label}: done", "error" => $"{Label}: failed", _ => Label };
+    public string Title => IsNotice ? Label : State switch { "done" => $"{Label}: done", "error" => $"{Label}: failed", _ => Percent < 0 ? Label : $"{Label}: {Percent}%" };
 }
 
 /// <summary>Polls the engine's background jobs and lists them for the activity panel.</summary>
@@ -43,9 +62,36 @@ public sealed class Jobs(Api api)
 {
     public ObservableCollection<JobItem> Items { get; } = [];
 
-    /// <summary>Wait for a job; reports each new log line; returns its result or throws.
+    /// <summary>A message came, went or finished.</summary>
+    public event Action? Changed;
+
+    /// <summary>Show a message for a few seconds. The same one again takes the old one's place.</summary>
+    public void Notice(string title, string message, bool error)
+    {
+        foreach (var old in Items.Where(i => i.IsNotice && i.Label == title && i.Detail == message).ToList()) Items.Remove(old);
+        var item = new JobItem { Label = title, Detail = message, State = error ? "error" : "done", IsNotice = true };
+        Items.Insert(0, item);
+        Leave(item);
+    }
+
+    /// <summary>Take away every message but the jobs still running.</summary>
+    public void Clear()
+    {
+        foreach (var item in Items.Where(i => !i.IsRunning).ToList()) Items.Remove(item);
+        Changed?.Invoke();
+    }
+
+    public void Remove(JobItem item)
+    {
+        Items.Remove(item);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Wait for a job; reports each new log line and how far it is (0 to 100, when it can
+    /// tell); returns its result or throws.
     /// A quiet job stays out of the activity panel.</summary>
-    public async Task<JsonNode> RunAsync(string jobId, Action<string>? onLog = null, bool quiet = false)
+    public async Task<JsonNode> RunAsync(string jobId, Action<string>? onLog = null, bool quiet = false,
+                                         Action<int>? onPercent = null)
     {
         var item = new JobItem { Label = "Working…" };
         if (!quiet) Items.Insert(0, item);
@@ -58,6 +104,7 @@ public sealed class Jobs(Api api)
             {
                 item.State = "error";
                 item.Detail = e.Message;
+                if (!quiet) Leave(item);
                 throw new JobFailedException(e.Message);
             }
             item.Label = j.Str("label", item.Label);
@@ -65,11 +112,16 @@ public sealed class Jobs(Api api)
             for (; seen < log.Count; seen++) onLog?.Invoke(log[seen]);
             item.Detail = string.Join("\n", log.TakeLast(3).Select(l => l.Trim()).Where(l => l.Length > 0));
             var state = j.Str("state", "running");
+            if (j["percent"] != null)
+            {
+                item.Percent = (int)j.Long("percent");
+                onPercent?.Invoke(item.Percent);
+            }
             if (state == "done")
             {
                 item.State = "done";
                 item.Detail = "";
-                _ = RemoveLater(item);
+                if (!quiet) Leave(item);
                 return j["result"] ?? new JsonObject();
             }
             if (state == "error")
@@ -77,15 +129,20 @@ public sealed class Jobs(Api api)
                 var err = j.Str("error", "failed");
                 item.State = "error";
                 item.Detail = err;
+                if (!quiet) Leave(item);
                 throw new JobFailedException(err);
             }
             await Task.Delay(700);
         }
     }
 
-    async Task RemoveLater(JobItem item)
+    /// <summary>A finished message goes by itself: errors after 10 seconds, longer ones after up
+    /// to 20, and not while the pointer is on them.</summary>
+    async void Leave(JobItem item)
     {
-        await Task.Delay(5000);
-        Items.Remove(item);
+        Changed?.Invoke();
+        await Task.Delay(item.State == "error" ? Math.Clamp(6000 + 50 * item.Detail.Length, 10_000, 20_000) : 5000);
+        while (item.Held && Items.Contains(item)) await Task.Delay(1000);
+        Remove(item);
     }
 }

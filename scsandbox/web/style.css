@@ -60,6 +60,8 @@ fieldset.print input[type=number] { width: 80px; }
 #p-result a, .result a { color: var(--accent); }
 #jobs { position: fixed; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
 .job { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); font-size: 13px; }
+#jobs-clear { align-self: flex-end; order: -1; }
+#jobs-clear[hidden] { display: none; }
 .job.done { border-color: var(--ok); }
 .job.error { border-color: var(--err); }
 .job pre { margin: 4px 0 0; white-space: pre-wrap; max-height: 8em; overflow: auto; color: var(--muted); font-size: 12px; }

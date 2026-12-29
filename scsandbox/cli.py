@@ -166,7 +166,8 @@ def cmd_print(a, s):
         print(f"-- {info['size_mm']} mm at {info['scale']}, minimum {info['min_feature_mm']} mm")
         return
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem).strip("_")
-    out = Path(a.out) if a.out else config.home() / "exports" / f"{safe}_{printprep.file_tag(opts)}_{printprep.body_tag(opts)}"
+    out = Path(a.out) if a.out else exporters.unused(
+        config.home() / "exports" / f"{safe}_{printprep.file_tag(opts)}_{printprep.body_tag(opts)}", "", "." + opts.format.lower())
     rep = printprep.prepare(glb, out, opts)
     printlog.add(stem, key, opts, rep)
     print(json.dumps(rep, indent=2))
