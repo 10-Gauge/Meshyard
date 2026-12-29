@@ -351,7 +351,7 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False, uneven=False, guns=False):
+def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
     carries a small thruster, and an engine in the tail that reaches across the middle."""
     s = trimesh.Scene()
@@ -371,6 +371,11 @@ def make_pod_ship(path, sunk=False, uneven=False, guns=False):
                                 (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
                                 (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
             s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
+    if panel:                   # one this thick on the inner side of each engine, beside its arm
+        for x, side in ((1, "left"), (-1, "right")):
+            plate = trimesh.creation.box([panel + 0.2, 1.2, 1.4])
+            plate.apply_translation([(3.6 - panel / 2) * x, 0, -7.1])
+            s.add_geometry(_colored(plate, (30, 160, 30), "green"), node_name=f"panel_{side}", parent_node_name=f"pod_{side}")
     if guns:                    # one on top of each engine
         for x, side in ((1, "left"), (-1, "right")):
             s.graph.update(frame_to=f"hardpoint_weapon_{side}", frame_from=f"pod_{side}")
@@ -412,6 +417,22 @@ def test_an_engine_gets_two_pins_and_slides_out(tmp_path):
         a, b = j.pins
         assert np.linalg.norm(a.at - b.at) >= 4 * a.r and abs((a.at - b.at) @ j.axis) < 1e-6
         assert all(_overlap(piece.mesh, pieces[-1].mesh, j.axis, up=u) < 0.1 for u in (0.02, 1, 4))
+
+
+def test_a_panel_on_an_engine_stays_on_it(tmp_path):
+    """It sticks out past the flat cut, toward the hull but nowhere near it."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", panel=0.2), engines=True, pieces="one")
+    pieces = _cut(plan, g, parts)
+    assert len(plan.joints) == 2 and all(p.mesh.is_watertight and len(p.mesh.split()) == 1 for p in pieces)
+    for j, piece in zip(plan.joints, pieces):
+        panel = next(m for n, m in parts if n.startswith("panel") and n.endswith(j.item["label"].split()[-1]))
+        c = panel.bounds.mean(axis=0)
+        flat = c - j.axis * (c @ j.axis)
+        v = piece.mesh.vertices
+        out = v[(v @ j.axis < j.offset - 0.8) & (np.linalg.norm(v - np.outer(v @ j.axis, j.axis) - flat, axis=1) < 5)]
+        assert len(out) and abs((out @ j.axis).min() - (panel.vertices @ j.axis).min()) < g.pitch
+        assert abs(j.axis @ j.down + 1) > 0.1           # its cut face isn't flat, so it prints on another side
+        assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.1
 
 
 def test_both_engines_are_cut_off_alike(tmp_path):

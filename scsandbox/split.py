@@ -533,6 +533,7 @@ class Joint:
     cost: float = 0.0           # how far the cut is from a clean neck
     host: "Joint | None" = None  # the engine it sits on, when that comes off as well
     second: Pin | None = None   # keeps a large engine from turning on the first
+    raised: np.ndarray | None = None    # panels of an engine that stick out past the plane, beside its seat
 
     @property
     def pins(self) -> list[Pin]:
@@ -803,8 +804,11 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     fine = max(1, int(math.ceil((float(np.prod(b - a)) / 16e6) ** (1 / 3))))
     if fine != q:
         near = _look_around(g, mine, parts, box, fine)
-    mask, gap, left = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin, wall)]
-    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second=second), ""
+    mask, gap, left, raised = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin, wall, item["kind"] == "engine")]
+    if raised.any() and axis @ down < -0.7:             # its cut face isn't its flat side then
+        down = _best_side(mask | raised, np.eye(3), flat=False)
+    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second=second,
+                 raised=raised if raised.any() else None), ""
 
 
 def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = (),
@@ -950,8 +954,10 @@ def _as_fine(v: np.ndarray, q: int, solid: np.ndarray) -> np.ndarray:
     return v & solid
 
 
-def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(the item's cells above the cut, the filler around it that goes, what stays of the item)."""
+def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float, panels: bool = False) -> tuple[np.ndarray, ...]:
+    """(the item's cells above the cut, the filler around it that goes, what stays of the item,
+    and with panels what sticks out past the cut but hangs on nothing but the item). Under a
+    turret that last bit is out of sight and goes; on an engine it's a panel in plain view."""
     from scipy import ndimage
     p = near.step
     h = near.heights(axis)
@@ -993,7 +999,7 @@ def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float) -> tuple[
     firm = hull & ndimage.binary_dilation(body, structure=np.ones((3, 3, 3)))
     item = _free_to_leave(whole, solid, firm, axis, travel(pin), core, p)
     # nor does the lowest millimeter of an underside just under the cut stay, as a loose sheet
-    air = near.outside | gap
+    air, filler = near.outside | gap, gap.copy()
     under = solid & ~above & near.mine & ~near.alone & ~core
     sheet = under & _passes(air, axis, SHEET_MM / p) & _passes(item, -axis, SHEET_MM / p)
     lab, n = ndimage.label(sheet)
@@ -1002,7 +1008,21 @@ def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float) -> tuple[
         air, body = [ndimage.sum(_touching(v), lab, ids) for v in (air, solid & ~above & ~sheet)]
         loose = (body == 0) | (air > body) & (np.bincount(lab.ravel())[1:] * p ** 3 > 2.0)
         gap |= np.isin(lab, ids[loose])
-    return item, gap, solid & above & near.mine & ~item & ~near.alone
+    raised = np.zeros_like(sheet)
+    if panels:
+        # the layer right under the cut can be the edge of the cut face, all the way to the seat
+        below = near.solid & ~filler & ~above
+        lab, n = ndimage.label(below & (h < offset - 1.2 * p))
+        ids = np.arange(1, n + 1)
+        if n:
+            its = ndimage.mean(near.mine & ~near.alone, lab, ids) > 0.9
+            on_seat = ndimage.sum(core, lab, ids)
+            for k in ids[its & (on_seat == 0) & (np.bincount(lab.ravel())[1:] * p ** 3 > 2.0)]:
+                bit = _passes(lab == k, axis, 2.0) & below & near.mine
+                if (ndimage.binary_dilation(bit) & item).any() and not (_passes(bit, axis, travel(pin) / p) & solid & ~item & ~bit).any():      # it can come along
+                    raised |= bit
+        gap |= raised
+    return item, gap, solid & above & near.mine & ~item & ~near.alone, raised
 
 
 def travel(pin: Pin) -> float:
@@ -1142,6 +1162,9 @@ def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float,
             depth = ndimage.minimum_filter(run, footprint=U ** 2 + W ** 2 <= reach ** 2, mode="constant", cval=0)[ok] * step - 0.8
             if depth.max() > 0:
                 good = depth >= min(float(depth.max()), max(least, r) + R)
+                if peg:                     # but not half outside the neck
+                    good &= room[ok] >= r
+            if depth.max() > 0 and good.any():
                 spots.append(tuple(ij[good][np.argmax(score[good])]))
         for i, j in dict.fromkeys(spots):
             def deep(v, reach, d=None):     # how far a side is whole this far around the pin, and under the ridge
@@ -1191,10 +1214,11 @@ def _run(b: np.ndarray) -> int:
     return int(len(b) if b.all() else np.argmin(b))
 
 
-def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False) -> np.ndarray:
+def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = True) -> np.ndarray:
     """Which side of an item faces the plate: the one that leaves the least air to hold up
     under it and a fair footprint, without standing a long barrel on end (it would snap
-    between layers). lying: not on either end, where its peg would be in the way or snap."""
+    between layers). lying: not on either end, where its peg would be in the way or snap.
+    flat: the low end of F's last axis is a cut face."""
     idx = np.argwhere(t)
     t = t[tuple(slice(a, b + 1) for a, b in zip(idx.min(axis=0), idx.max(axis=0)))]
     ext = np.array(t.shape, float)
@@ -1209,7 +1233,7 @@ def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False) -> np.ndarray:
             foot = float(a[:, :, :2].any(axis=2).sum()) / max(1.0, float(a.any(axis=2).sum()))
             tall = ext[ax] / max(1.0, float(np.max(np.delete(ext, ax))))
             cost = air - 1.2 * foot + (2.5 * (tall - 0.8) if tall > 0.8 else 0)
-            if ax == 2 and sign == 1:
+            if flat and ax == 2 and sign == 1:
                 cost -= 0.35            # the cut face itself is flat
             if best is None or cost < best[0]:
                 best = (cost, -sign * F[:, ax])
@@ -1866,6 +1890,10 @@ def _tidy_scraps(plan: Plan, g) -> None:
                 here = tuple(slice(a.start - b.start, a.stop - b.start) for a, b in zip(j.box, box))
                 mask, gap, left = np.zeros((3, *[s.stop - s.start for s in box]), bool)
                 mask[here], gap[here], left[here] = j.mask, j.gap, j.left
+                if j.raised is not None:
+                    raised = np.zeros(mask.shape, bool)
+                    raised[here] = j.raised
+                    j.raised = raised
                 x = at[out] + [a.start - b.start for a, b in zip(wide, box)]
                 mask[x[:, 0], x[:, 1], x[:, 2]] = True
                 j.box, j.mask, j.gap, j.left = box, mask, gap & ~mask, left & ~mask
@@ -2133,6 +2161,8 @@ PAST = 4        # how many cells a shape goes on past its flat cut
 
 def shapes(plan: Plan, g) -> list[Shape]:
     """The hull and the plan's items, each on a grid of its own (the hull on all of g)."""
+    from scipy import ndimage
+
     from .printprep import JOIN_GAP_MM, JOIN_GAP_SHARE, connect_pieces
     joints = plan.joints + plan.dropped
     if not joints:
@@ -2193,6 +2223,12 @@ def shapes(plan: Plan, g) -> list[Shape]:
         over[id(body)].append(up[((up >= 0) & (up < np.array(body.v.shape))).all(axis=1)])
         home[id(j)], over[id(part)] = (part, first - pad), []
         out.append(Shape(part, j, cells, past=np.argwhere(_passes(layer, -j.axis, PAST + 0.5) & ~cells)))
+        if j.raised is not None:        # true to its surface there, so nothing more goes on over it
+            raised = np.pad(j.raised, pad)
+            part.v |= raised
+            near = _passes(ndimage.binary_dilation(raised, iterations=2), -j.axis, PAST + 0.5)
+            c = out[-1].past
+            out[-1].past = c[~near[tuple(c.T)]]
         out[0].off.append(out[-1])
     hull.add_local = rods + posts
     for shape in out:
@@ -2330,6 +2366,17 @@ def _place(j: Joint, inside: np.ndarray, corner: np.ndarray, p: float, mesh: tri
     return _inside_of(np.maximum(f - JOINT_GAP, plane), corner, p)
 
 
+def _raised(shape: Shape):
+    """The room around the panels an engine keeps past its cut, as a solid."""
+    from scipy import ndimage
+    j, g = shape.joint, shape.grid
+    p, pad = g.pitch, (np.array(shape.cells.shape) - j.raised.shape) // 2
+    f = (ndimage.distance_transform_edt(~np.pad(j.raised, [(n, n) for n in pad])) - 1.6) * p
+    x, y, z = [g.origin[i] + (np.arange(f.shape[i]) + 0.5) * p for i in range(3)]
+    over = j.axis[0] * x[:, None, None] + j.axis[1] * y[None, :, None] + j.axis[2] * z[None, None, :] - j.offset
+    return _inside_of(np.maximum(f, over - 0.5 * p), g.origin, p)
+
+
 def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], paints: list | None = None) -> list[Piece]:
     """Cut the finished (painted) shapes along the plan. Pieces stay where they are in the
     model; Piece.turn says how each one prints."""
@@ -2347,7 +2394,10 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
         j, g = shape.joint, shape.grid
         clear = _kept_clear(shape, at[id(j.host)] if j.host is not None else meshes[0])
         model, mid = model_solid(mesh)
-        part = model.trim_by_plane(j.axis.tolist(), float(j.offset)) - _inside_of(clear.copy(), g.origin, g.pitch)
+        part = model.trim_by_plane(j.axis.tolist(), float(j.offset))
+        if j.raised is not None:
+            part = part + (model ^ _raised(shape))
+        part = part - _inside_of(clear.copy(), g.origin, g.pitch)
         parts = sorted(part.decompose(), key=lambda s: -s.volume())
         parts = [s for s in parts if s.volume() > 0.03 * parts[0].volume()] if parts else []
         if not parts:
