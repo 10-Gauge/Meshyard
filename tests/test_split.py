@@ -351,7 +351,7 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False):
+def make_pod_ship(path, sunk=False, uneven=False):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
     carries a small thruster, and an engine in the tail that reaches across the middle."""
     s = trimesh.Scene()
@@ -371,6 +371,10 @@ def make_pod_ship(path, sunk=False):
                                 (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
                                 (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
             s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
+    if uneven:                  # more hull around the foot of one arm
+        block = trimesh.creation.box([0.7, 1.2, 2.4])
+        block.apply_translation([2.2, 0, -5])
+        s.add_geometry(_colored(block, (200, 30, 30), "red"), node_name="block", parent_node_name="body")
     tail = trimesh.creation.box([3.5, 2, 4])
     tail.apply_translation([0, 0, -10])
     s.add_geometry(_colored(tail, (30, 160, 30), "green"), node_name="hardpoint_engine_middle", parent_node_name="body")
@@ -397,8 +401,15 @@ def test_an_engine_gets_two_pins_and_slides_out(tmp_path):
     assert len(plan.joints) == 2 and len(plan.pins) == 4 and np.allclose(plan.joints[0].axis, -plan.joints[1].axis)
     for j, piece in zip(plan.joints, pieces):
         a, b = j.pins
-        assert np.linalg.norm(a.at - b.at) > 5 * a.r - 0.1 and abs((a.at - b.at) @ j.axis) < 1e-6
+        assert np.linalg.norm(a.at - b.at) >= 4 * a.r and abs((a.at - b.at) @ j.axis) < 1e-6
         assert all(_overlap(piece.mesh, pieces[-1].mesh, j.axis, up=u) < 0.1 for u in (0.02, 1, 4))
+
+
+def test_both_engines_are_cut_off_alike(tmp_path):
+    _, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", uneven=True), engines=True, pieces="one")
+    a, b = plan.joints
+    assert abs(a.offset - b.offset) <= 2 * g.pitch and a.pin.r == b.pin.r and len(a.pins) == len(b.pins)
+    assert {j.item["label"] for j in plan.joints} == {"Engine main left", "Engine main right"}
 
 
 def test_an_engine_sunk_into_the_hull_or_too_big_for_the_plate_stays(tmp_path):
