@@ -599,9 +599,7 @@ def _drop_crumbs(mesh, cell=0.006):
         gap = np.maximum(0, np.maximum(glo - mhi, mlo - ghi)).max()
         ok[gi] = gi == main or gap < 0.05
     keep = ok[fg]
-    if keep.all():
-        return mesh
-    m = mesh.copy()
+    m = mesh.copy()     # its points that no surface uses go too: they kept a slung rifle off the back
     m.update_faces(keep)
     m.remove_unreferenced_vertices()
     return m

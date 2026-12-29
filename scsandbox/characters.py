@@ -909,7 +909,7 @@ def _plain_paint(m, srgb) -> None:
         baseColorFactor=[*lin, 1.0], metallicFactor=0.0, roughnessFactor=0.7))
 
 
-POSE_VERSION = 25  # bump when pose definitions change, so cached figures are rebuilt
+POSE_VERSION = 26  # bump when pose definitions change, so cached figures are rebuilt
 
 
 def figure_path(install: Install, name: str) -> Path:

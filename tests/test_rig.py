@@ -24,6 +24,13 @@ def test_drop_crumbs_keeps_the_gun_and_drops_a_loose_chip():
     assert m.bounds[0][1] < -0.12                    # grip still there
 
 
+def test_a_guns_unused_points_are_dropped():
+    """They lay 30 cm behind the P4-AR, and kept it that far off the back it hangs on."""
+    gun = trimesh.creation.box([0.6, 0.08, 0.03])
+    m = trimesh.Trimesh(np.vstack([gun.vertices, [[0, 0, 0.4]]]), gun.faces, process=False)
+    assert len(rig._drop_crumbs(m).vertices) == 8
+
+
 class _Rig:
     """Two-bone arm with a hand and one finger, rest pose along +X."""
     def __init__(self):

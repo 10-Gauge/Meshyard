@@ -2628,7 +2628,7 @@ class StandSpec:
     middle: tuple | None = None   # what the base is centered on (None: the posts)
     feet: bool = False            # a figure's: it stands on the base itself, without a post
     pins: int = 0                 # and has this many pins up into its feet (the posts, then)
-    under: np.ndarray | None = field(default=None, repr=False)     # the grid's columns that end on the base
+    sole_gap: float = 0.0         # gaps under its feet up to this high are filled (fill_soles)
 
 
 def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
@@ -2860,8 +2860,6 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
     floor = low[any_z].min()
     on_it = any_z & (low <= floor + SOLE_FILL * height / g.pitch)
-    # and what they close off: the hollow in the middle of a sole
-    on_it |= ndimage.binary_fill_holes(on_it) & any_z & (low <= floor + 3 * SOLE_FILL * height / g.pitch)
     under = any_z & (low <= floor + max(1.5, 0.05 * height) / g.pitch)    # with a raised heel or toe
     post_r = float(np.clip(opts.size_mm * 0.03, 3.0, 8.0))
     base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
@@ -2886,7 +2884,7 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     elif opts.stand_base_w_mm <= 0:
         reach = np.linalg.norm(feet - spec.middle, axis=1).max() + FEET_MARGIN_MM
         spec.base_r = max(spec.base_r, min(reach, min(room) / 2))
-    spec.under = on_it
+    spec.sole_gap = SOLE_FILL * height
     if opts.stand == "peg":
         _pins_in_the_feet(spec, g, low, on_it, opts, at)
         log(f"  the figure stands on its base, with {spec.pins} pin(s) up into the feet" if spec.pins else
@@ -2895,30 +2893,55 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     return spec
 
 
-def fill_soles(g: Grid, s: StandSpec) -> None:
-    """Fill the thin gaps between a figure's soles and the base when g is meshed. A foot that
-    was a hair above the ground hovered over the base, and an arched sole left an air pocket."""
-    from scipy import ndimage
-    p = g.pitch
-    ii, jj = np.nonzero(s.under)
-    if not len(ii):
-        return
-    (i0, j0), (i1, j1) = np.maximum([ii.min() - 3, jj.min() - 3], 0), (ii.max() + 4, jj.max() + 4)
-    on = s.under[i0:i1, j0:j1]
-    low = np.argmax(g.v[i0:i1, j0:j1], axis=2)
-    # how far outside of the soles' outline, and how high the filling goes: a bit into the foot
-    side = (ndimage.distance_transform_edt(~on) - ndimage.distance_transform_edt(on)) * p
-    side += np.where(on, 0.5, -0.5) * p
-    nearest = ndimage.distance_transform_edt(~on, return_distances=False, return_indices=True)
-    top = (g.origin[2] + (low + 1.5) * p)[tuple(nearest)]
-    a = g.origin[:2] + (np.array([i0, j0]) + 0.5) * p
+def fill_soles(mesh: trimesh.Trimesh, s: StandSpec, log=print) -> tuple[trimesh.Trimesh, np.ndarray]:
+    """Fill the thin gaps between a figure's soles and the base. A foot that was a hair above
+    the ground hovered over the base, and an arched sole left an air pocket. The filling
+    slopes in from the edge of the foot, so it doesn't show as a ledge. Returns the mesh, and
+    which face of the old one each of its faces takes its color from."""
+    from manifold3d import CrossSection, Manifold, OpType
+    same = np.arange(len(mesh.faces))
+    floor, step = float(mesh.bounds[0][2]), s.sole_gap / SOLE_STEPS
+    try:
+        model = _as_solid(mesh)
+        holes = [(x, y) for x, y, _, _ in all_posts(s)] if s.pins else []
+        r = s.peg_r + s.clearance
 
-    def shape(X, Y, z):
-        at = [(X - a[0]) / p, (Y - a[1]) / p]
-        d, t = (ndimage.map_coordinates(q, at, order=1, mode="nearest") for q in (side, top))
-        return np.maximum(np.maximum(d, z - t), s.top_z - g.skin - z)
-    lo = np.array([*(a - p), g.origin[2] - 3 * p])
-    g.add_local.append((lo, np.array([*(a + (np.array(on.shape) + 1) * p), float(top.max()) + 2 * p]), shape))
+        def disks(radius):
+            return CrossSection.batch_boolean([CrossSection.circle(radius, quality=_circle_segments(r)).translate(h)
+                                               for h in holes], OpType.Add)
+        slabs = []
+        for k in range(1, SOLE_STEPS + 1):
+            foot = model.slice(floor + k * step)
+            if holes:       # the pins' holes are cut out again below: they don't get wider
+                foot += disks(r + 0.05) ^ _grown(foot, r)
+            for j in range(k):
+                area = foot.offset(-(k - j) * step)
+                if not area.is_empty():
+                    slabs.append(Manifold.extrude(area, step + 0.4 * step).translate((0, 0, floor + j * step)))
+        if not slabs:
+            return mesh, same
+        filling = Manifold.batch_boolean(slabs, OpType.Add)
+        if holes:
+            filling -= Manifold.extrude(disks(r), 3 * s.sole_gap).translate((0, 0, floor - s.sole_gap))
+        filling = filling.as_original()
+        out, shape_id, face = _solid_mesh(model + filling)
+        if not out.is_watertight:
+            raise ValueError("not closed")
+    except Exception as e:  # noqa: BLE001  the print is fine without it, with a gap under a foot
+        log(f"  couldn't fill the gaps under the soles ({e})")
+        return mesh, same
+    new = shape_id == filling.original_id()
+    source = np.where(new, 0, face)
+    if new.any():
+        from scipy.spatial import cKDTree
+        soles = np.nonzero(mesh.triangles_center[:, 2] < floor + 3 * s.sole_gap)[0]
+        source[new] = soles[cKDTree(mesh.triangles_center[soles]).query(out.triangles_center[new])[1]]
+    return out, source
+
+
+def _grown(area, by: float):
+    """An outline with holes up to that radius closed."""
+    return area.offset(by + 0.1).offset(-by - 0.1)
 
 
 def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray, opts: PrintOptions, at=None) -> None:
@@ -2935,7 +2958,10 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
     layers = int(math.ceil((s.peg_depth + s.peg_r + around) / p)) + 2
     v = g.v[i0:i1, j0:j1, floor:floor + layers].copy()
     on = on_it[i0:i1, j0:j1]
-    v |= on[:, :, None] & (np.arange(v.shape[2]) < low[i0:i1, j0:j1, None] - floor)     # as fill_soles() does
+    # what fill_soles() adds: it slopes in from the edge of the foot
+    inside, gap = ndimage.distance_transform_edt(on), low[i0:i1, j0:j1] - floor
+    k = np.arange(v.shape[2])
+    v |= (on[:, :, None] & (k < gap[:, :, None])) & (inside[:, :, None] > gap[:, :, None] - k)
     # how far every cell is from the outside; the ground isn't outside
     v = np.pad(v, ((1, 1), (1, 1), (0, 1)))
     free = ndimage.distance_transform_edt(np.concatenate([np.repeat(v[:, :, :1], pad, axis=2), v], axis=2))[1:-1, 1:-1, pad:-1] * p - p / 2
@@ -2943,10 +2969,15 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
     spots = g.origin[:2] + (np.argwhere(on) + [i0, j0] + 0.5) * p
     free = free[on]                                      # spot x layer
     up = (np.arange(free.shape[1]) + 0.5) * p
-    if at:
-        near = np.min([np.hypot(*(spots - a).T) for a in np.asarray(at, float)], axis=0) <= max(SPOT_PLAY_MM, p)
-        if near.any():
-            free, spots = free[near], spots[near]
+    free[:, up < s.sole_gap] += wall / 2        # in the filling the hole only has to be out of sight
+    foot = ndimage.label(on, np.ones((3, 3)))[0][on]
+    if at:      # one pin at each spot the viewer shows
+        away = np.array([np.hypot(*(spots - a).T) for a in np.asarray(at, float)])
+        near = away.min(axis=0) <= max(SPOT_PLAY_MM, p)
+        if len(np.unique(away.argmin(axis=0)[near])) == len(at):
+            free, spots, foot = free[near], spots[near], away.argmin(axis=0)[near]
+        else:
+            at = None
 
     def widest(depth: float) -> np.ndarray:
         """The thickest pin of that length at each spot. The cone over its hole gets narrower."""
@@ -2954,9 +2985,6 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
         most = np.where(up <= depth + s.peg_r, free + over, np.inf).min(axis=1)
         return np.minimum(most, s.peg_r)
 
-    foot = ndimage.label(on, np.ones((3, 3)))[0][on]
-    if at and near.any():
-        foot = foot[near]
     best = None
     for depth in np.arange(s.peg_depth, LEAST_PEG_MM - 1e-6, -0.5):
         r = widest(depth)
@@ -2969,7 +2997,9 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
             far = np.hypot(*(spots[fits] - spots[first]).T)
             rest = fits[foot[fits] != foot[first]]              # the other foot
             both = len(rest) > 0
-            if not both:
+            if at and len(at) > 1 and not both:
+                continue
+            if not both and not at:
                 rest = fits[far >= max(4 * want, 0.5 * far.max())]
             second = [rest[np.argmax(free[rest].min(axis=1, initial=np.inf, where=up <= depth))]] if len(rest) else []
             # two are worth more than a bit of thickness or length
@@ -2977,6 +3007,8 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
             if best is None or score > best[0]:
                 best = score, want, depth, [first, *second]
     if best is None:
+        if at:
+            _pins_in_the_feet(s, g, low, on_it, opts)
         return
     _, s.peg_r, s.peg_depth, found = best
     s.peg_r, s.peg_depth, s.pins = float(s.peg_r), float(s.peg_depth), len(found)
@@ -3029,6 +3061,7 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
 FEET_MARGIN_MM = 3.0      # of the base around a figure's feet
 SOLE_FILL = 0.007         # of a figure's height: the gap under an arch, a heel or a toe that the
                           # print fills, so all of the foot is on the base
+SOLE_STEPS = 4            # the filling slopes in by 45 degrees, in this many steps
 SOLES_IN_MM = 0.3         # how deep they go into a base that prints as one with them
 LEAST_PIN_R_MM = 0.8      # the thinnest pin into a foot
 LEAST_PIN_WALL_MM = 0.6   # left around its hole
@@ -3366,18 +3399,26 @@ def make_stand_mesh(s: StandSpec, height: float, peg: bool) -> trimesh.Trimesh:
     return mesh
 
 
+def _as_solid(mesh: trimesh.Trimesh):
+    """A closed mesh as an exact solid that knows which face is which."""
+    from manifold3d import Manifold, Mesh64
+    solid = Manifold(Mesh64(np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces).astype(np.uint64),
+                            face_id=np.arange(len(mesh.faces), dtype=np.uint64)))
+    if solid.is_empty():
+        raise ValueError(str(solid.status()))
+    return solid
+
+
 def join_stand(mesh: trimesh.Trimesh, s: StandSpec, height: float, log=print) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
     """An attached stand: the finished model and the exact stand as one solid. Returns the
     mesh, each face's stand part (-1 on the model) and the model face it came from (-1 on
     the stand), so paint can be carried over."""
-    from manifold3d import Manifold, Mesh64
     # the post reaches into the model by most of the socket depth so the joint is solid
     solid, part_of = _stand_solid(s, height + s.peg_depth * 0.6, peg=False)
     solid = solid.translate((0, 0, s.top_z - height - s.base_t))
     n = len(mesh.faces)
     try:
-        model = Manifold(Mesh64(np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces).astype(np.uint64),
-                                face_id=np.arange(n, dtype=np.uint64)))
+        model = _as_solid(mesh)
         out, shape_id, face = _solid_mesh(model + solid)
         part = np.array([part_of.get(i, -1) for i in shape_id.tolist()], np.int8)
         return out, part, np.where(part < 0, face, -1)
@@ -3749,8 +3790,6 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
                     keep = socket if keep is None else keep | socket
                 hollow(shape.grid, opts.hollow_mm + closer, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
-        if spec and spec.feet:
-            fill_soles(g, spec)
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
         meshes = []
@@ -3781,6 +3820,10 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
         meshes, labels = finish_shapes(meshes, labels, shapes, parts, sheets, middle, opts, log, partial(along.step, "details"))
         along.step("write")
         mesh = meshes[0]
+        if spec and spec.feet:
+            mesh, source = fill_soles(mesh, spec, log)
+            if labels is not None:
+                labels[0] = np.asarray(labels[0])[source]
         bodies[0] = ("model", mesh)
         if labels is not None:
             painted = (labels, hexes)
