@@ -1021,6 +1021,10 @@ def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float, panels: b
                 bit = _passes(lab == k, axis, 2.0) & below & near.mine
                 if (ndimage.binary_dilation(bit) & item).any() and not (_passes(bit, axis, travel(pin) / p) & solid & ~item & ~bit).any():      # it can come along
                     raised |= bit
+        if raised.any():        # and the rim of a sloping one, in the layer right under the cut
+            lab, _ = ndimage.label(raised | below & near.mine & ~near.alone & ~core & (h >= offset - 1.2 * p))
+            seat = lab[ndimage.binary_dilation(core) & (lab > 0)]
+            raised |= np.isin(lab, np.setdiff1d(lab[raised], seat)) & (lab > 0)
         gap |= raised
     return item, gap, solid & above & near.mine & ~item & ~near.alone, raised
 
