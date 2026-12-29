@@ -215,7 +215,7 @@ export function createViewer(el, { onMessage } = {}) {
     peg = new THREE.Group();
     const up = new THREE.Vector3(...(p.down || [0, -1, 0])).negate().normalize();
     const along = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up);
-    for (const t of (p.tops && p.tops.length ? p.tops : [p.top])) {
+    for (const t of (p.tops || [p.top])) {   // none: a figure that stands on the base without pins
       const top = new THREE.Vector3(...t);
       const socket = new THREE.Mesh(new THREE.CylinderGeometry(p.peg_r, p.peg_r, p.depth, 32),
         new THREE.MeshBasicMaterial({ color: 0xff7a1a, transparent: true, opacity: 0.85, depthTest: false }));
@@ -253,7 +253,7 @@ export function createViewer(el, { onMessage } = {}) {
     const mat = new THREE.MeshStandardMaterial({ color: STAND_COLOR, roughness: 0.55, metalness: 0.1 });
     const simple = new THREE.Group();   // stand-in until the real stand mesh arrives
     peg.add(simple);
-    const tops = p.tops && p.tops.length ? p.tops : [p.top];
+    const tops = p.tops || [p.top];
     const bottoms = p.post_bottoms && p.post_bottoms.length ? p.post_bottoms : [p.post_bottom];
     tops.forEach((t, i) => {
       const tp = v(t), bt = v(bottoms[i] || p.post_bottom), postH = tp.distanceTo(bt);

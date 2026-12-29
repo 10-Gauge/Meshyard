@@ -42,7 +42,7 @@ function refreshPeg(delay = 0) {
       trackJob(job, (r) => {
         if (seq !== pegSeq || state.selected !== a) return;
         viewer.setPeg(r.top ? r : null);
-        $("p-pegnote").textContent = r.top ? "Peg shown in orange in the viewer. " + standLine(r) : "";
+        $("p-pegnote").textContent = r.note || (r.top ? "Peg shown in orange in the viewer. " + standLine(r) : "");
       }, () => { if (seq === pegSeq) $("p-pegnote").textContent = ""; });
     } catch (e) { $("p-pegnote").textContent = ""; }
   }, delay);
@@ -425,12 +425,12 @@ function updateMinMm() {
   const mm = (+$("p-nozzle").value || 0) * (+$("p-minn").value || 0);
   $("p-minmm").textContent = `= ${mm.toFixed(2)} mm`;
   const noStand = $("p-stand").value === "none";
-  $("p-standh").disabled = noStand;
-  $("p-standfwd").disabled = noStand;
-  $("p-standside").disabled = noStand;
+  // a figure stands right on the base: no post to set the height or place of, and no leaning
+  const figure = !!(state.selected && state.selected.figure);
+  for (const id of ["p-standh", "p-standfwd", "p-standside", "p-posts"]) $(id).disabled = noStand || figure;
+  for (const id of ["p-tilt", "p-roll"]) $(id).disabled = figure;
   $("p-standshape").disabled = noStand;
   for (const id of ["p-standtext", "p-standtext2", "p-logo"]) $(id).disabled = noStand || $("p-standshape").value !== "rect";
-  $("p-posts").disabled = noStand;
   $("p-basew").disabled = noStand;
   $("p-based").disabled = noStand || $("p-standshape").value !== "rect";
   // the stand's colors go into a painted 3MF only
@@ -749,7 +749,9 @@ $("c-build").onclick = async () => {
 const _select = select;
 select = function (a, li) {
   for (const id of ["b-preview", "b-full", "b-spawn", "b-spawn-anim"]) $(id).hidden = false;
-  return _select(a, li);
+  const r = _select(a, li);
+  updateMinMm();   // the settings a figure doesn't have are back
+  return r;
 };
 
 loadInstalls().catch((e) => showEmpty("Could not reach the toolkit: " + e.message));

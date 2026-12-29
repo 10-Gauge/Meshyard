@@ -133,7 +133,7 @@ Every print export is also written to a log (`print-log.csv` in the same folder)
 
 ### Characters
 
-The character builder puts a figure together from the armor and clothing in the game. Pick a male or female body and a head, then whatever you want them wearing: undersuit, helmet, torso, arms, legs, clothing, hair. Click **Build character** and the print and export panels work on the figure just like they do on a vehicle. For a figure, the size is its height (75 mm is a good place to start) and the stand goes under its feet.
+The character builder puts a figure together from the armor and clothing in the game. Pick a male or female body and a head, then whatever you want them wearing: undersuit, helmet, torso, arms, legs, clothing, hair. Click **Build character** and the print and export panels work on the figure just like they do on a vehicle. For a figure, the size is its height (75 mm is a good place to start) and it stands right on the stand's base, with no post. An attached stand prints as one piece with the figure. A separate one has pins hidden in the feet, or a flat base to glue the figure to when the feet are too small for pins.
 
 **Pose** has five options: standing with arms at the sides, aiming (standing or kneeling), and low ready (standing or kneeling). **Weapon** picks what they're holding, from every hand-held gun in the game, plus all their skins.
 

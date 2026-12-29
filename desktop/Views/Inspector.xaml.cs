@@ -227,6 +227,7 @@ public sealed partial class Inspector : UserControl
         var firstFigure = t.IsFigure && !_lastWasFigure;
         _lastWasFigure = t.IsFigure;
         if (firstFigure && Picked(LogoBox) == "auto") Pick(LogoBox, "");  // a figure has no maker of its own
+        UpdateStand();   // a figure and a ship have different stand settings
         ClearThin();
         ClearItems();
         SizeBox.Header = t.IsFigure ? "Height (mm)" : "Longest side (mm)";
@@ -675,7 +676,7 @@ public sealed partial class Inspector : UserControl
             if (seq != _pegSeq || s.Selected != t) return;
             var shown = r["top"] != null;
             await s.Viewer.Peg(shown ? r : null);
-            PegNote.Text = shown ? "The peg is shown in orange in the viewer. " + StandLine(r) : "";
+            PegNote.Text = r["note"]?.GetValue<string>() ?? (shown ? "The peg is shown in orange in the viewer. " + StandLine(r) : "");
         }
         catch (Exception ex)
         {
@@ -687,12 +688,13 @@ public sealed partial class Inspector : UserControl
     void UpdateStand()
     {
         var none = Picked(StandBox) == "none";
+        // a figure stands right on the base: no post to set the height or place of, and no leaning
+        var figure = _state?.Selected?.IsFigure == true;
         ShapeBox.IsEnabled = !none;
-        StandHBox.IsEnabled = !none;
-        PegFwdBox.IsEnabled = !none;
-        PegSideBox.IsEnabled = !none;
+        StandHBox.IsEnabled = PegFwdBox.IsEnabled = PegSideBox.IsEnabled = PostsBox.IsEnabled = !none && !figure;
+        TiltBox.IsEnabled = RollBox.IsEnabled = !figure;
         PlateText.IsEnabled = PlateText2.IsEnabled = LogoBox.IsEnabled = ScaleSwitch.IsEnabled = !none && Picked(ShapeBox) == "rect";
-        PostsBox.IsEnabled = BaseWBox.IsEnabled = RefreshStandButton.IsEnabled = !none;
+        BaseWBox.IsEnabled = RefreshStandButton.IsEnabled = !none;
         BaseDBox.IsEnabled = !none && Picked(ShapeBox) == "rect";
         // the stand's colors go into a painted 3MF only
         var painted = Picked(FormatBox) == "3mf" && Picked(ColorsBox) is var c && c != "" && c != "0";

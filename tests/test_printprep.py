@@ -2031,8 +2031,8 @@ def test_filament_colors_do_not_hang_on_one_lucky_start():
 
 
 def test_a_figures_base_is_under_both_feet(tmp_path):
-    """The post goes up into one leg, and the base used to be centered there: the other foot
-    of a wide stance hung in the air beside it."""
+    """The base was centered on the post in one leg: the other foot of a wide stance hung in
+    the air beside it."""
     import numpy as np
     from dataclasses import replace
     from scsandbox import printprep
@@ -2078,29 +2078,101 @@ def test_the_viewer_shows_a_figure_standing_on_its_base(tmp_path):
         assert stand_mesh.bounds[0][1] < -0.03 and stand_mesh.bounds[1][1] >= r["top"][1] - 0.01
 
 
-def test_a_figures_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch):
-    """At 150 mm the print's finer grid picked a spot between the legs, the viewer one under a foot."""
-    from dataclasses import replace
-    from scsandbox import printprep
-    boxes = [((0.2, 0.9, 0.3), (-0.3, 0.45, 0.0)), ((0.2, 0.9, 0.3), (0.3, 0.45, 0.1)), ((0.8, 0.9, 0.5), (0, 1.3, 0.1))]
+def _figure(tmp_path, *boxes):
     glb = tmp_path / "figure.glb"
     trimesh.Scene({str(i): trimesh.creation.box(size, trimesh.transformations.translation_matrix(at))
                    for i, (size, at) in enumerate(boxes)}).export(glb)
-    planned, plan = [], printprep.plan_stand
+    return glb
 
-    def watched(g, opts, *a, **k):
-        # the finer grid would rather have it elsewhere
-        if (a[1:] or [k.get("at")])[0] is None and g.pitch > 0.6:
-            opts = replace(opts, stand_side_mm=12.0, stand_forward_mm=25.0)
-        spec = plan(g, opts, *a, **k)
-        planned.append((spec.x, spec.y))
-        return spec
-    monkeypatch.setattr(printprep, "plan_stand", watched)
-    opts = replace(printprep.PrintOptions(), figure=True, stand="attached", size_mm=100, voxel_mm=0.8, paint_colors=0)
-    printprep.prepare(glb, tmp_path / "out", opts, log=lambda *_: None)
-    assert len(planned) == 2 and np.allclose(planned[0], planned[1], atol=1.0)
-    printprep.peg_preview(glb, opts, lambda *_: None)
-    assert np.allclose(planned[2], planned[1], atol=1.0)
+
+LEGS = ((0.2, 0.9, 0.3), (-0.3, 0.45, 0.0)), ((0.2, 0.9, 0.3), (0.3, 0.45, 0.1)), ((0.8, 0.9, 0.5), (0, 1.3, 0.1))
+
+
+def _inside(mesh, points) -> np.ndarray:
+    """Which points are in a closed mesh, by how much of the view around each it takes up."""
+    out = []
+    for p in np.asarray(points, float):
+        a, b, c = np.moveaxis(mesh.triangles - p, 1, 0)
+        la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+        over = np.einsum("ij,ij->i", a, np.cross(b, c))
+        under = la * lb * lc + (a * b).sum(1) * lc + (b * c).sum(1) * la + (c * a).sum(1) * lb
+        out.append(abs(np.arctan2(over, under).sum()) > math.pi)
+    return np.array(out)
+
+
+def _bodies(monkeypatch, glb, out, opts):
+    """What an export writes, before it is laid out on the plate, its stand and what it logs."""
+    seen, said, plan, layout = {}, [], printprep.plan_stand, printprep._layout
+    monkeypatch.setattr(printprep, "plan_stand", lambda *a, **k: seen.setdefault("spec", plan(*a, **k)))
+    monkeypatch.setattr(printprep, "_layout", lambda bodies: (seen.update((n, m.copy()) for n, m in bodies), layout(bodies)))
+    printprep.prepare(glb, out, opts, log=said.append)
+    monkeypatch.undo()
+    return seen, said
+
+
+@pytest.mark.parametrize("shape", ["round", "rect"])
+def test_a_figure_stands_on_its_base_without_a_post(tmp_path, monkeypatch, shape):
+    """A thick post went up between the legs to the crotch."""
+    glb = _figure(tmp_path, *LEGS)
+    for stand in ("attached", "peg"):
+        # a ship's leaning and post height don't count
+        opts = printprep.PrintOptions(figure=True, stand=stand, stand_shape=shape, size_mm=100, voxel_mm=0.4, format="stl",
+                                      tilt_deg=15, roll_deg=10, stand_height_mm=30, stand_posts=2)
+        seen, _ = _bodies(monkeypatch, glb, tmp_path / stand, opts)
+        spec, model = seen["spec"], seen["model"]
+        assert model.is_watertight and spec.balance > 0
+        between = [[x, y, z] for x in (-3, 0, 3) for y in (-8, 0, 8) for z in (3.0, 15.0, 40.0)]
+        assert not _inside(model, between).any()
+        low = model.bounds[0][2]
+        if stand == "attached":
+            assert low == pytest.approx(spec.top_z + printprep.SOLES_IN_MM - spec.base_t, abs=1e-3)
+            assert model.body_count == 1
+        else:
+            assert abs(low - spec.top_z) < 0.5 and spec.pins == 2
+            # both feet on the base, and nothing higher than it but the pins inside the feet
+            stand_mesh = seen["stand"]
+            v = stand_mesh.vertices[stand_mesh.vertices[:, 2] > spec.base_t + 1e-3]
+            at = np.array([p[:2] for p in printprep.all_posts(spec)])
+            assert (np.linalg.norm(v[:, None, :2] - at, axis=2).min(axis=1) < spec.peg_r + 1e-3).all()
+            assert at[:, 0].min() < -10 and at[:, 0].max() > 10
+
+
+def test_a_figures_pins_fit_their_holes(tmp_path, monkeypatch):
+    glb = _figure(tmp_path, *LEGS)
+    opts = printprep.PrintOptions(figure=True, stand="peg", size_mm=75, voxel_mm=0.2, format="stl")
+    seen, _ = _bodies(monkeypatch, glb, tmp_path / "out", opts)
+    spec, model, stand = seen["spec"], seen["model"], seen["stand"]
+    assert spec.pins == 2
+    top = stand.vertices[stand.vertices[:, 2] > spec.base_t + 0.3] + [0, 0, spec.top_z - spec.base_t]
+    assert len(top) and not _inside(model, top).any()
+    # and the holes stay inside the feet
+    for x, y, z, _ in printprep.all_posts(spec):
+        ring = [[x + math.cos(a) * r, y + math.sin(a) * r, z + spec.peg_depth / 2] for a in np.linspace(0, 6, 12)
+                for r in (spec.peg_r + spec.clearance + 0.4,)]
+        assert _inside(model, ring).all()
+
+
+def test_feet_too_small_for_pins_are_glued_on(tmp_path, monkeypatch):
+    thin = [((0.03, 0.9, 0.05), (x, 0.45, 0.0)) for x in (-0.2, 0.2)] + [((0.5, 0.9, 0.3), (0, 1.3, 0))]
+    glb = _figure(tmp_path, *thin)
+    opts = printprep.PrintOptions(figure=True, stand="peg", size_mm=75, voxel_mm=0.2, format="stl")
+    seen, said = _bodies(monkeypatch, glb, tmp_path / "out", opts)
+    assert seen["spec"].pins == 0 and any("glue" in line for line in said)
+    assert seen["stand"].bounds[1][2] == pytest.approx(seen["spec"].base_t)
+    r = printprep.peg_preview(glb, opts, lambda *_: None)
+    assert r["tops"] == [] and "glue" in r["note"] and printprep.stand_spots(glb, opts) == []
+
+
+def test_a_figures_pins_are_where_the_viewer_shows_them(tmp_path, monkeypatch):
+    glb = _figure(tmp_path, *LEGS)
+    opts = printprep.PrintOptions(figure=True, stand="peg", size_mm=100, voxel_mm=0.4, format="stl")
+    shown = printprep.peg_preview(glb, opts, lambda *_: None)
+    opts.stand_at = printprep.stand_spots(glb, opts)
+    assert np.allclose(sorted(opts.stand_at), sorted(shown["tops"]), atol=1e-3)
+    seen, _ = _bodies(monkeypatch, glb, tmp_path / "out", opts)
+    mm = 100 / 1.75
+    printed = sorted((x, y) for x, y, _, _ in printprep.all_posts(seen["spec"]))
+    assert np.allclose(printed, sorted((x * mm, -z * mm) for x, _, z in opts.stand_at), atol=1.5)
 
 
 @pytest.mark.parametrize("posts", [1, 2])
@@ -2110,7 +2182,7 @@ def test_a_ships_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch, posts)
     trimesh.Scene(trimesh.creation.box((3, 1.6, 10))).export(glb)
     seen, plan = [], printprep.plan_stand
 
-    def watched(g, opts, log=print, at=None):
+    def watched(g, opts, log=print, at=None, soles=None):
         if at is None and g.pitch < 1:          # the finer grid would rather have it elsewhere
             opts = printprep.replace(opts, stand_forward_mm=20.0, stand_side_mm=6.0)
         seen.append((g.pitch, plan(g, opts, log, at)))

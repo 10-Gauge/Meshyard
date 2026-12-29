@@ -181,7 +181,7 @@ class PrintOptions:
     stand_at: list = field(default_factory=list)   # where the viewer shows the posts (stand_spots); empty: picked here
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
     paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
-    figure: bool = False            # character figure: the stand goes under its feet
+    figure: bool = False            # character figure: stands on the base with its feet, no post
     # printing in pieces (split.py; solid mode)
     pieces: str = "one"             # one | turrets | guns (single guns too) | kit (racks, tools and gear too)
     item_choices: dict = field(default_factory=dict)   # {item id: separate|keep|remove|auto}, over the mode's own pick
@@ -192,6 +192,10 @@ class PrintOptions:
     bed_w_mm: float = 256.0         # build volume
     bed_d_mm: float = 256.0
     bed_h_mm: float = 256.0
+
+    def __post_init__(self):
+        if self.figure:     # stands on its feet: leaning, it would touch the base with the toes only
+            self.tilt_deg = self.roll_deg = 0.0
 
     @classmethod
     def from_settings(cls, s: dict, **override) -> "PrintOptions":
@@ -1628,7 +1632,7 @@ def _shown_stand(parts, opts: PrintOptions) -> tuple[StandSpec, Grid]:
         off = {i["id"] for i in split.items_of(parts).values() if split.choice(i, opts) != "keep"}
         parts = [(n, m) for n, m in parts if (m.metadata.get("item") or [None])[0] not in off] or parts
     g = _preview_grid(parts, opts)
-    return plan_stand(g, opts, log=lambda *_: None), g
+    return plan_stand(g, opts, log=lambda *_: None, soles=_soles(g, parts)), g
 
 
 def stand_spots(glb: Path, opts: PrintOptions) -> list[list[float]]:
@@ -1640,12 +1644,16 @@ def stand_spots(glb: Path, opts: PrintOptions) -> list[list[float]]:
         opts = replace(opts, size_mm=float(np.max(hi - lo)))
     spec, _ = _shown_stand(apply_overrides(parts, opts, lambda *_: None), opts)
     tops = np.array([[x, y, z] for x, y, z, _ in all_posts(spec)])
+    if not len(tops):
+        return []
     return trimesh.transform_points(tops, np.linalg.inv(move)).tolist()
 
 
-def _shown_spots(parts, opts: PrintOptions, move: np.ndarray) -> list[tuple[float, float]]:
+def _shown_spots(parts, opts: PrintOptions, move: np.ndarray) -> list[tuple[float, float]] | None:
     """Where the viewer shows the posts, in the print. Picked anew on the print's own model and
     finer grid they ended up elsewhere: 22 mm away under the MOLE."""
+    if opts.figure and not opts.stand_at:
+        return None         # its pins are out of sight in the feet
     if opts.stand_at:
         return [(x, y) for x, y, _ in trimesh.transform_points(np.array(opts.stand_at, float), move)]
     return [(x, y) for x, y, _, _ in all_posts(_shown_stand(parts, opts)[0])]
@@ -1675,7 +1683,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     parts = apply_overrides(parts, opts, log)
     spec, g = _shown_stand(parts, opts)
     if opts.figure:
-        opts = replace(opts, stand_height_mm=_figure_post(spec, g, opts))
+        opts = replace(opts, stand_height_mm=_figure_height(opts))
     # model = A @ (print - t): solve the linear part from the probe's three edges
     A_print = (moved[1:] - moved[0]).T          # print-space edges
     A_model = (probe[1:] - probe[0]).T          # model-space edges
@@ -1715,6 +1723,8 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
               "depth": round(spec.peg_depth * mm, 4),
               "down": r4(to_model @ np.array([0, 0, -1.0]) / mm),
               "post_bottom": r4(model([spec.x, spec.y, post_bottom_z])), "base": base}
+    if opts.figure:
+        result["note"] = _figure_note(spec, opts)
     # the stand as the export builds it (plate, lettering, logo), for the viewer
     try:
         result["stand_glb"] = str(_stand_preview_glb(Path(glb), spec, opts, base_bottom_z, model))
@@ -2616,10 +2626,15 @@ class StandSpec:
     balance: float | None = None  # mm the model's balance point sits inside the base edge
                                   # (negative: outside, it would tip over)
     middle: tuple | None = None   # what the base is centered on (None: the posts)
+    feet: bool = False            # a figure's: it stands on the base itself, without a post
+    pins: int = 0                 # and has this many pins up into its feet (the posts, then)
 
 
 def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
-    """Every post: (x, y, top_z, mouth_z), the first one is the spec's own."""
+    """Every post: (x, y, top_z, mouth_z), the first one is the spec's own. A figure has pins
+    in their place, or nothing."""
+    if s.feet and not s.pins:
+        return []
     return [(s.x, s.y, s.top_z, s.mouth_z)] + [tuple(p) for p in s.posts]
 
 
@@ -2640,12 +2655,16 @@ def _base_room(opts: PrintOptions) -> tuple[float, float]:
     return opts.bed_w_mm - 2 * split.BED_MARGIN - 1.0, opts.bed_d_mm - 2 * split.BED_MARGIN - 1.0 - tower
 
 
-def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, float]] | None = None) -> StandSpec:
+def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, float]] | None = None,
+               soles: float | None = None) -> StandSpec:
     """Pick where the post meets the model: under the center of mass (moved by the
     stand_forward_mm / stand_side_mm offsets), where the model is thick enough to take the
     peg socket and the underside is broad, not the edge of a thin fin or antenna.
-    at: a spot picked already for each post, which stays there (within SPOT_PLAY_MM)."""
+    at: a spot picked already for each post, which stays there (within SPOT_PLAY_MM).
+    A figure stands on the base with its feet instead (_plan_figure). soles: how low they are."""
     from scipy import ndimage
+    if opts.figure:
+        return _plan_figure(g, opts, log, at, soles)
     size = opts.size_mm
     post_r = float(np.clip(size * 0.03, 3.0, 8.0))
     peg_r = post_r * 0.55 + 0.05
@@ -2676,8 +2695,6 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     rc = rp + max(1, int(round(1.0 / g.pitch)))
     drop = lowf - parallel.disk_filter(np.minimum, lowf, rc, g.shape[2])
     need = int(math.ceil((peg_depth + 1.0) / g.pitch))
-    side_w = 1.0 if opts.figure else 3.0
-    front_w = 0.0 if opts.figure else 1.0
 
     def trouble(i: int, j: int) -> float:
         """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging
@@ -2697,15 +2714,14 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
                 run[i, j] = gap
                 # sideways moves count triple: a fin under the middle pushes the peg in front
                 # of or behind it on the centerline before off to one side, where the fin
-                # hides the post from the stand's front (figures face the front: no
-                # preferred direction)
-                d = math.hypot(i - cx, (j - cy) * side_w) * g.pitch
+                # hides the post from the stand's front
+                d = math.hypot(i - cx, (j - cy) * 3.0) * g.pitch
                 # prefer a broad part of the underside (a shallower socket in the belly beats
                 # a deep one up a fin), then columns that fit the socket, then close to the
                 # target, then low. With nothing broad around, the least bad spot
                 bad = trouble(i, j)
                 score = (1e6 if gap >= need else gap * 100) - (3e6 + 3e4 * bad if bad else 0) \
-                    - d * 10 - low[i, j] * g.pitch + (cy - j) * g.pitch * front_w  # ties: the front side
+                    - d * 10 - low[i, j] * g.pitch + (cy - j) * g.pitch  # ties: the front side
                 if score > best_score:
                     best, best_score = (i, j), score
         if best is None:
@@ -2715,7 +2731,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     def nearest(at: tuple[float, float]) -> tuple[int, int]:
         """The column at a spot, or one right beside it when that takes the socket and the post better."""
         off = np.hypot(*(g.origin[:2] + (cols + 0.5) * g.pitch - at).T)
-        close = cols[off <= max(SPOT_PLAY_MM, off.min())] if not opts.figure else cols[[off.argmin()]]
+        close = cols[off <= max(SPOT_PLAY_MM, off.min())]
         best, best_score = None, -math.inf
         for i, j in close:
             col = g.v[i, j, low[i, j]:]
@@ -2725,7 +2741,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
             score = (1e6 if gap >= need else gap * 100) - (1e3 + 30 * bad if bad else 0) - d * 10
             if score > best_score:
                 best, best_score = (int(i), int(j)), score
-        if run[best] * g.pitch < LEAST_PEG_MM + 1.0 and not opts.figure:
+        if run[best] * g.pitch < LEAST_PEG_MM + 1.0:
             log("  the model is too thin for the stand's pin where the viewer shows it: the post goes elsewhere")
             return pick(*(np.clip(((np.array(at) - g.origin[:2]) / g.pitch).astype(int), 0, np.array(g.shape[:2]) - 1).tolist()), rad)
         return best
@@ -2747,7 +2763,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     room = _base_room(opts)
     if at is not None:
         cells = [nearest(spot) for spot in at]
-    elif opts.stand_posts >= 2 and length > 8 * post_r and not opts.figure:
+    elif opts.stand_posts >= 2 and length > 8 * post_r:
         # fore and aft of the balance point (as moved), each its own pick
         most = (room[0] if opts.stand_shape == "rect" else min(room)) / 2 - post_r - 12.0
         half = int(round(min(0.22 * length, max(most, 2 * post_r)) / g.pitch))
@@ -2782,9 +2798,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         spec.base_r = max(spec.base_r, spread / 2 + post_r + 10.0)
         if opts.stand_base_w_mm > 0:
             spec.base_r = max(opts.stand_base_w_mm / 2, spread / 2 + post_r + 2.0)
-    if opts.figure:
-        _under_the_feet(spec, g, low, opts, room)
-    # will it stand? the model's balance point against the base's edge
+    _balance(spec, g, com, log)
+    return spec
+
+
+def _balance(spec: StandSpec, g: Grid, com: np.ndarray, log=print) -> None:
+    """Will it stand? The model's balance point against the base's edge."""
     cm = g.origin[:2] + (com[:2] + 0.5) * g.pitch
     x0, x1, y0, y1 = _base_box(spec)
     if spec.shape == "rect":
@@ -2794,35 +2813,141 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         spec.balance = float(spec.base_r - math.hypot(cm[0] - bx, cm[1] - by))
     if spec.balance < 0:
         log(f"  the model's balance point is {-spec.balance:.0f} mm outside the base: it would tip over; "
-            "make the base bigger or move the peg")
+            + ("make the base bigger" if spec.feet else "make the base bigger or move the peg"))
+
+
+def _soles(g: Grid, parts) -> float:
+    """How low the model's lowest point is. Its lowest cell says so only to the size of a cell,
+    and what isn't printed doesn't count."""
+    bottom = g.origin[2] + np.nonzero(g.v.any(axis=(0, 1)))[0][0] * g.pitch
+    lowest = [z[z >= bottom - 1e-6].min() for z in (np.asarray(m.vertices)[:, 2] for _, m in parts) if (z >= bottom - 1e-6).any()]
+    return float(min([z for z in lowest if z < bottom + g.pitch], default=bottom))
+
+
+def _figure_height(opts: PrintOptions) -> float:
+    """How far a figure's soles are above the top of its base: right on it, and a touch into it
+    when the two print as one."""
+    return -SOLES_IN_MM if opts.stand == "attached" else 0.0
+
+
+def _figure_note(s: StandSpec, opts: PrintOptions) -> str:
+    """How a figure is held on its stand, for the app."""
+    if opts.stand == "attached":
+        note = "The figure stands right on the base and prints as one piece with it."
+    elif s.pins:
+        pins = "a pin that goes" if s.pins == 1 else "two pins that go"
+        note = f"The figure stands right on the base, held by {pins} up into its feet (orange in the viewer)."
+    else:
+        note = "The figure stands right on the base. Its feet are too small for pins at this size, so glue it on."
+    if s.balance is not None and s.balance < 0:
+        note += f" Warning: its balance point is {-s.balance:.0f} mm outside the base, so it would tip over. Make the base bigger."
+    return note
+
+
+def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float | None = None) -> StandSpec:
+    """The stand of a character: its feet (or a knee) are flat on the base, with no post. On a
+    separate stand, pins hidden in the feet hold it. at: where the viewer shows those."""
+    from scipy import ndimage
+    any_z = g.v.any(axis=2)
+    if not any_z.any():
+        raise ValueError("Nothing to put on a stand")
+    low = np.where(any_z, np.argmax(g.v, axis=2), -1)
+    if soles is None:
+        soles = _soles(g, [])
+    room = _base_room(opts)
+    lo, hi = g.origin, g.origin + np.array(g.shape) * g.pitch
+    height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
+    floor = low[any_z].min()
+    on_it = any_z & (low <= floor + max(1.5, 0.02 * height) / g.pitch)
+    under = any_z & (low <= floor + max(1.5, 0.05 * height) / g.pitch)    # with a raised heel or toe
+    post_r = float(np.clip(opts.size_mm * 0.03, 3.0, 8.0))
+    base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
+    # a figure prints standing up, so the holes for its pins are upright
+    spec = StandSpec(0.0, 0.0, soles, post_r, post_r * 0.55 + 0.05, float(np.clip(opts.size_mm * 0.05, 4.0, 10.0)), base_r,
+                     mouth_z=soles, clearance=socket_gap(opts.nozzle_mm) + LYING_GAP, feet=True)
+    if opts.stand_shape == "rect":
+        _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
+                   opts.stand_base_w_mm, opts.stand_base_d_mm, nozzle_mm=opts.nozzle_mm, room=room)
+    elif opts.stand_base_w_mm > 0:
+        spec.base_r = opts.stand_base_w_mm / 2
+    # the base goes under the middle of the feet, and is wide enough for them
+    feet = g.origin[:2] + (np.argwhere(under) + 0.5) * g.pitch
+    a, b = feet.min(axis=0), feet.max(axis=0)
+    spec.x, spec.y = spec.middle = tuple(((a + b) / 2).tolist())
+    wide, deep = b - a + 2 * FEET_MARGIN_MM
+    if spec.shape == "rect":
+        if opts.stand_base_w_mm <= 0:
+            spec.base_w = max(spec.base_w, min(wide, room[0]))
+        if opts.stand_base_d_mm <= 0:
+            spec.base_d = max(spec.base_d, min(deep + spec.text_band, room[1]))
+    elif opts.stand_base_w_mm <= 0:
+        reach = np.linalg.norm(feet - spec.middle, axis=1).max() + FEET_MARGIN_MM
+        spec.base_r = max(spec.base_r, min(reach, min(room) / 2))
+    if opts.stand == "peg":
+        _pins_in_the_feet(spec, g, low, on_it, opts, at)
+        log(f"  the figure stands on its base, with {spec.pins} pin(s) up into the feet" if spec.pins else
+            "  the feet are too small for pins at this size: the figure stands flat on its base, glue it on")
+    _balance(spec, g, np.array(ndimage.center_of_mass(g.v)), log)
     return spec
 
 
-def _figure_post(s: StandSpec, g: Grid, opts: PrintOptions) -> float:
-    """How tall the post is on a figure's stand. A figure stands on the base: the base's top
-    sits at its lowest point (the feet) and the post rises from there to where it meets it."""
-    feet_z = g.origin[2] + np.nonzero(g.v.any(axis=(0, 1)))[0][0] * g.pitch
-    return max(0.0, s.top_z - feet_z) + (-0.2 if opts.stand == "attached" else 0.2)
+def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray, opts: PrintOptions, at=None) -> None:
+    """Find room for one or two pins where the figure touches the ground: as thick and long as
+    the feet have room for, with a wall around the hole, and far apart, so it can't turn."""
+    from scipy import ndimage
+    p, wall = g.pitch, max(LEAST_PIN_WALL_MM, 1.5 * opts.nozzle_mm)
+    around = s.clearance + wall
+    ii, jj = np.nonzero(on_it)
+    pad = int(math.ceil((s.peg_r + around) / p)) + 1
+    i0, j0 = np.maximum([ii.min() - pad, jj.min() - pad], 0)
+    i1, j1 = ii.max() + pad + 1, jj.max() + pad + 1
+    floor = int(low[on_it].min())
+    layers = int(math.ceil((s.peg_depth + s.peg_r + around) / p)) + 2
+    v = g.v[i0:i1, j0:j1, floor:floor + layers].copy()
+    on = on_it[i0:i1, j0:j1]
+    v |= on[:, :, None] & (np.arange(v.shape[2]) < low[i0:i1, j0:j1, None] - floor)     # the hollow under a sole
+    # how far every cell is from the outside; the ground isn't outside
+    v = np.pad(v, ((1, 1), (1, 1), (0, 1)))
+    free = ndimage.distance_transform_edt(np.concatenate([np.repeat(v[:, :, :1], pad, axis=2), v], axis=2))[1:-1, 1:-1, pad:-1] * p - p / 2
+    free = np.where(on[:, :, None], free - around, -1.0)
+    spots = g.origin[:2] + (np.argwhere(on) + [i0, j0] + 0.5) * p
+    free = free[on]                                      # spot x layer
+    up = (np.arange(free.shape[1]) + 0.5) * p
+    if at:
+        near = np.min([np.hypot(*(spots - a).T) for a in np.asarray(at, float)], axis=0) <= max(SPOT_PLAY_MM, p)
+        if near.any():
+            free, spots = free[near], spots[near]
 
+    def widest(depth: float) -> np.ndarray:
+        """The thickest pin of that length at each spot. The cone over its hole gets narrower."""
+        over = np.maximum(0.0, up - depth)
+        most = np.where(up <= depth + s.peg_r, free + over, np.inf).min(axis=1)
+        return np.minimum(most, s.peg_r)
 
-def _under_the_feet(s: StandSpec, g: Grid, low: np.ndarray, opts: PrintOptions, room: tuple[float, float]) -> None:
-    """Center the base of a figure's stand on its feet (or a knee) and make it wide enough for
-    them. The post often meets one leg, and a base around it left the other foot in the air."""
-    height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
-    ground = low[low >= 0].min() + max(1.5, 0.02 * height) / g.pitch
-    feet = g.origin[:2] + (np.argwhere((low >= 0) & (low <= ground)) + 0.5) * g.pitch
-    spots = np.vstack([feet] + [[[x - s.post_r, y - s.post_r], [x + s.post_r, y + s.post_r]] for x, y, _, _ in all_posts(s)])
-    lo, hi = spots.min(axis=0), spots.max(axis=0)
-    s.middle = tuple((lo + hi) / 2)
-    wide, deep = hi - lo + 2 * FEET_MARGIN_MM
-    if s.shape == "rect":
-        if opts.stand_base_w_mm <= 0:
-            s.base_w = max(s.base_w, min(wide, room[0]))
-        if opts.stand_base_d_mm <= 0:
-            s.base_d = max(s.base_d, min(deep + s.text_band, room[1]))
-    elif opts.stand_base_w_mm <= 0:
-        reach = np.linalg.norm(spots - s.middle, axis=1).max() + FEET_MARGIN_MM
-        s.base_r = max(s.base_r, min(reach, min(room) / 2))
+    best = None
+    for depth in np.arange(s.peg_depth, LEAST_PEG_MM - 1e-6, -0.5):
+        r = widest(depth)
+        for want in np.arange(s.peg_r, LEAST_PIN_R_MM - 1e-6, -0.1):
+            fits = np.nonzero(r >= want)[0]
+            if not len(fits):
+                continue
+            # the roomiest spot, then the one that is far from it and roomy too
+            first = fits[np.argmax(r[fits] + free[fits].min(axis=1, initial=np.inf, where=up <= depth))]
+            far = np.hypot(*(spots[fits] - spots[first]).T)
+            apart = max(4 * want, 0.5 * far.max())
+            rest = fits[far >= apart]
+            second = [rest[np.argmax(free[rest].min(axis=1, initial=np.inf, where=up <= depth))]] if len(rest) else []
+            # two are worth more than a bit of thickness or length
+            score = min(want / 1.5, 1.0 + want / 20) * min(depth / 4.0, 1.0 + depth / 40) * (1.6 if second else 1.0)
+            if best is None or score > best[0]:
+                best = score, want, depth, [first, *second]
+    if best is None:
+        return
+    _, s.peg_r, s.peg_depth, found = best
+    s.peg_r, s.peg_depth, s.pins = float(s.peg_r), float(s.peg_depth), len(found)
+    (s.x, s.y), *more = spots[found].tolist()
+    s.posts = [[x, y, s.top_z, s.mouth_z] for x, y in more]
+    _plan_roof(s, np.array([0.0, 0.0, 1.0]), g, low)
 
 
 def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
@@ -2867,6 +2992,9 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
 
 
 FEET_MARGIN_MM = 3.0      # of the base around a figure's feet
+SOLES_IN_MM = 0.3         # how deep they go into a base that prints as one with them
+LEAST_PIN_R_MM = 0.8      # the thinnest pin into a foot
+LEAST_PIN_WALL_MM = 0.6   # left around its hole
 
 
 def _has_plate(s: StandSpec) -> bool:
@@ -3143,8 +3271,9 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
     for px, py, ptz, _ in all_posts(s):
         top = s.base_t + height + (ptz - s.top_z)
         # posts start inside the base, so its underside stays one flat face
-        add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
-            .translate((px, py, s.base_t / 2)), "post")
+        if not s.feet:
+            add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
+                .translate((px, py, s.base_t / 2)), "post")
         if peg:
             r, seg = s.peg_r, _circle_segments(s.peg_r)
             tip = top + s.peg_depth - 0.4
@@ -3286,7 +3415,9 @@ def cut_socket(g: Grid, s: StandSpec) -> None:
         dx, dy, dz = X - px, Y - py, z - pz
         a, b = np.abs(dx * rx + dy * ry), np.abs(dy * rx - dx * ry)
         ridge = np.maximum(np.maximum((a + b) / math.sqrt(2) - r, b - half), a - reach)
-        side = np.minimum(np.hypot(dx, dy) - r, ridge)
+        side = np.hypot(dx, dy) - r
+        if not s.feet:      # those print standing up, and a foot has no room for ridges
+            side = np.minimum(side, ridge)
         if s.roof is None:
             end = dz - s.peg_depth
         else:
@@ -3560,7 +3691,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
             plan = split.plan_items(g, parts, opts, _file_turn(opts), log)
             shapes = split.shapes(plan, g)
             g = shapes[0].grid          # the hull: the post goes into it, not into a turret that comes off
-        spec = plan_stand(g, opts, log, _shown_spots(parts, opts, move)) if opts.stand != "none" else None
+        spec = plan_stand(g, opts, log, _shown_spots(parts, opts, move), _soles(g, parts)) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
             split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.reach) for x, y, z, _ in all_posts(spec)]
@@ -3570,7 +3701,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
             report["balance_mm"] = None if spec.balance is None else round(spec.balance, 1)
         stand_h = opts.stand_height_mm
         if spec and opts.figure:
-            stand_h = _figure_post(spec, g, opts)
+            stand_h = _figure_height(opts)
         if opts.hollow_mm > 0:
             # a resin surface settles closer to the model than the grid puts it: leave that much more
             closer = max(SKIN_MM, 0.9 * g.pitch) - RESIN_SKIN_MM if opts.material == "resin" else 0.0
@@ -3631,6 +3762,8 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
             log(f"  wrote {report['files'][0]}" + (f" (+{len(report['files']) - 1} more)" if len(report["files"]) > 1 else ""))
             return report
         if spec and opts.stand == "attached":
+            if spec.feet:       # a tip too fine to print may have been the lowest
+                spec.top_z = max(spec.top_z, float(mesh.bounds[0][2]))
             mesh, part, source = join_stand(mesh, spec, stand_h, log)
             bodies[0] = ("model", mesh)
             if painted:
@@ -3668,6 +3801,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
         if opts.stand != "none":
             spec = StandSpec(0.0, 0.0, 0.0, float(np.clip(opts.size_mm * 0.03, 3, 8)), 0, 0,
                              float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25, 90)))
+            spec.feet = opts.figure     # stands on the base: no post
             stand = make_stand_mesh(spec, opts.stand_height_mm, peg=False)
             if opts.stand_shape == "rect":
                 _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
