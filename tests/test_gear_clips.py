@@ -451,6 +451,35 @@ def test_a_clip_outside_the_gear_action_is_not_laid_on_top(tmp_path, monkeypatch
     assert [c["name"] for c in up["clips"]] == ["fragment:0:nacelle_deploy"]
 
 
+def _use(name, fragment, *tags):
+    return {"name": name, "fragments": [{"fragment": fragment, "frag_tags": [t]} for t in tags] or [{"fragment": fragment, "frag_tags": []}]}
+
+
+def test_vtol_plays_the_clip_of_the_games_vtol_action(tmp_path, monkeypatch):
+    # the older Constellations open their lift fans in "turbines_deploy"
+    objects = [Obj("body", 0, 9), Obj("fan_cover", 0, 1), Obj("foot", 0, 1)]
+    clips = {"ship_turbines_deploy": ({}, {"fan_cover": 1}), "leg_deploy": ({}, {"foot": 1}), "nacelle_deploy": ({}, {"body": 1})}
+    vtol = lambda *listed: set(run(tmp_path, monkeypatch, "vtol", objects, clips, list(listed))["objects"])  # noqa: E731
+    assert vtol(_use("ship_turbines_deploy", "VTOL")) == {"fan_cover"}
+    # not a clip the action doesn't name, nor the legs it moves on the MPUV
+    assert vtol(_use("ship_turbines_deploy", "Fans")) == set()
+    assert vtol(_use("leg_deploy", "VTOL")) == set()
+    # a ship whose clip has the name for it is posed as before
+    assert vtol(_use("nacelle_deploy", "VTOL"), _use("ship_turbines_deploy", "VTOL")) == {"body"}
+
+
+@pytest.mark.parametrize("fragment, clip, tag, ends", [
+    ("TurretDoorTop", "top_turret_deploy", "Open", ({"turret_door": 2}, {})),
+    ("TurretDoors_Bot", "ship_turret_doors_bot_close", "Close", ({}, {"turret_door": 2}))])
+def test_the_doors_over_a_turret_are_shut(tmp_path, monkeypatch, fragment, clip, tag, ends):
+    # the Constellations are exported with them open
+    objects = [Obj("body", 0, 9), Obj("turret_door", 0, 1)]
+    closed = run(tmp_path, monkeypatch, "closed", objects, {clip: ends}, [_use(clip, fragment, tag)])
+    assert closed["objects"]["turret_door"]["posed"][2][3] == 2 and closed["turret_doors"] == ["turret_door"]
+    # a turret that comes out by a clip like that has no doors to shut
+    assert run(tmp_path, monkeypatch, "closed", objects, {clip: ends}, [_use(clip, "Turret", "Deploy")])["objects"] == {}
+
+
 # ---------- wings, by the game's records ----------
 
 def _record(clips, landed, gear_moves=(), sequence=None):

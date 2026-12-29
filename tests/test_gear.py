@@ -195,7 +195,7 @@ def test_posed_glb_stacks_gear_and_weapons_and_names_the_missing_pose(tmp_path, 
         return wpose
 
     monkeypatch.setattr(gear, "pose_for", fake_pose)
-    monkeypatch.setattr(gear, "apply_pose", lambda g, o, p, log=print, hide_gear=True, skip=None:
+    monkeypatch.setattr(gear, "apply_pose", lambda g, o, p, log=print, hide_gear=True, skip=None, earlier=None:
                         (__import__("shutil").copyfile(g, o), 1)[1])
     out = gear.posed_glb(None, {}, {"record": "X"}, "preview", gear_up=True, weapons="out", log=lambda *_: None)
     # raising the gear also works out the landed shape, once
@@ -280,9 +280,9 @@ def test_stabilizers_out_poses_a_bomb_without_ship_shapes(tmp_path, monkeypatch)
 
     real_apply = gear.apply_pose
 
-    def spy_apply(g, o, p, log=print, hide_gear=True, skip=None):
+    def spy_apply(g, o, p, log=print, hide_gear=True, skip=None, earlier=None):
         hides.append(hide_gear)
-        return real_apply(g, o, p, log, hide_gear=hide_gear, skip=skip)
+        return real_apply(g, o, p, log, hide_gear=hide_gear, skip=skip, earlier=earlier)
 
     monkeypatch.setattr(gear, "pose_for", fake_pose)
     monkeypatch.setattr(gear, "apply_pose", spy_apply)
@@ -596,3 +596,77 @@ def test_what_no_clip_folds_under_a_moving_engine_goes_inside(tmp_path):
 def test_legs_that_only_ride_on_a_moving_part_stay(tmp_path):
     # no leg on it folds: the clip says nothing about them, so nothing is put away
     assert len(_legs_on_an_engine(tmp_path, {})) == 4
+
+
+def test_the_doors_over_a_turret_open_with_the_weapons_out(tmp_path, monkeypatch):
+    glb = tmp_path / "ship.preview-h.glb"
+    glb.write_bytes(b"x")
+    applied = []
+
+    def shape(names, **more):
+        return {"version": gear.POSE_VERSION, "clips": [], "blender": {**more, "objects": {
+            n: {"bind": np.eye(4).tolist(), "posed": (np.eye(4) * 2).tolist()} for n in names}}}
+
+    poses = {"closed": shape(["ramp", "turret_door"], turret_doors=["turret_door"]), "weapons_out": shape(["gun"])}
+    monkeypatch.setattr(gear, "_pose_path", lambda inst, asset, kind="gear": tmp_path / f"{kind}.json")
+    monkeypatch.setattr(gear.models, "glb_for", lambda *a, **k: glb)
+    monkeypatch.setattr(gear.models, "fix_floating_parts", lambda *a: None)
+    monkeypatch.setattr(gear, "blender_available", lambda s: False)
+    monkeypatch.setattr(gear.itemclips, "open_items", lambda *a: None)
+    monkeypatch.setattr(gear, "pose_for", lambda inst, s, asset, log=print, kind="gear": poses[kind])
+
+    def apply(src, out, pose, log=print, **_):
+        applied.append((src.name, set(pose["blender"]["objects"])))
+        out.write_bytes(b"y")
+        return 1
+
+    monkeypatch.setattr(gear, "apply_pose", apply)
+
+    def show(weapons):
+        applied.clear()
+        for kind, pose in poses.items():
+            (tmp_path / f"{kind}.json").write_text(json.dumps(pose))
+        return gear.posed_glb(None, {}, {"record": "ship"}, "preview", weapons=weapons, log=lambda *_: None).name, applied
+
+    assert show(None) == ("ship.preview-h.closed.glb", [("ship.preview-h.glb", {"ramp", "turret_door"})])
+    # a file of its own, so the two never stand in for each other
+    assert show("out") == ("ship.preview-h.closed_wout.wout.glb",
+                           [("ship.preview-h.glb", {"ramp"}), ("ship.preview-h.closed_wout.glb", {"gun"})])
+    # nothing else to close
+    poses["closed"] = shape(["turret_door"], turret_doors=["turret_door"])
+    assert show("out") == ("ship.preview-h.wout.glb", [("ship.preview-h.glb", {"gun"})])
+
+
+def test_a_cover_opens_on_an_engine_that_an_earlier_pose_moved(tmp_path):
+    # the older Constellations with the gear up and VTOL on
+    move, turn = trimesh.transformations.translation_matrix, trimesh.transformations.rotation_matrix
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    for name, p in {"Wing_L": [-9, 0, 0], "Wing_R": [9, 0, 0], "Nose": [0, 0, -9], "Tail": [0, 3, 9]}.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=move(p))
+    sc.add_geometry(box, node_name="engine", geom_name="engine", parent_node_name="Body", transform=move([0, -2, 0]))
+    sc.add_geometry(box, node_name="cover", geom_name="cover", parent_node_name="engine", transform=move([1, 0, 0]))
+    sc.export(tmp_path / "ship.glb")
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    world = {n: C @ sc.graph.get(n)[0] for n in ["Wing_L", "Wing_R", "Nose", "Tail", "engine", "cover"]}
+    anchors = {n: m[:3, 3].tolist() for n, m in world.items()}
+
+    def pose(**posed):
+        return {"blender": {"anchors": anchors, "objects": {
+            n: {"bind": world[n].tolist(), "posed": m.tolist(), "source": ""} for n, m in posed.items()}}}
+
+    slide = move([0, 5, 0])
+    up = pose(engine=slide @ world["engine"], cover=slide @ world["cover"])
+    opened = world["cover"] @ turn(np.pi / 2, [0, 0, 1])       # around its own hinge
+    gear.apply_pose(tmp_path / "ship.glb", tmp_path / "up.glb", up, log=lambda *_: None)
+    before = {n: (o["bind"], o["posed"]) for n, o in up["blender"]["objects"].items()}
+    gear.apply_pose(tmp_path / "up.glb", tmp_path / "vtol.glb", pose(cover=opened), log=lambda *_: None, hide_gear=False,
+                    skip={n: p for n, (_, p) in before.items()}, earlier=before)
+    out = trimesh.load(tmp_path / "vtol.glb", force="scene")
+    assert np.allclose(C @ out.graph.get("cover")[0], slide @ opened, atol=1e-5)
+    assert np.allclose(C @ out.graph.get("engine")[0], slide @ world["engine"], atol=1e-5)
+    # on an engine that stayed where it was, nothing is different
+    gear.apply_pose(tmp_path / "ship.glb", tmp_path / "plain.glb", pose(cover=opened), log=lambda *_: None, hide_gear=False)
+    out = trimesh.load(tmp_path / "plain.glb", force="scene")
+    assert np.allclose(C @ out.graph.get("cover")[0], opened, atol=1e-5)
