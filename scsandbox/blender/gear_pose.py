@@ -134,6 +134,8 @@ try:
     shut_end = {}       # "fragment:i:clip" -> mode that ends its action closed/retracted
     gear_clips = set()  # clips the game uses for the landing gear
     leg_clips = []      # clips of single legs that no landing gear action names
+    vtol_clips = []     # clips the game plays for its VTOL action, whatever they are called
+    turret_doors = set()    # tagged uses that open or shut the hull doors over a turret
     item_root = {}      # a mounted item's own clip -> the name of that item's root part
     sidecars = {}       # clip -> the file with its bones
     # wing clips the game's records tie to the landing gear (wingends.py): which end is the
@@ -197,6 +199,16 @@ try:
             # a clip the game plays for its VTOL action (the Prowler's)
             if a.get("name") and a["name"] not in names and "vtol" in kinds:
                 names.append(a["name"])
+            if a.get("name") and "vtol" in kinds:
+                vtol_clips.append(a["name"])
+            for i, fr in enumerate(frags):
+                # "TurretDoorTop", "TurretDoors_Bot": the Constellations' clips for them are
+                # called "top_turret_deploy" or "..._turret_doors_bot_close"
+                tags = {t.lower() for t in fr.get("frag_tags") or []}
+                if a.get("name") and "turret" in kinds[i] and re.search("door|hatch", kinds[i]) and len(tags & {"open", "close"}) == 1:
+                    key = f"fragment:{i}:{a['name']}"
+                    turret_doors.add(key)
+                    shut_end[key] = "snap_last" if "close" in tags else "snap_first"
             if not a.get("name") or "landinggear" not in kinds:
                 continue
             gear_clips.add(a["name"])
@@ -274,6 +286,13 @@ try:
             out.append((n, "snap_first" if closing else "snap_last"))
         return out
 
+    def vtol_action():
+        """The clips of the game's own VTOL action, for a ship whose names don't give them
+        away: the older Constellations open their lift fans in "turbines_deploy". Not legs or
+        wings that it moves as well (the MPUV, the Talon): those have their own switches."""
+        return [(n, "snap_last") for n in vtol_clips
+                if not is_gear_clip(n) and not by_record(n) and not re.search(r"(?i)(^|_)(lg|legs?|wings?)_", n)]
+
     if kind == "gear":
         plan = gear_plan(True)
     elif kind == "landed":
@@ -307,6 +326,9 @@ try:
         inside = re.compile(r"(?i)/interior/|locker|storage|inventory|seat|dash|fuel|component|elevator|shutter|cooler|relay|batter"
                             r"|landing|gear|(^|[_/:])lg_")
         for n in names:
+            if n in turret_doors:
+                plan.append((n, shut_end[n]))
+                continue
             stem = re.sub(r"\.caf$", "", n.lower())
             m = shut.search(stem)
             if not m or inside.search(n) or is_gear_clip(n):
@@ -347,7 +369,7 @@ try:
                 plan.append((n, "snap_first"))
         # the guns stay as the Weapons switch has them (the Stingray's cannons too)
     elif kind == "vtol":
-        plan = vtol_plan()
+        plan = vtol_plan() or vtol_action()
     elif kind == "fins":
         # A bomb or missile opens its stabilizers once dropped. The item has no other
         # moving parts, so its clips are plain: "deploy" (the Colossus and Stormburst
@@ -864,6 +886,8 @@ try:
             clip = {"name": n, "mode": mode, "objects": len(parts)}
             if together:
                 clip["layered"] = True
+            if kind == "closed" and n in turret_doors:   # these open again with the weapons out
+                result["turret_doors"] = sorted({*result.get("turret_doors", []), *parts})
             root_part = item_root.get(re.sub(r"^fragment:\d+:", "", n))
             if kind == "closed" and root_part:
                 clip.update(root=root_part, parts=sorted(parts))  # see gear.keep_mounts

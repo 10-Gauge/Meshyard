@@ -36,7 +36,7 @@ import numpy as np
 from . import blendertools, gearclips, itemclips, models, tools, wingends
 from .installs import Install
 
-POSE_VERSION = 29
+POSE_VERSION = 30
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -361,9 +361,11 @@ def _under_doors(leg: np.ndarray, doors: np.ndarray) -> tuple[float, float]:
     return float(covered.mean()), float((covered & (under - leg[:, 2] > 0.05)).mean())
 
 
-def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = True, skip: dict | None = None) -> int:
+def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = True, skip: dict | None = None,
+               earlier: dict | None = None) -> int:
     """Write a copy of glb with the pose's moves applied; returns parts moved. hide_gear:
-    hide the gear legs (gear up; see below)."""
+    hide the gear legs (gear up; see below). earlier: {part: (bind, posed)} by the poses
+    that glb already has."""
     b = pose["blender"]
     moved_b = b["objects"]
     anchors = b.get("anchors", {})
@@ -397,8 +399,10 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
         names_b: dict[str, list[str]] = {}
         for n in anchors:
             names_b.setdefault(_key(n), []).append(n)
-        pairs = [(anchors[ns[0]], world[by_key[k][0]][:3, 3]) for k, ns in names_b.items()
-                 if len(ns) == 1 and len(by_key.get(k, [])) == 1 and k]
+        still = {k: ns for k, ns in names_b.items() if len(ns) == 1 and len(by_key.get(k, [])) == 1 and k}
+        pairs = [(anchors[ns[0]], world[by_key[k][0]][:3, 3]) for k, ns in still.items() if ns[0] not in (earlier or {})]
+        if len(pairs) < 4:      # an earlier pose moved nearly everything: go by all of them
+            pairs = [(anchors[ns[0]], world[by_key[k][0]][:3, 3]) for k, ns in still.items()]
         if len(pairs) < 4:
             raise tools.ToolError("couldn't line the gear pose up with the model (too few matching parts)")
         src, dst = np.array([p[0] for p in pairs], float), np.array([p[1] for p in pairs], float)
@@ -409,19 +413,49 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
             A = _fit(src[good], dst[good])  # refit without outliers (moved helpers, duplicates)
         Ainv = np.linalg.inv(A)
 
-        target = {}
+        def find(name, source, spot, taken):
+            """The model part for a Blender part that is at this spot (Blender's axes) now."""
+            cands = by_key.get(_key(source or name)) or by_key.get(_key(name)) or []
+            want = (A @ np.append(spot, 1.0))[:3]
+            return _closest(cands, [np.linalg.norm(world[c][:3, 3] - want) for c in cands],
+                            [nodes[c].get("name", "") for c in cands], (source, name), taken) if cands else None
+
+        # What the poses before this one did to each part of the model. It only matters where
+        # one of them moved something that carries parts of this one.
+        had: dict = {}
+        for name, (bind, posed) in (earlier or {}).items() if set(earlier or {}) & set(moved_b) else ():
+            k = find(name, (moved_b.get(name) or {}).get("source"), np.array(posed, float)[:3, 3], had)
+            if k is not None:
+                had[k] = A @ np.array(posed, float) @ np.linalg.inv(np.array(bind, float)) @ Ainv
+
+        target, moves = {}, {}
         for name, mv in moved_b.items():
             if skip and name in skip and np.allclose(skip[name], mv["posed"], atol=1e-3):
                 continue  # an earlier pose in the stack already put it there (the same clip)
-            cands = by_key.get(_key(mv.get("source") or name)) or by_key.get(_key(name)) or []
-            if not cands:
-                continue
             bind, posed = np.array(mv["bind"], float), np.array(mv["posed"], float)
-            want = (A @ bind)[:3, 3]
-            k = _closest(cands, [np.linalg.norm(world[c][:3, 3] - want) for c in cands],
-                         [nodes[c].get("name", "") for c in cands], (mv.get("source"), name), target)
-            D = A @ posed @ np.linalg.inv(bind) @ Ainv      # the move, in GLB space
-            target[k] = D @ world[k]
+            now = np.array(earlier[name][1], float) if had and name in earlier else bind
+            k = find(name, mv.get("source"), now[:3, 3], target)
+            if k is None:
+                continue
+            moves[k] = A @ posed @ np.linalg.inv(bind) @ Ainv      # the move, in GLB space
+            target[k] = moves[k] @ world[k]
+
+        def above(k, found):
+            k = parent.get(k)
+            while k is not None and k not in found:
+                k = parent.get(k)
+            return k
+
+        # A part that an earlier pose only carried along makes its own move where it is now:
+        # the lift fan covers of the older Constellations open on the engines that slid back
+        # with the gear, not around the place those came from.
+        for k in [k for k in moves if k in had]:
+            p = above(k, had)
+            if p is None or np.allclose(had[k], np.eye(4), atol=1e-3) or not np.allclose(had[k], had[p], atol=0.01):
+                continue
+            q = p if p in moves else above(p, moves)
+            D = moves[q] if q is not None else np.eye(4)      # the carrier's own move in this pose
+            target[k] = D @ had[p] @ np.linalg.inv(D) @ moves[k] @ np.linalg.inv(had[k]) @ world[k]
 
         # Most gear legs can't be posed from this export: their main mesh is skinned in
         # the game, and the bundled GLB keeps it as one rigid mesh in the down pose (only
@@ -820,6 +854,31 @@ def has_shape(install: Install, asset: dict, kind: str) -> bool:
     return data.get("version") == POSE_VERSION and bool((data.get("blender") or {}).get("objects"))
 
 
+def _known(install: Install, asset: dict, kind: str) -> dict:
+    """What Blender said about a pose that has been worked out, or {}."""
+    try:
+        return json.loads(_pose_path(install, asset, kind).read_text(encoding="utf-8")).get("blender") or {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _moves(install: Install, asset: dict, kind: str) -> dict:
+    return _known(install, asset, kind).get("objects") or {}
+
+
+def _turret_doors(install: Install, asset: dict) -> set[str]:
+    """The parts of the closed-doors pose that are doors over a turret."""
+    return set(_known(install, asset, "closed").get("turret_doors") or [])
+
+
+def _without(pose: dict, names: set[str]) -> dict:
+    """The pose with these parts left as they are."""
+    if not names:
+        return pose
+    b = pose["blender"]
+    return {**pose, "blender": {**b, "objects": {n: o for n, o in b["objects"].items() if n not in names}}}
+
+
 def exported_gear_up(install: Install, asset: dict) -> bool:
     """Whether the ship's export has its gear up: its landed shape puts the gear down, and
     raising the gear wouldn't lift the legs any further."""
@@ -881,8 +940,14 @@ def posed_glb(install: Install, settings: dict, asset: dict, variant: str, gear_
         + ([f"weapons_{weapons}"] if weapons in ("out", "in") else []) + (["vtol"] if vtol else []) + (["flight"] if flight else []) \
         + (["fins"] if fins else [])
     moved_before: dict = {}   # Blender object -> where an earlier pose in the stack left it
+    earlier: dict = {}        # and the same with where it was in the export
+    # the hull doors over a turret are shut like the others, but open with the weapons out
+    open_doors = _turret_doors(install, asset) if closed and weapons == "out" else set()
+    if open_doors and not set(_moves(install, asset, "closed")) - open_doors:
+        kinds.remove("closed")
     for kind in kinds:
-        out = glb.with_name(glb.name[:-4] + f".{KINDS[kind][1]}.glb")
+        leave = open_doors if kind == "closed" else set()
+        out = glb.with_name(glb.name[:-4] + f".{KINDS[kind][1]}{'_wout' if leave else ''}.glb")
         pose = None
         # one writer per file: the viewer, the peg preview and a print can ask for the
         # same pose at once, and Windows won't replace a file another job has open
@@ -895,13 +960,14 @@ def posed_glb(install: Install, settings: dict, asset: dict, variant: str, gear_
                 pass
             if not (out.exists() and out.stat().st_mtime >= glb.stat().st_mtime):
                 try:
-                    pose = pose_for(install, settings, asset, log, kind=kind)
+                    pose = _without(pose_for(install, settings, asset, log, kind=kind), leave)
                     moves = pose["blender"].get("objects") or {}
                     if moves and all(name in moved_before and np.allclose(moved_before[name], mv["posed"], atol=0.02)
                                      for name, mv in moves.items()):
                         continue  # an earlier pose did all of it (the Prowler's VTOL with its gear up)
                     tmp = out.with_name(out.name + f".{os.getpid()}.{threading.get_ident()}.part")
-                    n = apply_pose(glb, tmp, pose, log, hide_gear=kind == "gear", skip=moved_before)
+                    n = apply_pose(glb, tmp, pose, log, hide_gear=kind == "gear", skip=moved_before,
+                                   earlier=earlier)
                     if n == 0:
                         tmp.unlink(missing_ok=True)
                         raise NoPose(f"none of the {KINDS[kind][2]} parts were found in the model")
@@ -922,9 +988,10 @@ def posed_glb(install: Install, settings: dict, asset: dict, variant: str, gear_
                 except Exception as e:  # noqa: BLE001
                     log(f"floating parts check skipped: {e}")
         try:
-            pose = pose or pose_for(install, settings, asset, lambda *_: None, kind=kind)
+            pose = pose or _without(pose_for(install, settings, asset, lambda *_: None, kind=kind), leave)
             for name, mv in (pose["blender"].get("objects") or {}).items():
                 moved_before[name] = mv["posed"]
+                earlier[name] = (mv["bind"], mv["posed"])
         except (NoPose, tools.ToolError, KeyError, TypeError):
             pass
         glb = out
