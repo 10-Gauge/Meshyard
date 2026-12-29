@@ -197,6 +197,7 @@ class PrintOptions:
     def __post_init__(self):
         if self.figure:     # stands on its feet: leaning, it would touch the base with the toes only
             self.tilt_deg = self.roll_deg = 0.0
+            self.stand_post_color = ""      # no post: a color for it would only take up a filament
 
     @classmethod
     def from_settings(cls, s: dict, **override) -> "PrintOptions":

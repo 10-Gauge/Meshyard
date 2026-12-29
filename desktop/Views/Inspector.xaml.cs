@@ -699,7 +699,8 @@ public sealed partial class Inspector : UserControl
         BaseDBox.IsEnabled = !none && Picked(ShapeBox) == "rect";
         // the stand's colors go into a painted 3MF only
         var painted = Picked(FormatBox) == "3mf" && Picked(ColorsBox) is var c && c != "" && c != "0";
-        BaseColorBox.IsEnabled = PostColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
+        BaseColorBox.IsEnabled = LogoColorBox.IsEnabled = TextColorBox.IsEnabled = Text2ColorBox.IsEnabled = !none && painted;
+        PostColorBox.IsEnabled = !none && painted && !figure;
         PaintDetailBox.IsEnabled = painted;
     }
 

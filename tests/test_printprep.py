@@ -2271,3 +2271,11 @@ def test_the_viewer_shows_no_post_in_a_turret_that_comes_off():
     whole, _ = printprep._shown_stand(parts, opts)
     apart, _ = printprep._shown_stand(parts, printprep.replace(opts, pieces="turrets"))
     assert whole.top_z < -20 and abs(apart.top_z + 10) < 1.5
+
+
+def test_a_character_has_no_post_to_color():
+    opts = printprep.PrintOptions(figure=True, stand="peg", stand_base_color="#101010", stand_post_color=printprep.CLEAR)
+    colors, slots = printprep.stand_filaments(opts, ["#FFFFFF"])
+    assert colors == ["#FFFFFF", "#101010"]
+    assert slots[printprep.STAND_PARTS.index("post")] == slots[0]
+

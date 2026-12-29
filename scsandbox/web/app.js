@@ -436,6 +436,7 @@ function updateMinMm() {
   // the stand's colors go into a painted 3MF only
   const painted = $("p-format").value === "3mf" && +$("p-colors").value > 0;
   for (const id of Object.values(STAND_COLORS)) $(id).disabled = noStand || !painted;
+  $("p-colpost").disabled = noStand || !painted || figure;
 }
 for (const id of ["p-nozzle", "p-minn", "p-stand", "p-standshape", "p-format", "p-colors"]) $(id).addEventListener("input", updateMinMm);
 // settings that move the peg: show where it goes now
