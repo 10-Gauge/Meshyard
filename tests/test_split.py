@@ -351,7 +351,7 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False, uneven=False):
+def make_pod_ship(path, sunk=False, uneven=False, guns=False):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
     carries a small thruster, and an engine in the tail that reaches across the middle."""
     s = trimesh.Scene()
@@ -371,6 +371,15 @@ def make_pod_ship(path, sunk=False, uneven=False):
                                 (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
                                 (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
             s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
+    if guns:                    # one on top of each engine
+        for x, side in ((1, "left"), (-1, "right")):
+            s.graph.update(frame_to=f"hardpoint_weapon_{side}", frame_from=f"pod_{side}")
+            s.graph.update(frame_to=f"Mount_Gimbal_S3_{side}", frame_from=f"hardpoint_weapon_{side}")
+            foot, gun = trimesh.creation.box([0.5, 0.6, 0.6]), trimesh.creation.box([0.6, 0.6, 2.5])
+            foot.apply_translation([4.5 * x, 1.2, -5])
+            gun.apply_translation([4.5 * x, 1.7, -4.5])
+            for n, m in enumerate((foot, gun)):
+                s.add_geometry(_colored(m, (20, 20, 20), "gunmetal"), node_name=f"gun_{side}_{n}", parent_node_name=f"Mount_Gimbal_S3_{side}")
     if uneven:                  # more hull around the foot of one arm
         block = trimesh.creation.box([0.7, 1.2, 2.4])
         block.apply_translation([2.2, 0, -5])
@@ -410,6 +419,29 @@ def test_both_engines_are_cut_off_alike(tmp_path):
     a, b = plan.joints
     assert abs(a.offset - b.offset) <= 2 * g.pitch and a.pin.r == b.pin.r and len(a.pins) == len(b.pins)
     assert {j.item["label"] for j in plan.joints} == {"Engine main left", "Engine main right"}
+
+
+def test_a_gun_comes_off_the_engine_it_sits_on(tmp_path):
+    ship = make_pod_ship(tmp_path / "s.glb", guns=True)
+    parts, g, plan = _planned(ship, engines=True, pieces="guns")
+    pieces = _cut(plan, g, parts)
+    assert [j.item["kind"] for j in plan.joints].count("gun") == 2 and len(plan.joints) == 4 and len(pieces) == 5
+    assert all(p.mesh.is_watertight and len(p.mesh.split()) == 1 for p in pieces)
+    of = {id(j): p.mesh for j, p in zip(plan.joints, pieces)}
+    for j in plan.joints:
+        assert (j.host is not None) == (j.item["kind"] == "gun")
+        if j.host is None:
+            continue
+        engine = of[id(j.host)]
+        assert all(_overlap(of[id(j)], engine, j.axis, up=u) < 0.1 for u in (0.02, 1, 4))
+        # its pin hole is in the engine, not in the hull
+        dot = trimesh.creation.icosphere(radius=0.3)
+        dot.apply_translation(j.pin.at - j.axis * 3)
+        assert _overlap(dot, engine, split._frame(j.axis)[:, 0]) < 1e-6
+        assert _overlap(dot, engine, split._frame(j.axis)[:, 0], up=3.0) > 0.09
+    # left on, it goes with the engine
+    _, _, plan = _planned(ship, engines=True, pieces="one")
+    assert len(plan.joints) == 2 and all(len(j.item["parts"]) == 5 for j in plan.joints)
 
 
 def test_an_engine_sunk_into_the_hull_or_too_big_for_the_plate_stays(tmp_path):

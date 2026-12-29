@@ -201,10 +201,14 @@ def _find_engines(scene, parts) -> None:
 
 def take_engines(parts, opts) -> None:
     """Make the engines that come off items like the others. What sits on one goes along with
-    it: a gun on an engine that stays on the hull is still a gun of its own."""
+    it, unless that comes off as well: a gun can then be taken off the engine."""
+    own = {i["id"] for i in items_of(parts).values() if i["kind"] != "engine" and choice(i, opts) != "keep"}
     for item in items_of(parts, "engine").values():
-        if choice(item, opts) != "keep":
+        way = choice(item, opts)
+        if way != "keep":
             for _, m in item["parts"]:
+                if way == "separate" and m.metadata.get("item", [None])[0] in own:
+                    continue
                 m.metadata["item"] = m.metadata["engine"]
                 m.metadata.pop("joint", None)
 
@@ -279,7 +283,7 @@ def _label(kind: str, mount: str) -> str:
     """'hardpoint_turret_top_left' -> 'Turret top left'."""
     words = [w for w in re.split(r"[_\s]+", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", mount)) if w]
     drop = {"hardpoint", "helper", "itemport", "port", "hp", "class", "weapon", "gun", "turret", "missile", "missilerack",
-            "rack", "landing", "gear", "landinggear", "scitem", "mount", "geo", "engine", "engines", "thruster", "thrusters"}
+            "rack", "landing", "gear", "landinggear", "scitem", "mount", "geo", "anim", "dbr", "engine", "engines", "thruster", "thrusters"}
     rest = " ".join(w.lower() for w in words if w.lower() not in drop and not re.fullmatch(r"\d+[a-z]?|[a-z]\d*", w.lower()))
     if kind == "engine":
         words = [{"l": "left", "r": "right"}.get(w.lower(), w) for w in words if w.lower() != "base"]
@@ -525,6 +529,7 @@ class Joint:
     own: set                    # ids of the part meshes that come off
     turns: bool = False         # its pin sits where the item turns, so it can point another way
     cost: float = 0.0           # how far the cut is from a clean neck
+    host: "Joint | None" = None  # the engine it sits on, when that comes off as well
     second: Pin | None = None   # keeps a large engine from turning on the first
 
     @property
@@ -796,7 +801,7 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     if fine != q:
         near = _look_around(g, mine, parts, box, fine)
     mask, gap, left = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin, wall)]
-    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second), ""
+    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second=second), ""
 
 
 def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = (),
@@ -1865,11 +1870,12 @@ def _twin(item: dict, items: list[dict], axes: np.ndarray) -> dict | None:
 
 
 def _alike(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.ndarray, opts) -> None:
-    """Cut two engines that come off the same way at the same distance from the middle, with
-    the same pins, or one would be thicker than the other. As they were when that can't be."""
+    """Cut two engines or guns that come off the same way at the same distance from the middle,
+    with the same pins, or one would be thicker than the other. As they were when that can't be,
+    or when it would cut a gun in a worse place."""
     both = [found[i["id"]][0] for i in pair]
     r = min(j.pin.r for j in both)
-    for model in sorted(both, key=lambda j: j.cost):
+    for model in sorted(both, key=lambda j: j.cost)[:2 if pair[0]["kind"] == "engine" else 1]:
         now = [find_joint(g, parts, i, axes, turn, opts, way=j.axis, like=(model.offset, r))[0] for i, j in zip(pair, both)]
         if None in now or abs(now[0].offset - now[1].offset) > 2 * g.pitch:
             continue
@@ -1877,6 +1883,9 @@ def _alike(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.n
             r = min(j.pin.r for j in now)
             now = [find_joint(g, parts, i, axes, turn, opts, way=j.axis, like=(model.offset, r))[0] for i, j in zip(pair, both)]
         if None not in now:
+            if (now[0].axis @ now[0].down > 0.7) != (now[1].axis @ now[1].down > 0.7) and abs(now[0].axis @ now[0].down) > 0.7 \
+                    and abs(now[1].axis @ now[1].down) > 0.7:       # and on the plate the same way
+                now[1].down = now[1].axis * np.sign(now[0].axis @ now[0].down)
             for i, j in zip(pair, now):
                 found[i["id"]] = j, ""
             return
@@ -1903,7 +1912,7 @@ def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: n
         return v - 2 * (v @ axes[:, 1]) * axes[:, 1]
     a, b = [found[i["id"]][0] for i in pair]
     if mirrored(a.axis) @ b.axis > 0.97:
-        if pair[0]["kind"] == "engine" and (abs(a.offset - b.offset) > g.pitch or a.pin.r != b.pin.r or bool(a.second) != bool(b.second)):
+        if pair[0]["kind"] in ("engine", "gun") and (abs(a.offset - b.offset) > g.pitch or a.pin.r != b.pin.r or bool(a.second) != bool(b.second)):
             _alike(g, parts, pair, found, axes, turn, opts)
         return True
     one, other = [find_joint(g, parts, i, axes, turn, opts, way=mirrored(j.axis))[0] for i, j in ((pair[0], b), (pair[1], a))]
@@ -1914,24 +1923,73 @@ def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: n
     return bool(ways)
 
 
-def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
-    """Decide where each item that should come off leaves the hull."""
-    plan = Plan(opts, ship_axes(opts))
-    turn = plan.axes @ file_turn
-    items = [i for i in items_of(parts).values() if choice(i, opts) != "keep"]
-    found = {i["id"]: find_joint(g, parts, i, plan.axes, turn, opts) for i in items}
+def _find_joints(g, parts, items: list[dict], axes: np.ndarray, turn: np.ndarray, opts) -> dict:
+    """item id -> (its joint, "") or (None, why there is none), alike on both sides of the ship."""
+    found = {i["id"]: find_joint(g, parts, i, axes, turn, opts) for i in items}
     for item in items:
         j = found[item["id"]][0]
         if j and item["kind"] == "engine" and opts.fit_printer and not _fits_plate(j, g.pitch, opts):
             found[item["id"]] = None, "it is bigger than the plate"
     for item in items:
-        twin = _twin(item, items, plan.axes)
+        twin = _twin(item, items, axes)
         if twin is None or items.index(twin) < items.index(item) or not (found[item["id"]][0] and found[twin["id"]][0]):
             continue
-        if not _same_way(g, parts, [item, twin], found, plan.axes, turn, opts) and item["kind"] in PAIRED:
+        if not _same_way(g, parts, [item, twin], found, axes, turn, opts) and item["kind"] in PAIRED:
             for i in (item, twin):
                 if opts.item_choices.get(i["id"], "auto") == "auto":
                     found[i["id"]] = None, "it can't come off the same way on both sides"
+    return found
+
+
+def _without_guests(g, parts, engines: list[dict], found: dict):
+    """The model as (grid, parts) without what sits on the engines and comes off them. A gun
+    that can't come off stays part of its engine."""
+    on = {id(m): e for e in engines for _, m in e["parts"]}
+    names = {e["id"]: e for e in engines}
+    guests, gone = [], set()
+    for name, m in parts:
+        tag, engine = m.metadata.get("item"), m.metadata.get("engine")
+        if id(m) in on or not tag or not engine or engine[0] not in names or tag[0] not in found:
+            continue
+        j = found[tag[0]][0]
+        if j is None:
+            names[engine[0]]["parts"].append((name, m))
+        else:
+            gone.add(id(m))
+            if not any(j is k for k in guests):
+                guests.append(j)
+    if not guests:
+        return g, parts
+    rest = copy.copy(g)
+    rest.v = g.v.copy()
+    for j in guests:
+        rest.v[j.box] &= ~(j.mask | j.gap)
+    return rest, [(n, m) for n, m in parts if id(m) not in gone]
+
+
+def _host(j: Joint, engines: list, g) -> Joint | None:
+    """The engine an item's pin goes into."""
+    for e in engines:
+        if e is not None:
+            deep = j.pin.at - j.axis * np.array([[1.0], [2.0]]) * max(1.0, g.pitch)
+            if _in_cells(e.mask, g.origin + np.array([s.start for s in e.box]) * g.pitch, g.pitch, deep).any():
+                return e
+    return None
+
+
+def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
+    """Decide where each item that should come off leaves the hull."""
+    plan = Plan(opts, ship_axes(opts))
+    turn = plan.axes @ file_turn
+    items = [i for i in items_of(parts).values() if choice(i, opts) != "keep"]
+    engines = [i for i in items if i["kind"] == "engine"]
+    found = _find_joints(g, parts, [i for i in items if i not in engines], plan.axes, turn, opts)
+    if engines:             # what sits on them is off by then
+        rest, others = _without_guests(g, parts, engines, found)
+        found.update(_find_joints(rest, others, engines, plan.axes, turn, opts))
+        for j, _ in found.values():
+            if j and j.item["kind"] != "engine":
+                j.host = _host(j, [found[e["id"]][0] for e in engines if choice(e, opts) == "separate"], g)
     for item in items:
         c, (j, why) = choice(item, opts), found[item["id"]]
         # racks and gear come in pairs: when one side can't come off, neither does the other
@@ -1940,11 +1998,14 @@ def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
             if twin is not None and found[twin["id"]][0] is None:
                 j, why = None, f"{twin['label']} can't come off, so the pair stays"
         if j is None:
-            if "shows" not in why and "inside" not in why:
+            if "shows" not in why and ("inside" not in why or item["kind"] in ("gun", "turret")):
                 plan.kept.append((item["label"], why))
                 log(f"  {item['label']} stays on the hull: {why}")
             continue
         (plan.dropped if c == "remove" else plan.joints).append(j)
+    for j in plan.joints + plan.dropped:
+        if j.host is not None and not any(j.host is k for k in plan.joints):
+            j.host = None
     _tidy_scraps(plan, g)
     if plan.joints:
         log(f"  {len(plan.joints)} item(s) print separately: {', '.join(j.item['label'] for j in plan.joints)}")
@@ -2060,8 +2121,10 @@ def shapes(plan: Plan, g) -> list[Shape]:
     hull.v = plan.hull(g)
     join(hull)
     out = [Shape(hull)]
-    over = []
     rods, posts = list(g.add_local), []
+    over = {id(hull): []}
+    joints = sorted(joints, key=lambda j: j.host is not None)       # an engine before what sits on it
+    home = {}
     pad = max(PAST, math.ceil(plan.opts.min_feature_mm / 2 / g.pitch)) + 2      # flat parts grow by up to that much
     for j in joints:
         first = np.array([s.start for s in j.box])
@@ -2075,34 +2138,45 @@ def shapes(plan: Plan, g) -> list[Shape]:
         middle = [_in_cells(j.mask, g.origin + first * g.pitch, g.pitch, (np.asarray(lo) + hi)[None] / 2)[0] for lo, hi, _ in rods]
         part.add_local = [r for r, on in zip(rods, middle) if on]
         rods = [r for r, on in zip(rods, middle) if not on]
+        if j.host is not None:
+            body, corner = home[id(j.host)]
+        else:
+            body, corner = hull, np.zeros(3, int)
         if j.pin.boss:              # a thicker neck around the pin, on both sides of the cut
             past = PAST * g.pitch
             wall = pin_wall(plan.opts)
             collar, ring = _post(j.pin, -past, j.pin.up + wall, wall), _post(j.pin, -j.pin.down - wall, past, wall)
             part.add_local.append(collar)
-            posts.append(ring)
+            if body is hull:
+                posts.append(ring)
+            else:
+                body.add_local.append(ring)
             at = np.argwhere(np.ones(cells.shape, bool)).reshape(*cells.shape, 3)
             at = part.origin + (at + 0.5) * g.pitch
             above = at @ j.axis > j.offset
             cells |= (collar[2](at[..., 0], at[..., 1], at[..., 2]) < 0) & above
             part.v |= cells
-            i = np.argwhere((ring[2](at[..., 0], at[..., 1], at[..., 2]) < 0) & ~above) + first - pad
-            i = i[((i >= 0) & (i < np.array(g.shape))).all(axis=1)]
-            hull.v[i[:, 0], i[:, 1], i[:, 2]] = True
+            i = np.argwhere((ring[2](at[..., 0], at[..., 1], at[..., 2]) < 0) & ~above) + first - pad - corner
+            i = i[((i >= 0) & (i < np.array(body.v.shape))).all(axis=1)]
+            body.v[i[:, 0], i[:, 1], i[:, 2]] = True
         join(part)
         # from the layer on the cut, both shapes go on a little way past it
         at = np.argwhere(cells)
         at = at[(part.origin + (at + 0.5) * g.pitch) @ j.axis - j.offset < 1.2 * g.pitch]
         layer = np.zeros(cells.shape, bool)
         layer[tuple(at.T)] = True
-        base = _passes(layer, -j.axis, 1.0) & _crop(hull.v, first - pad, cells.shape)
-        up = np.argwhere(_passes(base, j.axis, PAST + 2.0) & ~base) + first - pad
-        over.append(up[((up >= 0) & (up < np.array(g.shape))).all(axis=1)])
+        base = _passes(layer, -j.axis, 1.0) & _crop(body.v, first - pad - corner, cells.shape)
+        up = np.argwhere(_passes(base, j.axis, PAST + 2.0) & ~base) + first - pad - corner
+        over[id(body)].append(up[((up >= 0) & (up < np.array(body.v.shape))).all(axis=1)])
+        home[id(j)], over[id(part)] = (part, first - pad), []
         out.append(Shape(part, j, cells, past=np.argwhere(_passes(layer, -j.axis, PAST + 0.5) & ~cells)))
         out[0].off.append(out[-1])
     hull.add_local = rods + posts
-    out[0].past = np.vstack(over)
-    return out
+    for shape in out:
+        shape.past = np.vstack([shape.past] * (shape.past is not None) + over[id(shape.grid)] + [np.zeros((0, 3), int)]).astype(int)
+    # in the order of the plan's items
+    order = {id(j): n for n, j in enumerate(plan.joints + plan.dropped)}
+    return out[:1] + sorted(out[1:], key=lambda shape: order[id(shape.joint)])
 
 
 def _post(pin: Pin, lo: float, hi: float, wall: float) -> tuple:
@@ -2241,10 +2315,14 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
     paints = paints or [None] * len(meshes)
     pieces: list[Piece] = []
     play = pin_play(plan.opts)
-    away = [p.hole(play, up=False) for j in plan.joints for p in j.pins] + [p.hole(play) for p in (plan.cuts.pins if plan.cuts else [])]
-    for shape, mesh, labels in list(zip(shapes_, meshes, paints))[1:]:
+    away = [p.hole(play, up=False) for j in plan.joints if j.host is None for p in j.pins] \
+        + [p.hole(play) for p in (plan.cuts.pins if plan.cuts else [])]
+    at = {id(shape.joint): mesh for shape, mesh in zip(shapes_[1:], meshes[1:])}
+    from_host: dict[int, list] = {}         # what the items on an engine take out of it
+    done: dict[int, Piece] = {}
+    for shape, mesh, labels in sorted(list(zip(shapes_, meshes, paints))[1:], key=lambda s: s[0].joint.host is None):
         j, g = shape.joint, shape.grid
-        clear = _kept_clear(shape, meshes[0])
+        clear = _kept_clear(shape, at[id(j.host)] if j.host is not None else meshes[0])
         model, mid = model_solid(mesh)
         part = model.trim_by_plane(j.axis.tolist(), float(j.offset)) - _inside_of(clear.copy(), g.origin, g.pitch)
         parts = sorted(part.decompose(), key=lambda s: -s.volume())
@@ -2253,14 +2331,22 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
             continue
         body = Manifold.batch_boolean(parts, OpType.Add) if len(parts) > 1 else parts[0]
         inside = ndimage.binary_fill_holes(_filled(mesh, g.origin, g.shape, g.pitch)) & (clear > 0)
-        away.append(_place(j, inside, g.origin, g.pitch, _back(body, -1, None)[0]))
+        place = _place(j, inside, g.origin, g.pitch, _back(body, -1, None)[0])
+        away.append(place)
+        if j.host is not None:
+            from_host.setdefault(id(j.host), []).append(place)
+            if not any(j is d for d in plan.dropped):
+                from_host[id(j.host)] += [p.hole(play, up=False) for p in j.pins]
         if any(j is d for d in plan.dropped):
             continue
+        for hole in from_host.get(id(j), []):
+            body = body - hole
         level = [(j.axis, float(j.offset))] if abs(j.axis @ j.down) > 0.99 else []
         for p in j.pins:
             body = body + _peg(p, play) if p.peg else body - p.hole(play, down=False)
         m, paint = _back(body, mid, labels, level)
-        pieces.append(Piece(j.item["label"], "item", m, paint, _face_down(j.down)))
+        done[id(j)] = Piece(j.item["label"], "item", m, paint, _face_down(j.down))
+    pieces += [done[id(j)] for j in plan.joints if id(j) in done]
     hull, mid = model_solid(meshes[0])
     if away:
         hull = hull - Manifold.batch_boolean(away, OpType.Add)
