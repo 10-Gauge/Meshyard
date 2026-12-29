@@ -683,7 +683,56 @@ try:
         at = [bind[o.name] @ Vector(c) for o in meshes for c in o.bound_box]
         return tuple(min(p[i] for p in at) for i in range(3)), tuple(max(p[i] for p in at) for i in range(3))
 
+    def carriers_down():
+        """{part: matrix} of ship parts that carry landing gear legs and that the game's gear
+        action leaves somewhere else than the export: the Constellations slide their lower
+        engines forward to land. Everything on such a part goes along as exported, the legs
+        too, which are down already."""
+        def own_place(o):
+            return o.parent.matrix_world.inverted() @ o.matrix_world if o.parent is not None else o.matrix_world.copy()
+
+        above = set()       # what the legs hang from, up to the hull
+        for leg in legs:
+            top, up = None, leg
+            while up is not None:
+                if GEAR_PART.search(up.name):
+                    top = up
+                up = up.parent
+            up = top.parent if top is not None else None
+            while up is not None and up.parent is not None and up.parent.name in bind:
+                if not re.search("(?i)door|hatch", up.name):      # those are open_doors' to open
+                    above.add(up.name)
+                up = up.parent
+        reset()
+        bpy.context.view_layer.update()
+        rest = {n: own_place(bpy.data.objects[n]) for n in above}
+        moved = {}
+        for n, mode in gear_plan(False):
+            reset()
+            try:
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, mode)
+                bpy.context.view_layer.update()
+                for k in above - set(moved):
+                    now = own_place(bpy.data.objects[k])
+                    if max(abs(now[r][3] - rest[k][r][3]) for r in range(3)) > 0.05:
+                        moved[k] = (bpy.data.objects[k].matrix_world @ bind[k].inverted(), n, mode)
+                po.apply_animation_mode_to_package_root(bpy.context, root, n, "none")
+            except Exception:
+                pass
+        reset()
+        out = {}
+        for o in objs if moved else []:
+            up = o
+            while up is not None and up.name not in moved:
+                up = up.parent
+            if up is not None:
+                out[o.name] = moved[up.name][0] @ bind[o.name]
+        for n, mode in sorted({m[1:] for m in moved.values()}):
+            result["clips"].append({"name": n, "mode": mode, "objects": len(out), "carriers": sorted(k for k, m in moved.items() if m[1:] == (n, mode))})
+        return out
+
     doors_open = {}
+    carried_down = {}
     ground_clips = []   # the landing gear action's clips, when they move the ship but not its legs
     if kind in ("gear", "landed") and leg_clips:
         # The landing gear action can play a clip that leaves the legs alone (the Ironclad's
@@ -756,6 +805,7 @@ try:
             # ground: the Apollo folds its belly fins and antennas.
             plan += ground_clips
             doors_open = open_doors()
+            carried_down = carriers_down()
 
     def play(n, mode):
         """Put a clip on the ship; returns the parts it moved. A mounted item's own clip
@@ -912,6 +962,11 @@ try:
             result["objects"][o.name] = {"bind": mat(b), "posed": mat(p),
                                          "source": str(o.get("starbreaker_source_node_name", "") or "")}
     for name, m in doors_open.items():
+        if name not in result["objects"]:
+            o = bpy.data.objects[name]
+            result["objects"][name] = {"bind": mat(bind[name]), "posed": mat(m),
+                                       "source": str(o.get("starbreaker_source_node_name", "") or "")}
+    for name, m in carried_down.items():
         if name not in result["objects"]:
             o = bpy.data.objects[name]
             result["objects"][name] = {"bind": mat(bind[name]), "posed": mat(m),

@@ -480,6 +480,30 @@ def test_the_doors_over_a_turret_are_shut(tmp_path, monkeypatch, fragment, clip,
     assert run(tmp_path, monkeypatch, "closed", objects, {clip: ends}, [_use(clip, "Turret", "Deploy")])["objects"] == {}
 
 
+def test_engines_that_carry_the_legs_go_where_the_ship_lands(tmp_path, monkeypatch):
+    # the Constellations slide their lower engines forward to land; the export has them back
+    hull = Obj("body", 0, 9)
+    pod, wing = Obj("nacelle", 0, 1, hull), Obj("wing", 0, 1, hull)
+    legs = [Obj(f"landing_gear_leg_{i}", -6, 1, Obj(f"hardpoint_landing_gear_{i}", 0, 0, pod, "EMPTY")) for i in range(3)]
+    fan = Obj("fan_cover", 1, 0.5, pod)
+    objects = [hull, pod, wing, fan, *legs, *(leg.parent for leg in legs)]
+    riding = {o.name: o.rest for o in (pod, fan, *legs, *(leg.parent for leg in legs))}
+    down = {n: z + 4 for n, z in riding.items()} | {leg.name: -2.2 for leg in legs}     # legs stretched a bit more
+    clips = {"landing_gear_deploy": ({leg.name: -2 for leg in legs}, down | {"wing": 3})}
+    landed = run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_deploy", "Deploy")])
+    # the engine with all that is on it, legs as exported; not the wing, which carries none
+    assert {n: o["posed"][2][3] for n, o in landed["objects"].items()} == {n: z + 4 for n, z in riding.items()}
+    assert landed["clips"][0]["carriers"] == ["nacelle"] and not landed.get("gear_down")
+    # a door with a leg's hinge on it isn't one (the Gladius)
+    pod.name = "belly_door"
+    clips["landing_gear_deploy"] = ({}, {"belly_door": 4, "fan_cover": 5})
+    assert run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_deploy", "Deploy")])["objects"] == {}
+    pod.name = "nacelle"
+    # one that stays put, or that carries no legs, changes nothing
+    clips["landing_gear_deploy"] = (clips["landing_gear_deploy"][0], {"wing": 3, "nacelle": 0.02})
+    assert run(tmp_path, monkeypatch, "landed", objects, clips, [action("landing_gear_deploy", "Deploy")])["objects"] == {}
+
+
 # ---------- wings, by the game's records ----------
 
 def _record(clips, landed, gear_moves=(), sequence=None):
