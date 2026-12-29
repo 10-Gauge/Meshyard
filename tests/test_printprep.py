@@ -2152,6 +2152,27 @@ def test_a_figures_pins_fit_their_holes(tmp_path, monkeypatch):
         assert _inside(model, ring).all()
 
 
+@pytest.mark.parametrize("stand", ["attached", "peg"])
+def test_a_foot_a_hair_above_the_ground_is_on_the_base_too(tmp_path, monkeypatch, stand):
+    """A kneeling figure's back foot hovered 0.2 to 0.7 mm over the base."""
+    a, b, body = LEGS
+    heel = (0.2, 0.9, 0.1), (0.3, 0.455, 0.2)           # and an arch: this one ends 5 mm above the ground
+    toe = (0.2, 0.892, 0.1), (0.3, 0.454, -0.1)
+    glb = _figure(tmp_path, a, ((0.2, 0.88, 0.3), (0.3, 0.45, 0.05)), heel, toe, body)
+    opts = printprep.PrintOptions(figure=True, stand=stand, size_mm=150, voxel_mm=0.4, format="stl")
+    seen, _ = _bodies(monkeypatch, glb, tmp_path / "out", opts)
+    spec, model = seen["spec"], seen["model"]
+    z = 0.4 + (spec.base_t if stand == "attached" else spec.top_z)
+    if stand == "attached":
+        assert model.body_count == 1
+        z = model.bounds[0][2] + spec.base_t + 0.2
+    mm = 150 / 1.75
+    under = [[x * mm, -y * mm, z] for x in (0.23, 0.37) for y in (-0.05, 0.0, 0.1, 0.2)]
+    holes = printprep.all_posts(spec)
+    under = [q for q in under if all(math.dist(q[:2], h[:2]) > spec.peg_r + 1 for h in holes)]
+    assert len(under) > 4 and _inside(model, under).all()
+
+
 def test_feet_too_small_for_pins_are_glued_on(tmp_path, monkeypatch):
     thin = [((0.03, 0.9, 0.05), (x, 0.45, 0.0)) for x in (-0.2, 0.2)] + [((0.5, 0.9, 0.3), (0, 1.3, 0))]
     glb = _figure(tmp_path, *thin)

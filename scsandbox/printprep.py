@@ -1614,7 +1614,7 @@ def _cached_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None
 
 # the peg is placed on a coarser grid than the print's: seconds, not minutes
 PEG_PREVIEW_VOXEL_MM = 0.5
-PEG_PREVIEW_FIGURE_VOXEL_MM = 0.3    # legs and feet are thin: a coarse grid picks another spot
+PEG_PREVIEW_FIGURE_VOXEL_MM = 0.2    # legs and feet are thin: a coarse grid picks another spot
 PEG_PREVIEW_MAX_VOXELS = 24_000_000
 
 
@@ -2628,6 +2628,7 @@ class StandSpec:
     middle: tuple | None = None   # what the base is centered on (None: the posts)
     feet: bool = False            # a figure's: it stands on the base itself, without a post
     pins: int = 0                 # and has this many pins up into its feet (the posts, then)
+    under: np.ndarray | None = field(default=None, repr=False)     # the grid's columns that end on the base
 
 
 def all_posts(s: StandSpec) -> list[tuple[float, float, float, float | None]]:
@@ -2858,7 +2859,9 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     lo, hi = g.origin, g.origin + np.array(g.shape) * g.pitch
     height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
     floor = low[any_z].min()
-    on_it = any_z & (low <= floor + max(1.5, 0.02 * height) / g.pitch)
+    on_it = any_z & (low <= floor + SOLE_FILL * height / g.pitch)
+    # and what they close off: the hollow in the middle of a sole
+    on_it |= ndimage.binary_fill_holes(on_it) & any_z & (low <= floor + 3 * SOLE_FILL * height / g.pitch)
     under = any_z & (low <= floor + max(1.5, 0.05 * height) / g.pitch)    # with a raised heel or toe
     post_r = float(np.clip(opts.size_mm * 0.03, 3.0, 8.0))
     base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
@@ -2883,12 +2886,39 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     elif opts.stand_base_w_mm <= 0:
         reach = np.linalg.norm(feet - spec.middle, axis=1).max() + FEET_MARGIN_MM
         spec.base_r = max(spec.base_r, min(reach, min(room) / 2))
+    spec.under = on_it
     if opts.stand == "peg":
         _pins_in_the_feet(spec, g, low, on_it, opts, at)
         log(f"  the figure stands on its base, with {spec.pins} pin(s) up into the feet" if spec.pins else
             "  the feet are too small for pins at this size: the figure stands flat on its base, glue it on")
     _balance(spec, g, np.array(ndimage.center_of_mass(g.v)), log)
     return spec
+
+
+def fill_soles(g: Grid, s: StandSpec) -> None:
+    """Fill the thin gaps between a figure's soles and the base when g is meshed. A foot that
+    was a hair above the ground hovered over the base, and an arched sole left an air pocket."""
+    from scipy import ndimage
+    p = g.pitch
+    ii, jj = np.nonzero(s.under)
+    if not len(ii):
+        return
+    (i0, j0), (i1, j1) = np.maximum([ii.min() - 3, jj.min() - 3], 0), (ii.max() + 4, jj.max() + 4)
+    on = s.under[i0:i1, j0:j1]
+    low = np.argmax(g.v[i0:i1, j0:j1], axis=2)
+    # how far outside of the soles' outline, and how high the filling goes: a bit into the foot
+    side = (ndimage.distance_transform_edt(~on) - ndimage.distance_transform_edt(on)) * p
+    side += np.where(on, 0.5, -0.5) * p
+    nearest = ndimage.distance_transform_edt(~on, return_distances=False, return_indices=True)
+    top = (g.origin[2] + (low + 1.5) * p)[tuple(nearest)]
+    a = g.origin[:2] + (np.array([i0, j0]) + 0.5) * p
+
+    def shape(X, Y, z):
+        at = [(X - a[0]) / p, (Y - a[1]) / p]
+        d, t = (ndimage.map_coordinates(q, at, order=1, mode="nearest") for q in (side, top))
+        return np.maximum(np.maximum(d, z - t), s.top_z - g.skin - z)
+    lo = np.array([*(a - p), g.origin[2] - 3 * p])
+    g.add_local.append((lo, np.array([*(a + (np.array(on.shape) + 1) * p), float(top.max()) + 2 * p]), shape))
 
 
 def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray, opts: PrintOptions, at=None) -> None:
@@ -2905,7 +2935,7 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
     layers = int(math.ceil((s.peg_depth + s.peg_r + around) / p)) + 2
     v = g.v[i0:i1, j0:j1, floor:floor + layers].copy()
     on = on_it[i0:i1, j0:j1]
-    v |= on[:, :, None] & (np.arange(v.shape[2]) < low[i0:i1, j0:j1, None] - floor)     # the hollow under a sole
+    v |= on[:, :, None] & (np.arange(v.shape[2]) < low[i0:i1, j0:j1, None] - floor)     # as fill_soles() does
     # how far every cell is from the outside; the ground isn't outside
     v = np.pad(v, ((1, 1), (1, 1), (0, 1)))
     free = ndimage.distance_transform_edt(np.concatenate([np.repeat(v[:, :, :1], pad, axis=2), v], axis=2))[1:-1, 1:-1, pad:-1] * p - p / 2
@@ -2924,6 +2954,9 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
         most = np.where(up <= depth + s.peg_r, free + over, np.inf).min(axis=1)
         return np.minimum(most, s.peg_r)
 
+    foot = ndimage.label(on, np.ones((3, 3)))[0][on]
+    if at and near.any():
+        foot = foot[near]
     best = None
     for depth in np.arange(s.peg_depth, LEAST_PEG_MM - 1e-6, -0.5):
         r = widest(depth)
@@ -2934,11 +2967,13 @@ def _pins_in_the_feet(s: StandSpec, g: Grid, low: np.ndarray, on_it: np.ndarray,
             # the roomiest spot, then the one that is far from it and roomy too
             first = fits[np.argmax(r[fits] + free[fits].min(axis=1, initial=np.inf, where=up <= depth))]
             far = np.hypot(*(spots[fits] - spots[first]).T)
-            apart = max(4 * want, 0.5 * far.max())
-            rest = fits[far >= apart]
+            rest = fits[foot[fits] != foot[first]]              # the other foot
+            both = len(rest) > 0
+            if not both:
+                rest = fits[far >= max(4 * want, 0.5 * far.max())]
             second = [rest[np.argmax(free[rest].min(axis=1, initial=np.inf, where=up <= depth))]] if len(rest) else []
             # two are worth more than a bit of thickness or length
-            score = min(want / 1.5, 1.0 + want / 20) * min(depth / 4.0, 1.0 + depth / 40) * (1.6 if second else 1.0)
+            score = min(want / 1.5, 1.0 + want / 20) * min(depth / 4.0, 1.0 + depth / 40) * (1.6 if both else 1.2 if second else 1.0)
             if best is None or score > best[0]:
                 best = score, want, depth, [first, *second]
     if best is None:
@@ -2992,6 +3027,8 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
 
 
 FEET_MARGIN_MM = 3.0      # of the base around a figure's feet
+SOLE_FILL = 0.007         # of a figure's height: the gap under an arch, a heel or a toe that the
+                          # print fills, so all of the foot is on the base
 SOLES_IN_MM = 0.3         # how deep they go into a base that prints as one with them
 LEAST_PIN_R_MM = 0.8      # the thinnest pin into a foot
 LEAST_PIN_WALL_MM = 0.6   # left around its hole
@@ -3712,6 +3749,8 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
                     keep = socket if keep is None else keep | socket
                 hollow(shape.grid, opts.hollow_mm + closer, keep)
             log(f"  hollowed with {opts.hollow_mm:g} mm walls (add drain holes in your resin slicer)")
+        if spec and spec.feet:
+            fill_soles(g, spec)
         if spec and opts.stand == "peg":
             cut_socket(g, spec)
         meshes = []
