@@ -466,6 +466,28 @@ def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(tmp_path, monkeypatch)
         assert post.max() > split.FILAMENT_R + 0.6 and post.min() > split.FILAMENT_R        # a wall all around the hole
 
 
+def test_a_peg_goes_where_the_hull_is_deep_enough():
+    """A thin wing's edge under one half of a neck: mirrored, the peg finds the same spot."""
+    from types import SimpleNamespace
+    step, z = 0.4, np.array([0, 0, 1.0])
+    lines = [(np.arange(30) - 14.5) * step] * 3
+    view = SimpleNamespace(F=np.eye(3), lines=lines)
+    item = np.zeros((30, 30, 30), bool)
+    item[13:17, 13:17, 15:] = True
+    room = np.zeros((30, 30))
+    room[13:17, 13:17] = 0.4
+    room[14:16, 14:16] = 0.8
+    at = []
+    for half in (slice(None, 17), slice(13, None)):
+        solid = item.copy()
+        solid[:, half, :15] = True
+        solid[:, :, 14] = True
+        pin = split._seat_pin(room, item, solid, 15, step, view, z, 0.0, None, None, 1.6, (None, None), (None, None), 0.5, (0.6,), False, ())
+        assert pin and pin.peg and pin.down >= 1.6
+        at.append(pin.at[1])
+    assert at[0] == pytest.approx(-at[1])
+
+
 def test_the_hull_keeps_its_own_paint_under_a_turret(on_necks):
     parts, g, plan, _ = on_necks
     todo = split.shapes(plan, g)

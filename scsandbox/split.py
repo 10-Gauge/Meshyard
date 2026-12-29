@@ -758,7 +758,8 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     b = np.minimum(np.ceil((hi - g.origin) / p).astype(int) + margin, np.array(g.shape))
     box = tuple(slice(int(s), int(e)) for s, e in zip(a, b))
     # the cut's place is looked for on a copy of at most about 160 cells a side
-    q = max(1, int(math.ceil(max(b - a) / 160)))
+    # (by the item's own size: by the box's, its twin could get another step)
+    q = max(1, int(math.ceil((float(np.max(hi - lo)) / p + 2 * margin) / 160 - 1e-3)))
     near = _look_around(g, mine, parts, box, q)
     gap = near.gap(near.apart <= GAP_MM)
     solid = near.solid & ~gap
@@ -824,6 +825,9 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
         spot = tuple(int(round((x - line[0]) / step)) for x, line in zip(joint[:3, 3] @ view.F[:, :2], view.lines))
         spot = spot if all(0 <= i < n for i, n in zip(spot, t.shape)) else None
     need, snug = max(1, int(round(2.6 / step))), FILAMENT_R + FILAMENT_GAP + wall
+
+    def behind(k):          # a cut that doesn't free a good part of the item loses to one that does
+        return 1.5 * max(0.0, float(c["lost"][k] + c["touch"][k]) - 0.1)
     ways = []
     for k in range(need, t.shape[2] - need):
         if c["lost"][k] > 0.45 or c["stuck"][k] > 0.35 or cost[k] > MOST_COST:
@@ -837,7 +841,8 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
         middle = spot is not None and room[spot] >= snug
         ways.append((cost[k] - 0.2 * min(1.0, (room[spot] if middle else room.max()) / 3.5)
                      + (0.1 if joint is not None and not middle else 0.0)
-                     + (0.03 if room.max() < snug else 0.0), k, room, middle))
+                     + (0.03 if room.max() < snug else 0.0)
+                     + (behind(k) if pegs else 0.0), k, room, middle))
     # the best cut that also has room for a pin; a thin wing gets a shallow one if it must
     corners = np.ones((3, 3, 3))
     rooms: dict[int, np.ndarray] = {}
@@ -880,8 +885,7 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
                     if pin.peg:
                         down = _best_side(t[:, :, k:], view.F, lying=True)
                     rank += 0.3 if pegs and pin.boss else 0.0
-                    # another direction beats one that doesn't free a good part of the item
-                    rank += 1.5 * max(0.0, float(c["lost"][k] + c["touch"][k]) - 0.1)
+                    rank += 0.0 if pegs else behind(k)      # only against other directions
                     return (rank, axis, offset, pin, at is not None, down, second), True
     return None, bool(ways)
 
@@ -896,13 +900,15 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
             continue
         way = np.linalg.svd(at - at.mean(axis=0), full_matrices=False)[2][0]        # the seat's long direction
         along = (at - at.mean(axis=0)) @ way
-        ends = []
-        for end in (at[np.argmin(along)], at[np.argmax(along)]):
-            near = np.hypot(U - view.lines[0][end[0]], W - view.lines[1][end[1]]) <= max(1.0, step)
-            ends.append(_seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near))
-        a, b = ends
-        if a and b and np.linalg.norm(a.at - b.at) >= 4 * a.r:
-            return (a, b) if travel(a) >= travel(b) else (b, a)
+        for inset in (0.0, 0.15, 0.3):          # at its very ends, or further in where there is no depth for them
+            ends = []
+            for end in np.quantile(along, (0, 1)) + np.array([1, -1]) * inset * np.ptp(along):
+                spot = at[np.argmin(np.abs(along - end))]
+                near = np.hypot(U - view.lines[0][spot[0]], W - view.lines[1][spot[1]]) <= max(1.0, step)
+                ends.append(_seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near))
+            a, b = ends
+            if a and b and np.linalg.norm(a.at - b.at) >= 4 * a.r:
+                return (a, b) if travel(a) >= travel(b) else (b, a)
     return pin, None
 
 
@@ -1102,6 +1108,7 @@ def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float,
     there (None: it lies). pegs: how thick a peg of the item's own may be, where there's no
     room for a pin; boss_too: whether its neck may get thicker instead. radii: the pins to try;
     only: the spots it may have."""
+    from scipy import ndimage
     n = int(math.ceil(_ridge_reach(PIN_RADII[0] + PIN_GAP + wall) / step))
     U, W = np.meshgrid(*[np.arange(-n, n + 1) * step] * 2, indexing="ij")
     roofs = [None if d is None else (d @ view.F)[:2] for d in ridges]
@@ -1122,53 +1129,61 @@ def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float,
         if at is not None:
             if not ok[spot]:
                 continue
-            i, j = spot
+            spots = [spot]
         else:
             if not ok.any():
                 continue
             ij = np.argwhere(ok)
-            i, j = ij[np.argmax(room[ok] - 0.1 * step * np.linalg.norm(ij - np.argwhere(room > 0).mean(axis=0), axis=1))]
+            score = room[ok] - 0.1 * step * np.linalg.norm(ij - np.argwhere(room > 0).mean(axis=0), axis=1)
+            spots = [tuple(ij[np.argmax(score)])]
+            # and where the hull is thick enough under it, if it isn't there
+            reach = max(0.0, THIN_NECK - step) if boss else R + wall - step / 2
+            run = np.logical_and.accumulate(sides[1], axis=2).sum(axis=2)
+            depth = ndimage.minimum_filter(run, footprint=U ** 2 + W ** 2 <= reach ** 2, mode="constant", cval=0)[ok] * step - 0.8
+            if depth.max() > 0:
+                good = depth >= min(float(depth.max()), max(least, r) + R)
+                spots.append(tuple(ij[good][np.argmax(score[good])]))
+        for i, j in dict.fromkeys(spots):
+            def deep(v, reach, d=None):     # how far a side is whole this far around the pin, and under the ridge
+                on = U ** 2 + W ** 2 <= reach * reach
+                if d is not None:
+                    x, y = np.abs(U * d[0] + W * d[1]), np.abs(W * d[0] - U * d[1])
+                    on |= (x + y <= reach * math.sqrt(2)) & (x >= y) & (x <= _ridge_reach(reach))
+                u, w = np.nonzero(on)
+                u, w = u + i - n, w + j - n
+                if u.min() < 0 or w.min() < 0 or u.max() >= v.shape[0] or w.max() >= v.shape[1]:
+                    return -1.0
+                return _run(v[u, w].all(axis=0)) * step - 0.8
 
-        def deep(v, reach, d=None):     # how far a side is whole this far around the pin, and under the ridge
-            on = U ** 2 + W ** 2 <= reach * reach
-            if d is not None:
-                x, y = np.abs(U * d[0] + W * d[1]), np.abs(W * d[0] - U * d[1])
-                on |= (x + y <= reach * math.sqrt(2)) & (x >= y) & (x <= _ridge_reach(reach))
-            u, w = np.nonzero(on)
-            u, w = u + i - n, w + j - n
-            if u.min() < 0 or w.min() < 0 or u.max() >= v.shape[0] or w.max() >= v.shape[1]:
-                return -1.0
-            return _run(v[u, w].all(axis=0)) * step - 0.8
-
-        holes = []
-        whole = R + wall - step / 2
-        if peg:                         # nothing but the item has to be around it there
-            if deep(sides[0], max(0.0, r - PEG_OVER - step / 2)) < 0.6:
+            holes = []
+            whole = R + wall - step / 2
+            if peg:                         # nothing but the item has to be around it there
+                if deep(sides[0], max(0.0, r - PEG_OVER - step / 2)) < 0.6:
+                    continue
+                holes.append((min(PEG_ROOT, deep(sides[0], max(0.0, r - PEG_OVER - step / 2)) + 0.4), 0.0))
+            for v, d, stand, reach in list(zip(sides, roofs, stands, (max(0.0, THIN_NECK - step), r) if boss else (whole, whole)))[len(holes):]:
+                depth, cone = deep(v, reach, d if roofed and not boss else None), 0.0
+                if stand is not None:       # it gets a pointed end
+                    if stand is lean:
+                        point, straight = R, depth - R
+                    else:                   # that needs less room around it
+                        point = R - CONE_TIP
+                        straight = min(deep(v, q * reach) - R + max(CONE_TIP, q * R) for q in (1.0, 0.7, 0.4, 0.0))
+                    if printed or straight >= 1.6:
+                        depth, cone = straight + point, point
+                    else:                   # or part of one, in a thin wing
+                        cone = min(max(0.0, depth - 1.6), point)
+                        depth = min(depth, 1.6 + cone)
+                holes.append((min(depth, 9.0, PEG_DEEP if peg else max(4.5, 3 * r)), cone))
+            if peg:
+                if holes[1][0] - holes[1][1] < max(least, r):
+                    continue
+            elif min(depth for depth, _ in holes) < (max(2.0, r) if printed else least) \
+                    or min(depth - cone for depth, cone in holes) < max(least, 0.5 * r):
                 continue
-            holes.append((min(PEG_ROOT, deep(sides[0], max(0.0, r - PEG_OVER - step / 2)) + 0.4), 0.0))
-        for v, d, stand, reach in list(zip(sides, roofs, stands, (max(0.0, THIN_NECK - step), r) if boss else (whole, whole)))[len(holes):]:
-            depth, cone = deep(v, reach, d if roofed and not boss else None), 0.0
-            if stand is not None:       # it gets a pointed end
-                if stand is lean:
-                    point, straight = R, depth - R
-                else:                   # that needs less room around it
-                    point = R - CONE_TIP
-                    straight = min(deep(v, q * reach) - R + max(CONE_TIP, q * R) for q in (1.0, 0.7, 0.4, 0.0))
-                if printed or straight >= 1.6:
-                    depth, cone = straight + point, point
-                else:                   # or part of one, in a thin wing
-                    cone = min(max(0.0, depth - 1.6), point)
-                    depth = min(depth, 1.6 + cone)
-            holes.append((min(depth, 9.0, PEG_DEEP if peg else max(4.5, 3 * r)), cone))
-        if peg:
-            if holes[1][0] - holes[1][1] < max(least, r):
-                continue
-        elif min(depth for depth, _ in holes) < (max(2.0, r) if printed else least) \
-                or min(depth - cone for depth, cone in holes) < max(least, 0.5 * r):
-            continue
-        c = np.asarray(at, float) if at is not None else view.F[:, 0] * view.lines[0][i] + view.F[:, 1] * view.lines[1][j]
-        depths, cones = zip(*holes)
-        return Pin(c + axis * (offset - axis @ c), axis, r, *depths, boss, tuple(d if roofed else None for d in ridges), cones, lean, peg)
+            c = np.asarray(at, float) if at is not None else view.F[:, 0] * view.lines[0][i] + view.F[:, 1] * view.lines[1][j]
+            depths, cones = zip(*holes)
+            return Pin(c + axis * (offset - axis @ c), axis, r, *depths, boss, tuple(d if roofed else None for d in ridges), cones, lean, peg)
     return None
 
 
@@ -1884,7 +1899,7 @@ def _alike(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.n
     r = min(j.pin.r for j in both)
     for model in sorted(both, key=lambda j: j.cost)[:2 if pair[0]["kind"] == "engine" else 1]:
         now = [find_joint(g, parts, i, axes, turn, opts, way=j.axis, like=(model.offset, r))[0] for i, j in zip(pair, both)]
-        if None in now or abs(now[0].offset - now[1].offset) > 2 * g.pitch:
+        if None in now or abs(now[0].offset - now[1].offset) > 2 * g.pitch + 1e-3:
             continue
         if now[0].pin.r != now[1].pin.r:
             r = min(j.pin.r for j in now)
