@@ -69,7 +69,8 @@ CONE_TIP = 0.2                     # radius left at the pointed end of a hole
 STANDS, UPRIGHT = 0.77, 0.985      # how far (cosine) a hole may lean and still get a pointed end, or one on its middle
 END_PLAY = 0.4                     # how far a pin stays away from the end of its hole
 PIN_POINT = 0.5                    # how much of its radius a printed pin loses toward its ends
-PEG_RADII = (1.2, 1.0, 0.8, 0.6)    # the peg a small gun gets of its own, instead of a pin
+PEG_RADII = (1.2, 1.0, 0.8, 0.6)     # the peg a small gun gets of its own, instead of a pin
+THIN_PEG = 0.5                       # and the one it gets where a thicker one would only go in a millimeter
 PEG_OVER = 0.25                    # how much thicker than its neck that peg may be, each side
 PEG_ROOT = 1.2                     # how far that peg goes into the gun, so the two are one
 PEG_DEEP = 5.0                     # and how deep its hole in the hull is at most
@@ -846,7 +847,8 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
     tries = [(1.6, ()), (1.2, ())]
     if pegs:
         strong = tuple(r for r in pegs if r > 0.7) or pegs
-        tries = [(3.0, strong), (1.6, strong), (1.6, pegs), (1.2, pegs), *tries]
+        thin = (THIN_PEG,) if THIN_PEG >= wall else ()
+        tries = [(3.0, strong), (1.6, strong), (1.6, pegs), *([(1.6, thin)] if thin else []), (1.2, pegs), *tries]
     for least, some in tries:
         for rank, k, room, middle in sorted(ways, key=lambda w: w[:2]):
             if some and least > 1.2 and rank > first + 0.1:
