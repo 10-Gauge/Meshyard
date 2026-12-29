@@ -61,6 +61,73 @@ def test_clip_paths_follow_their_folder():
     assert gearclips.clip_paths(xml) == {"vtol_deploy": "Animations/Bird/bird_vtol.caf"}
 
 
+def _params(*clips):
+    return ('<Params><AnimationList><Animation name="#filepath" path="Animations/Bird"/>'
+            + "".join(f'<Animation name="{n}" path="{p}"/>' for n, p in clips) + "</AnimationList></Params>")
+
+
+def test_the_last_file_counts_for_a_clip_listed_twice():
+    # the Constellation's third and fourth leg
+    xml = _params(("landing_gear_deploy", "leg_compress.caf"), ("landing_gear_compress", "leg_compress.caf"),
+                  ("Landing_Gear_Deploy", "leg_deploy.caf"))
+    assert gearclips.clip_paths(xml) == {"landing_gear_deploy": "Animations/Bird/leg_deploy.caf",
+                                         "landing_gear_compress": "Animations/Bird/leg_compress.caf"}
+    assert gearclips.doubled_clips(xml) == {"landing_gear_deploy": "Animations/Bird/leg_deploy.caf"}
+    # the same file twice is nothing to put right
+    assert gearclips.doubled_clips(_params(("a", "x.caf"), ("a", "X.caf"))) == {}
+
+
+def _two_legs(tmp_path, monkeypatch, second):
+    """A rig whose second leg came out with the moves of another file, and the game's files."""
+    legs = [f"Objects/Ships/LandingGear/leg_{i}.cga" for i in (1, 2)]
+    game = {"Data/" + legs[0].replace(".cga", ".chrparams"): _params(("landing_gear_deploy", "leg_1_deploy.caf")).encode(),
+            "Data/" + legs[1].replace(".cga", ".chrparams"): second.encode(),
+            "Data/Animations/Bird/leg_2_deploy.caf": _caf([(HALF, 0, 0, HALF), (0, 0, 0, 1)], (-2, 3))}
+    runs = []
+
+    def extract(_settings, _command, _install, out, regex):
+        runs.append(regex)
+        for path, data in game.items():
+            if gearclips.re.search(regex, path):
+                file = tmp_path / "work" / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+
+    monkeypatch.setattr(gearclips.tools, "run", extract)
+    clip = {"name": "landing_gear_deploy", "sidecar": "c0.json", "frame_count": 7,
+            "sources": [{"skeleton_path": legs[0], "frame_count": 7}, {"skeleton_path": legs[1], "frame_count": 5}]}
+    wrong = {"rotation": [[1, 0, 0, 0]], "rotation_time": [5], "position": [], "position_time": [], "source": 1}
+    bones = {"0x1": {"source": 0}, f"0x{zlib.crc32(BONE.encode()):X}": wrong, "0x2": wrong}
+    (tmp_path / "work").mkdir()
+    (tmp_path / "c0.json").write_text(json.dumps({**clip, "bones": bones}))
+    (tmp_path / "scene.json").write_text(json.dumps({"root_entity": {"animations": [clip]}}))
+    return runs
+
+
+def test_a_leg_made_from_the_first_of_two_files_gets_the_last(tmp_path, monkeypatch):
+    runs = _two_legs(tmp_path, monkeypatch, _params(("landing_gear_deploy", "leg_2_compress.caf"), ("landing_gear_deploy", "leg_2_deploy.caf")))
+    fix = lambda: gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work", log=lambda *_: None)  # noqa: E731
+    assert fix() == 1 and len(runs) == 2
+    side = json.loads((tmp_path / "c0.json").read_text())
+    clip = json.loads((tmp_path / "scene.json").read_text())["root_entity"]["animations"][0]
+    # the other leg keeps its bones, this one has only what the last file moves
+    assert side["bones"].pop("0x1") == {"source": 0}
+    (bone,) = side["bones"].values()
+    assert bone["source"] == 1 and np.allclose(bone["position"], [(0.5, 0.25, -2), (0.5, 0.25, 3)], atol=1e-4)
+    for d in (side, clip):
+        assert d["frame_count"] == 9 and [s["frame_count"] for s in d["sources"]] == [7, 9]
+    # a second time there is nothing left to change
+    before = (tmp_path / "c0.json").read_bytes(), (tmp_path / "scene.json").read_bytes()
+    assert fix() == 0
+    assert before == ((tmp_path / "c0.json").read_bytes(), (tmp_path / "scene.json").read_bytes())
+
+
+def test_legs_whose_clips_are_listed_once_are_left_alone(tmp_path, monkeypatch):
+    runs = _two_legs(tmp_path, monkeypatch, _params(("landing_gear_deploy", "leg_2_deploy.caf")))
+    assert gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work") == 0
+    assert len(runs) == 1        # one look at the lists, no clips read
+
+
 def _rig(tmp_path, sources):
     scene = tmp_path / "scene.json"
     clip = {"name": "animations/ships/bird_vtol_deploy.caf", "sidecar": "animations/c0.json", "frame_count": 5,

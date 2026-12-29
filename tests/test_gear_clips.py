@@ -55,8 +55,9 @@ class Obj(dict):
         self.matrix_world = Mat(xyz)
 
 
-def run(tmp_path, monkeypatch, kind, objects, clips, listed):
+def run(tmp_path, monkeypatch, kind, objects, clips, listed, wing_ends=None):
     """clips: {name: ({object: z at the first frame}, {object: z at the last frame})}"""
+    (tmp_path / "wing_ends.json").write_text(json.dumps({"clips": wing_ends}) if wing_ends is not None else "not json")
     root = Obj("package", 0, 0, kind="EMPTY")
     root["starbreaker_package_root"] = True
     objects = [root, *objects]
@@ -395,3 +396,177 @@ def test_doors_stay_shut_when_the_parts_leave_doubt(tmp_path, monkeypatch, nose)
     listed = [action("landing_gear_deploy", "Deploy")]
     landed = run(tmp_path, monkeypatch, "landed", [*_nose(**nose), Obj("flap", 0, 0.1)], clips, listed)
     assert "doors_swung" not in landed and "LG_door_front_L" not in landed["objects"]
+
+
+def _with_bones(tmp_path, listed, bones):
+    for i, (clip, names) in enumerate(zip(listed, bones)):
+        clip["sidecar"] = f"c{i}.json"
+        (tmp_path / clip["sidecar"]).write_text(json.dumps({"bones": {n: {} for n in names}}))
+    return listed
+
+
+def _pod_ship():
+    """The older Constellations: the legs hang under engines that the gear action also moves."""
+    hull = Obj("body", 0, 9)
+    pod = Obj("nacelle", 0, 1, hull)
+    legs = [Obj(f"landing_gear_leg_{i}", -6, 1, pod) for i in range(3)]
+    names = [leg.name for leg in legs]
+    clips = {"nacelle_deploy": ({"nacelle": 0.4, "fin": 1} | {n: -5.6 for n in names}, {}),
+             "landing_gear_deploy": ({n: -2 for n in names}, {})}
+    return [hull, pod, *legs, Obj("fin", 0, 1, hull)], names, clips
+
+
+def test_legs_fold_with_the_engines_they_hang_under(tmp_path, monkeypatch):
+    objects, legs, clips = _pod_ship()
+    listed = _with_bones(tmp_path, [action(n, "Deploy", "Retract") for n in clips], [["0x1"], ["0x2", "0x3"]])
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, listed)
+    assert {n: up["objects"][n]["posed"][2][3] for n in (*legs, "nacelle")} == {n: -2 for n in legs} | {"nacelle": 0.4}
+    assert [(c["name"].split(":")[-1], c.get("layered")) for c in up["clips"]] == [("nacelle_deploy", None), ("landing_gear_deploy", True)]
+
+
+def test_the_other_half_of_a_gear_clip_is_not_vtol(tmp_path, monkeypatch):
+    # it swung the older Taurus's engines, and the legs under them, a second time for flight
+    objects = [Obj("body", 0, 9), Obj("nacelle", 0, 1)]
+    clips = {"nacelle_bottom_deploy": ({"nacelle": 2}, {}), "nacelle_bottom_retract": ({}, {"nacelle": 2})}
+    other = {"name": "nacelle_bottom_retract", "fragments": [{"fragment": "Unused", "frag_tags": []}]}
+    listed = [action("nacelle_bottom_deploy", "Deploy"), other]
+    assert run(tmp_path, monkeypatch, "flight", objects, clips, listed)["objects"] == {}
+    # without a gear action for its twin it is an ordinary thruster clip
+    assert set(run(tmp_path, monkeypatch, "flight", objects, clips, [other])["objects"]) == {"nacelle"}
+
+
+@pytest.mark.parametrize("bones", [[["0x1", "0x2"], ["0x2"]], [[], ["0x2"]], [["0x1"], []]])
+def test_clips_that_share_a_bone_or_dont_say_are_not_laid_on_top(tmp_path, monkeypatch, bones):
+    objects, legs, clips = _pod_ship()
+    listed = _with_bones(tmp_path, [action(n, "Deploy") for n in clips], bones)
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, listed)
+    assert [c["name"] for c in up["clips"]] == ["fragment:0:nacelle_deploy"]
+
+
+def test_a_clip_outside_the_gear_action_is_not_laid_on_top(tmp_path, monkeypatch):
+    objects, legs, clips = _pod_ship()
+    listed = [action("nacelle_deploy", "Deploy"),
+              {"name": "landing_gear_deploy", "fragments": [{"fragment": "Other", "frag_tags": ["Deploy"]}]}]
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, _with_bones(tmp_path, listed, [["0x1"], ["0x2"]]))
+    assert [c["name"] for c in up["clips"]] == ["fragment:0:nacelle_deploy"]
+
+
+# ---------- wings, by the game's records ----------
+
+def _record(clips, landed, gear_moves=(), sequence=None):
+    """A ship's record: {clip: variable}, the end each variable has when landed, and how the
+    landing gear gets there: straight away (gear_moves: its states that set the clip), or by
+    a sequence that presses the wings' own switch (sequence: the states that play it)."""
+    names = list(clips)
+    other = {v: 1 - e for v, e in landed.items()}
+
+    def state(mark, ends, **more):
+        return {"_Type_": "SInteractionState", "_Pointer_": mark, "EnterEventDispatchers": [
+            {"_Type_": "AnimationSetVariable", "variable": f"_PointsTo_:{v}", "value": float(e)} for v, e in ends.items()], **more}
+
+    def turn(switch, to):
+        return {"_Type_": "SInteractionStateTransition", "Interaction": f"_PointsTo_:{switch}", "NextState": f"_PointsTo_:{to}"}
+
+    gear = {k: state(f"gear_{k}", (landed if k.startswith("deploy") else other) if k in gear_moves else {}) for k in
+            ("deploying", "deployed", "retracting", "retracted")}
+    for k in sequence or ():
+        gear[k]["EnterStatePlaySequence"] = "_PointsTo_:" + ("seq_in" if k.startswith("deploy") else "seq_out")
+    return {"_RecordValue_": {"Components": [
+        {"variables": [{"_Pointer_": v, "_Type_": "AnimationFloatVariable", "range": {"maximum": 1.0}} for v in landed],
+         "animations": [{"_Type_": "AnimationMovement", "variable": f"_PointsTo_:{clips[n]}", "animationName": n} for n in names]},
+        {"SharedInteractions": [{"_Type_": "SSharedInteractionParams", "_Pointer_": "in", "Name": "TuckIn"},
+                                {"_Type_": "SSharedInteractionParams", "_Pointer_": "out", "Name": "SpreadOut"}]},
+        {"tasks": [{"_Pointer_": "task_in", "interaction": "TuckIn"}, {"_Pointer_": "task_out", "interaction": "SpreadOut"}]},
+        {"StateTypes": [
+            {"_Type_": "SInteractionStateType", "StateTypeName": "Anything", "States": [
+                # on its way in, then in: only the last one counts
+                state("going_in", {}, StateAutoChange={"NextState": "_PointsTo_:is_in"}, Interactions=[turn("out", "is_out")]),
+                state("is_in", landed, Interactions=[turn("out", "is_out")]),
+                state("is_out", other, Interactions=[turn("in", "going_in")])]},
+            {"_Type_": "SInteractionStateType", "StateTypeName": "Gear", "States": list(gear.values()), "StateModifiers": [
+                {"_Type_": "LandingGearStateModifier", **{k: f"_PointsTo_:gear_{k}" for k in gear}}]}]},
+        {"sequences": [{"_Pointer_": f"seq_{k}", "taskEntries": [{"task": f"_PointsTo_:task_{k}"}]} for k in ("in", "out")]}]}}
+
+
+EVERY = ("deploying", "deployed", "retracting", "retracted")
+
+
+def test_the_gear_state_tells_the_landed_end():
+    from scsandbox import wingends
+    # the Zeus: the wings' own record sets the clip with the gear
+    assert wingends.clip_ends(_record({"wings_deploy": "v"}, {"v": 1}, gear_moves=EVERY)) == {
+        "wings_deploy": {"landed": 1, "with_gear": True}}
+    # the Scorpius: the gear plays a sequence both ways
+    assert wingends.clip_ends(_record({"wings_deploy": "v"}, {"v": 0}, sequence=EVERY)) == {
+        "wings_deploy": {"landed": 0, "with_gear": True}}
+    # the Reliant: two clips, and only landing moves the wings by itself
+    assert wingends.clip_ends(_record({"x_wings_deploy": "a", "x_wings_retract": "b"}, {"a": 1, "b": 0}, sequence=["deploying"])) == {
+        "x_wings_deploy": {"landed": 1, "with_gear": False}, "x_wings_retract": {"landed": 0, "with_gear": False}}
+
+
+def test_records_that_say_nothing_about_the_wings():
+    from scsandbox import wingends
+    assert wingends.clip_ends(_record({"wings_deploy": "v"}, {"v": 1})) == {}         # not tied to the gear
+    assert wingends.clip_ends(_record({"vent_deploy": "v"}, {"v": 1}, gear_moves=EVERY)) == {}
+    assert wingends.clip_ends({}) == {}
+
+
+def _clip(name, *skeletons):
+    return {"name": name, "sources": [{"skeleton_path": s} for s in skeletons]}
+
+
+def test_wings_that_are_items_have_their_own_records():
+    from scsandbox import wingends
+    wing = _record({"wings_deploy": "v"}, {"v": 1}, gear_moves=EVERY)
+    wing["_RecordValue_"]["Components"].append({"Geometry": {"path": "Objects/Ship/Wing_Left.cga"}})
+    other = _record({"wings_deploy": "v"}, {"v": 0}, gear_moves=EVERY)
+    other["_RecordValue_"]["Components"].append({"Geometry": {"path": "Objects/Drone/Drone.cga"}})
+    clips = [_clip("wings_deploy", "Objects/Ship/Wing_Left.cga", "Objects/Ship/Wing_Right.cga"), _clip("landing_gear_deploy")]
+    ends = wingends.for_clips(clips, {}, lambda: [other, wing])
+    assert ends == {"wings_deploy": {"landed": "snap_last", "flight": "snap_first", "with_gear": True}}
+    # two that disagree about the same clip: its name decides
+    other["_RecordValue_"]["Components"][-1]["Geometry"]["path"] = "Objects/Ship/Wing_Right.cga"
+    assert wingends.for_clips(clips, {}, lambda: [other, wing]) == {}
+    # the items aren't read when the ship has no wing clip, or its own record has them all
+    assert wingends.for_clips(clips[1:], {}, lambda: pytest.fail("no wings")) == {}
+    ship = _record({"wings_deploy": "v"}, {"v": 0}, sequence=EVERY)
+    assert wingends.for_clips(clips, ship, lambda: pytest.fail("known"))["wings_deploy"]["landed"] == "snap_first"
+
+
+def test_a_missing_or_odd_record_never_stops_a_pose(tmp_path, monkeypatch):
+    from scsandbox import wingends
+    scene = tmp_path / "scene.json"
+    scene.write_text(json.dumps({"root_entity": {"animations": [_clip("wings_deploy")]}}))
+    said = []
+    monkeypatch.setattr(wingends.loadout, "_read", lambda inst, rel: None)
+    wingends.save(None, {"record_path": "gone.json"}, scene, said.append)
+    odd = _record({"wings_deploy": "v"}, {"v": 1}, gear_moves=EVERY)
+    odd["_RecordValue_"]["Components"][3]["StateTypes"][0]["States"] = 5
+    monkeypatch.setattr(wingends.loadout, "_read", lambda inst, rel: odd)
+    wingends.save(None, {"record_path": "odd.json"}, scene, said.append)
+    assert len(said) == 2 and not (tmp_path / wingends.FILE).exists()
+    # and once it's worked out, it isn't again
+    monkeypatch.setattr(wingends.loadout, "_read", lambda inst, rel: _record({"wings_deploy": "v"}, {"v": 1}, gear_moves=EVERY))
+    wingends.save(None, {"record_path": "ship.json"}, scene, said.append)
+    monkeypatch.setattr(wingends.loadout, "_read", lambda inst, rel: pytest.fail("read twice"))
+    wingends.save(None, {"record_path": "ship.json"}, scene, said.append)
+    assert json.loads((tmp_path / wingends.FILE).read_text())["clips"]["wings_deploy"]["landed"] == "snap_last"
+    assert len(said) == 2
+
+
+@pytest.mark.parametrize("with_gear", [True, False])
+def test_the_record_wins_over_the_wing_clips_name(tmp_path, monkeypatch, with_gear):
+    # the Zeus: "wings_deploy" ends upright, landed, where its name says spread for flight
+    objects, legs = ship(leg_z=-6)
+    objects.append(Obj("wing_tip", 1, 1))
+    clips = {"landing_gear_deploy": ({n: -2 for n in legs}, {}), "ship_wings_deploy": ({"wing_tip": 3}, {})}
+    listed = [action("landing_gear_deploy", "Deploy"),
+              {"name": "ship_wings_deploy", "fragments": [{"fragment": "Wings", "frag_tags": ["Deploy"]}]}]
+    ends = {"ship_wings_deploy": {"landed": "snap_last", "flight": "snap_first", "with_gear": with_gear}}
+    poses = {k: run(tmp_path, monkeypatch, k, objects, clips, listed, ends)["objects"] for k in ("landed", "flight", "gear")}
+    assert poses["landed"] == {}
+    assert poses["flight"]["wing_tip"]["posed"][2][3] == 3
+    assert set(legs) <= set(poses["gear"]) and ("wing_tip" in poses["gear"]) == with_gear
+    # without the record, by name as before
+    assert set(run(tmp_path, monkeypatch, "landed", objects, clips, listed)["objects"]) == {"wing_tip"}
+    assert "wing_tip" not in run(tmp_path, monkeypatch, "gear", objects, clips, listed)["objects"]

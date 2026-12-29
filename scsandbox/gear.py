@@ -33,10 +33,10 @@ from pathlib import Path
 
 import numpy as np
 
-from . import blendertools, gearclips, itemclips, models, tools
+from . import blendertools, gearclips, itemclips, models, tools, wingends
 from .installs import Install
 
-POSE_VERSION = 28
+POSE_VERSION = 29
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
@@ -189,15 +189,17 @@ def _rig_outdated(out: Path) -> bool:
 
 
 def _add_gear_clips(install: Install, settings: dict, out: Path, scene: Path, log=print) -> None:
-    """Fill in the landing gear clips a rig's export left out, once per rig."""
+    """Put right the landing gear clips a rig's export left out or took from the wrong file,
+    once per rig."""
     mark = out / gearclips.ADDED
     if mark.exists() and mark.read_text(encoding="utf-8").strip() == gearclips.VERSION:
         return
     try:
         with tempfile.TemporaryDirectory(prefix="meshyard-clips-") as work:
+            gearclips.use_last_listed(install, settings, Path(_long(scene)), Path(work), log)
             gearclips.add_missing(install, settings, Path(_long(scene)), Path(work), log)
     except (tools.ToolError, OSError, ValueError) as e:
-        log(f"couldn't look for landing gear clips the export left out: {str(e)[-300:]}")
+        log(f"couldn't check the export's landing gear clips: {str(e)[-300:]}")
         return
     mark.write_text(gearclips.VERSION, encoding="utf-8")
 
@@ -230,6 +232,7 @@ def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str
             raise tools.ToolError(f"StarBreaker wrote no scene.blend under {out}")
         shorten_clip_files(scenes[0].with_name("scene.json"))
         _add_gear_clips(install, settings, out, scenes[0].with_name("scene.json"), log)
+        wingends.save(install, asset, Path(_long(scenes[0].with_name("scene.json"))), log)
         raw = out / f"{kind}_pose_raw.json"
         log({"gear": "posing the landing gear up", "weapons_out": "deploying the weapons",
              "weapons_in": "stowing the weapons", "landed": "folding the ship into its landed shape",
@@ -679,6 +682,46 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                 k = parent.get(k)
             return "door" not in names[0].lower() and any(GEAR_PART.search(n) for n in names)
 
+        def moved_by(k):
+            """The move that takes a part to its new place, its own or one from above."""
+            while k is not None and k not in target:
+                k = parent.get(k)
+            return np.eye(4) if k is None else target[k] @ np.linalg.inv(world[k])
+
+        def leg_top(k):
+            """The top part of the landing gear that k belongs to, below the ship's mount for it."""
+            top = None
+            while k is not None:
+                nm = nodes[k].get("name", "")
+                if GEAR_PART.search(nm) and not GEAR_MOUNT.search(nm):
+                    top = k
+                k = parent.get(k)
+            return top
+
+        # Legs under a part that moves with the gear (the lower engines of the older
+        # Constellations) go along with it, folded or not. What no clip folds there goes
+        # inside: a whole leg when others on the same part do fold, and a piece of a folding
+        # leg that is left standing below it.
+        left_out: set = set()
+        if hide_gear:
+            legs_on: dict = {}      # the part that carries them -> {leg: [(piece, does it fold?)]}
+            for k in order:
+                if nodes[k].get("mesh") is None or not gear_part(k) or stays_out(k):
+                    continue
+                top = leg_top(k)
+                move = np.eye(4) if top is None else moved_by(parent.get(top))
+                if np.allclose(move, np.eye(4), atol=0.01):
+                    continue
+                mount = parent.get(top)
+                legs_on.setdefault(parent.get(mount, mount), {}).setdefault(top, []).append(
+                    (k, not np.allclose(moved_by(k), move, atol=0.01)))
+            for legs in legs_on.values():
+                if not any(folds for pieces in legs.values() for _, folds in pieces):
+                    continue
+                for pieces in legs.values():
+                    lows = {k: pts @ up for k, _ in pieces if len(pts := placed(k, moved_by(k) @ world[k]))}
+                    floor = min((lows[k].min() for k, folds in pieces if folds and k in lows), default=np.inf)
+                    left_out |= {k for k, folds in pieces if not folds and k in lows and lows[k].min() < floor - 0.05}
         skins = doc.get("skins", [])
         for k in order:
             sk = nodes[k].get("skin")
@@ -694,7 +737,7 @@ def apply_pose(glb: Path, out: Path, pose: dict, log=print, hide_gear: bool = Tr
                     bent.append(k)
             elif hide_gear and gear_part(k) and any(follows(j) for j in skins[sk].get("joints", [])):
                 hidden_parts.add(k)
-        drop = set(hidden_parts)
+        drop = hidden_parts | left_out
         for item in {gear_item(j) for k in hidden_parts for j in [k, *skins[nodes[k]["skin"]].get("joints", [])]} - {None}:
             drop |= crumbs(item)
         for h in hidden:
