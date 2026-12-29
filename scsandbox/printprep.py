@@ -1027,14 +1027,18 @@ class SurfacePaint:
     def _untinted(self, centers, lab, weight):
         """(the filament colors without the tint of small parts in quite another color, which
         source colors those are)."""
-        L, centers, odd = _lab(self.colors), centers.copy(), self._other_colors(centers, lab, weight)
+        L, F, centers, odd = _lab(self.colors), _lab(centers), centers.copy(), self._other_colors(centers, lab, weight)
         for f in np.unique(lab[odd]):
             ids = np.nonzero((lab == f) & (weight > 0))[0]
             alike = np.hypot(*(L[ids, None] - L[None, ids])[..., 1:].T) < OTHER_DE
-            most = alike[np.argmax(alike @ weight[ids])]
+            # it is for what would look worst in the others: a 315p has as much dark gray as
+            # blue, and only the gray is about right in black
+            other = _apart(L[ids, None], np.delete(F, f, axis=0)[None]).min(axis=1, initial=100.0)
+            need = weight[ids] * (1 + other ** 2)
+            most = alike[np.argmax(alike @ need)]
             # (tinted enough, it is none of its colors: the blue stripes of a white 315p, with
             # some brown in the same filament, all blended in and left it without any use)
-            keep = ids[~odd[ids]] if weight[ids[~odd[ids]]].sum() >= weight[ids[most]].sum() / 2 else ids[most]
+            keep = ids[~odd[ids]] if need[~odd[ids]].sum() >= need[most].sum() / 2 else ids[most]
             centers[f] = np.average(self.colors[keep], axis=0, weights=weight[keep])
         return centers, self._other_colors(centers, lab, weight)
 

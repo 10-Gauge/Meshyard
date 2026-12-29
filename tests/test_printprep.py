@@ -1893,13 +1893,21 @@ def test_a_little_brown_does_not_take_the_filament_of_light_gray():
     assert paint.hexes[slot[stripes]] == "#400D0D"
 
 
-def test_a_filament_shows_the_color_it_has_most_of():
+def test_a_filament_shows_the_color_that_needs_it_most():
     """The white and blue 315p: some brown shared a filament with the blue of its stripes. The mix
     was so far off that all of them blended in, and no part of the print was blue."""
     blue, brown = (38, 34, 158), [(98, 86, 66), (126, 95, 64), (92, 92, 92)]
     shares = {(250, 250, 250): 64.15, (13, 13, 13): 9.93, (22, 22, 22): 2.3, (174, 174, 174): 6.45, (138, 140, 142): 2.74,
               (182, 169, 149): 2.12, (200, 200, 200): 0.89, (66, 56, 56): 1.37, (61, 61, 61): 0.66, blue: 4.02,
               **dict(zip(brown, (0.79, 0.29, 0.18)))}
+    for colors in (4, 5, 6):
+        paint, slot = _palette(shares, colors)
+        assert paint.hexes[slot[blue]] == "#26229E" and not paint.odd[list(shares).index(blue)]
+    # at 100 mm there's a little more of the grays and browns than of the blue: they look about
+    # right in black, and still the filament went to them
+    shares = {(250, 250, 250): 64.43, (13, 13, 13): 10.48, (174, 174, 174): 6.59, blue: 3.82, (22, 22, 22): 2.29, (138, 140, 142): 1.81,
+              (182, 169, 149): 1.79, (66, 56, 56): 1.53, (200, 200, 200): 0.87, (98, 86, 66): 0.8, (61, 61, 61): 0.68, (126, 95, 64): 0.28,
+              (64, 64, 64): 0.28, (50, 50, 50): 0.24, (110, 110, 110): 0.24, (64, 64, 69): 0.16, (34, 34, 34): 0.1, (108, 108, 108): 0.18}
     for colors in (4, 5, 6):
         paint, slot = _palette(shares, colors)
         assert paint.hexes[slot[blue]] == "#26229E" and not paint.odd[list(shares).index(blue)]
