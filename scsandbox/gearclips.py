@@ -5,7 +5,12 @@ database the game doesn't ship and keep the clips as loose .caf files (the Prowl
 the export then has no clip for that item at all. Its half of the ship's own clips goes
 missing with it: the Prowler's long wing feathers swing back as the engines leave VTOL mode,
 and without theirs they pointed inward. Those halves are read here from the loose files and
-added to the exported clips, the way StarBreaker does it for every other item."""
+added to the exported clips, the way StarBreaker does it for every other item.
+
+A .chrparams can also name one clip twice, with different files. The last one is meant: the
+third and fourth leg of the Constellation have "landing_gear_deploy" once as their compress
+clip and then, further down, as the real one. StarBreaker goes by the first, and those legs
+stayed out with the gear up. Their half of the clip is read again from the last file."""
 from __future__ import annotations
 
 import json
@@ -20,7 +25,9 @@ from . import models, tools
 
 GEAR_SKIN = re.compile(r"(?i)landing_?gear.*\.(skin|chr)$")
 ADDED = "gear_clips.txt"      # beside a rig whose missing gear clips were looked for
-VERSION = "1"
+VERSION = "2"
+# the skeleton of a landing gear item, as a clip's sources name it
+GEAR_SKELETON = re.compile(r"(?i)landing_?gear.*\.(skin|chr|cga)$")
 
 
 def _stem(path: str) -> str:
@@ -107,8 +114,19 @@ def read_caf(data: bytes) -> dict[int, dict]:
 
 
 def clip_paths(chrparams: str) -> dict[str, str]:
-    """{clip name: its .caf in the game files} from a .chrparams as XML."""
-    out, folder = {}, ""
+    """{clip name: its .caf in the game files} from a .chrparams as XML. The last one counts
+    where a name is there twice."""
+    return {name: paths[-1] for name, paths in _listed(chrparams).items()}
+
+
+def doubled_clips(chrparams: str) -> dict[str, str]:
+    """The same for only the names a .chrparams gives to more than one file."""
+    return {name: paths[-1] for name, paths in _listed(chrparams).items() if len({p.lower() for p in paths}) > 1}
+
+
+def _listed(chrparams: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    folder = ""
     for el in ET.fromstring(chrparams).iter():
         name, path = el.get("name"), el.get("path")
         if el.tag.lower() != "animation" or not name or not path:
@@ -116,7 +134,7 @@ def clip_paths(chrparams: str) -> dict[str, str]:
         if name.lower() == "#filepath":
             folder = path.replace("\\", "/").strip("/")
         elif not name.startswith("$") and not re.search(r"[*?]", name):
-            out.setdefault(name.lower(), "/".join(p for p in (folder, path.replace("\\", "/").strip("/")) if p))
+            out.setdefault(name.lower(), []).append("/".join(p for p in (folder, path.replace("\\", "/").strip("/")) if p))
     return out
 
 
@@ -228,3 +246,75 @@ def add_missing(install, settings: dict, scene: Path, work: Path, log=print) -> 
         models.replace_file(tmp, scene)
         log(f"added {added} landing gear clip(s) the ship's export left out")
     return added
+
+
+def _same(a: dict[str, dict], b: dict[str, dict]) -> bool:
+    """Whether two sets of bones make the same moves."""
+    if a.keys() != b.keys():
+        return False
+    for name, one in a.items():
+        for part in ("rotation", "position"):
+            p, q = (np.array(x.get(part) or [], float) for x in (one, b[name]))
+            if p.shape != q.shape:
+                return False
+            # a rotation and its negative are the same turn
+            if len(p) and not np.allclose(np.abs((p * q).sum(1)) if part == "rotation" else p,
+                                          1.0 if part == "rotation" else q, atol=1e-2):
+                return False
+    return True
+
+
+def use_last_listed(install, settings: dict, scene: Path, work: Path, log=print) -> int:
+    """Give the landing gear items whose .chrparams names a clip twice the last file's moves;
+    returns the clips changed. Only that item's own bones are touched."""
+    package = json.loads(scene.read_text(encoding="utf-8"))
+    clips = [c for c in (package.get("root_entity") or {}).get("animations") or [] if isinstance(c, dict) and c.get("sidecar")]
+    lists: dict[str, list] = {}       # .chrparams -> [(ship clip, number of the source)]
+    for clip in clips:
+        for i, source in enumerate(clip.get("sources") or []):
+            path = re.sub(r"(?i)^data/", "", str(source.get("skeleton_path") or "").replace("\\", "/"))
+            if GEAR_SKELETON.search(path):
+                lists.setdefault(re.sub(r"\.\w+$", ".chrparams", path), []).append((clip, i))
+    if not lists:
+        return 0
+    wanted: dict[str, list] = {}      # .caf -> [(ship clip, number of the source)]
+    for params, file in _extract(install, settings, work, sorted(lists)).items():
+        try:
+            twice = doubled_clips(file.read_text(encoding="utf-8"))
+        except (ET.ParseError, ValueError):
+            continue
+        for clip, i in lists[params]:
+            for name in sorted(_plays(clip) & set(twice)):
+                wanted.setdefault(twice[name], []).append((clip, i))
+    if not wanted:
+        return 0
+    changed = 0
+    for path, file in _extract(install, settings, work, list(wanted)).items():
+        try:
+            bones = read_caf(file.read_bytes())
+        except (ValueError, struct.error) as e:
+            log(f"couldn't read the landing gear clip {path}: {e}")
+            continue
+        for clip, i in wanted[path]:
+            side = scene.parent / clip["sidecar"]
+            data = json.loads(side.read_text(encoding="utf-8"))
+            have = data.get("bones") or {}
+            new = _sidecar_bones(bones, i, clip["sources"][i]["skeleton_path"])
+            old = {k: b for k, b in have.items() if b.get("source") == i}
+            new = {k: b for k, b in new.items() if k in old or k not in have}
+            if not new or _same(old, new):
+                continue
+            data["bones"] = {k: b for k, b in have.items() if k not in old} | new
+            last = int(max(max(b["rotation_time"] + b["position_time"]) for b in new.values()))
+            for d in (data, clip):
+                if len(d.get("sources") or []) > i:
+                    d["sources"][i]["frame_count"] = last
+                d["frame_count"] = max([int(s.get("frame_count") or 0) for s in d.get("sources") or []] + [last])
+            side.write_text(json.dumps(data), encoding="utf-8")
+            changed += 1
+    if changed:
+        tmp = scene.with_name("scene.json.part")
+        tmp.write_text(json.dumps(package), encoding="utf-8")
+        models.replace_file(tmp, scene)
+        log(f"read {changed} landing gear clip(s) again from the file the game lists last")
+    return changed

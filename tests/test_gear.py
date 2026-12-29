@@ -553,3 +553,46 @@ def test_leg_sticking_out_through_shut_doors():
     assert covered == 1 and out == np.isclose(leg[:, 2], -0.5).mean()
     assert gear._under_doors(leg + [0, 0, -3], door) == (1, 1)          # below the doors altogether
     assert gear._under_doors(leg + [9, 0, 0], door) == (0, 0)           # beside them
+
+
+def _legs_on_an_engine(tmp_path, moves):
+    """Two legs of a foot and a collar under an engine; moves: {part: how far its own clip
+    lifts it}. Returns the parts that still show with the gear up, and the engine's height."""
+    move = trimesh.transformations.translation_matrix
+    sc = trimesh.Scene()
+    box = trimesh.creation.box((1, 1, 1))
+    sc.add_geometry(box, node_name="Body", geom_name="body")
+    for name, p in {"Wing_L": [-9, 0, 0], "Wing_R": [9, 0, 0], "Nose": [0, 0, -9], "Tail": [0, 3, 9]}.items():
+        sc.graph.update(frame_to=name, frame_from="Body", matrix=move(p))
+    sc.add_geometry(box, node_name="engine", geom_name="engine", parent_node_name="Body", transform=move([0, -2, 0]))
+    parts = []
+    for i in (1, 2):
+        sc.graph.update(frame_to=f"hardpoint_LG_{i}", frame_from="engine", matrix=move([0, -1, 3 * i]))
+        sc.graph.update(frame_to=f"LG_{i}_Root", frame_from=f"hardpoint_LG_{i}", matrix=np.eye(4))
+        for part, y in (("Foot", -3), ("Collar", -2.5)):
+            name = f"LG_{i}_{part}"
+            sc.add_geometry(box, node_name=name, geom_name=name, parent_node_name=f"LG_{i}_Root", transform=move([0, y, 0]))
+            parts.append(name)
+    glb = tmp_path / "ship.glb"
+    sc.export(glb)
+    C = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1.0]])
+    world = {n: C @ sc.graph.get(n)[0] for n in ["Wing_L", "Wing_R", "Nose", "Tail", "engine", *parts]}
+    objects = {n: {"bind": world[n].tolist(), "source": "",
+                   "posed": (move([0, 4, moves.get(n, 0)]) @ world[n]).tolist()} for n in ["engine", *parts]}
+    pose = {"blender": {"anchors": {n: m[:3, 3].tolist() for n, m in world.items()}, "objects": objects}}
+    gear.apply_pose(glb, tmp_path / "up.glb", pose, log=lambda *_: None)
+    return {n["name"] for n in models._read_glb(tmp_path / "up.glb")[0]["nodes"] if n.get("mesh") is not None} & set(parts)
+
+
+def test_what_no_clip_folds_under_a_moving_engine_goes_inside(tmp_path):
+    # the older Constellations: their engines slide back with the gear. The fourth leg is one
+    # solid mesh no clip reaches, and collars of the second stayed in midair below it
+    assert _legs_on_an_engine(tmp_path, {"LG_1_Foot": 3}) == {"LG_1_Foot"}
+    # a piece above the folded leg stays with it
+    assert _legs_on_an_engine(tmp_path, {"LG_1_Foot": 0.4, "LG_2_Foot": 3, "LG_2_Collar": 3}) == \
+        {"LG_1_Foot", "LG_1_Collar", "LG_2_Foot", "LG_2_Collar"}
+
+
+def test_legs_that_only_ride_on_a_moving_part_stay(tmp_path):
+    # no leg on it folds: the clip says nothing about them, so nothing is put away
+    assert len(_legs_on_an_engine(tmp_path, {})) == 4

@@ -135,6 +135,16 @@ try:
     gear_clips = set()  # clips the game uses for the landing gear
     leg_clips = []      # clips of single legs that no landing gear action names
     item_root = {}      # a mounted item's own clip -> the name of that item's root part
+    sidecars = {}       # clip -> the file with its bones
+    # wing clips the game's records tie to the landing gear (wingends.py): which end is the
+    # landed shape, which the flight one. Where they say, a clip's name doesn't matter.
+    wing_ends = {}
+    here = os.path.dirname(bpy.data.filepath)
+    try:
+        with open(os.path.join(here, "wing_ends.json"), encoding="utf-8") as f:
+            wing_ends = json.load(f).get("clips") or {}
+    except (OSError, ValueError, AttributeError):
+        pass
     try:
         with open(os.path.join(os.path.dirname(bpy.data.filepath), "scene.json"), encoding="utf-8") as f:
             entity = json.load(f).get("root_entity") or {}
@@ -165,6 +175,7 @@ try:
                     stray.add(a["name"])
         listed = [a for a in listed if a.get("name") not in stray]
         names = [n for n in names if re.sub(r"^fragment:\d+:", "", n) not in stray]
+        sidecars = {a["name"]: a["sidecar"] for a in listed if a.get("name") and a.get("sidecar")}
         for a in listed:
             if str(a.get("name") or "").startswith("item_") and a.get("sources"):
                 path = str(a["sources"][0].get("skeleton_path") or "")
@@ -208,6 +219,17 @@ try:
     def is_gear_clip(n):
         return re.sub(r"^fragment:\d+:", "", n) in gear_clips
 
+    def by_record(n):
+        return re.sub(r"^fragment:\d+:", "", n) in wing_ends
+
+    def bones_of(n):
+        """The bones a clip has moves for; none when its file can't be read."""
+        try:
+            with open(os.path.join(here, sidecars[re.sub(r"^fragment:\d+:", "", n)]), encoding="utf-8") as f:
+                return set(json.load(f).get("bones") or {})
+        except (KeyError, OSError, ValueError, AttributeError):
+            return set()
+
     def gear_plan(up):
         out = []
         for n in names:
@@ -237,6 +259,12 @@ try:
             low = n.lower()
             if re.search(r"(^|_|:)lg_|nozzle|flare|compress|idle", low) or is_gear_clip(n):
                 continue  # not the Fury's "VTOL_Deploy", which is its landing gear
+            # nor the unused other half of a gear clip: the older Constellations' gear action
+            # plays "nacelle_bottom_deploy" both ways, and "nacelle_bottom_retract" is left over
+            half = re.sub(r"deploy|retract", lambda m: "retract" if m.group(0) == "deploy" else "deploy",
+                          re.sub(r"^fragment:\d+:", "", low))
+            if half != low and any(half == g.lower() for g in gear_clips):
+                continue
             # also the Constellation's "rsi_constellation_nacelle_bottom_deploy"; not the
             # San'tok.yai's component hatches ("components_nacelle_left_open")
             m = re.search(r"(vtol|nacelles?)(_mode|_bottom|_top|_left|_right|_front|_rear)?(_(deploy|open|extend|retract|close))?(\.caf)?$", low)
@@ -253,9 +281,10 @@ try:
         # wings with the gear ("landing_gear_wings_deploy"), the Talon, Vanguard and Zeus
         # spread theirs for flight ("wings_deploy"), the Eclipse folds its wingtips up in
         # a clip named "aegs_eclipse_gun_bay".
+        plan = [(n, ends["landed"]) for n, ends in wing_ends.items()]
         for n in names:
             low = n.lower()
-            if "vtol" in low or "nacelle" in low or LANDING_WINGS.search(low) or FLIGHT_WINGS.search(low):
+            if by_record(n) or "vtol" in low or "nacelle" in low or LANDING_WINGS.search(low) or FLIGHT_WINGS.search(low):
                 continue
             if re.search(r"landing_?gear_wings?_(deploy|extend|open)", low):
                 plan.append((n, "snap_last"))
@@ -298,7 +327,10 @@ try:
         # flight mode: the Stingray opens its flaps ("flap_deploy", "fap_retract") and draws
         # its wings in; ships exported in their landed shape spread their wings: the
         # Reliant's stand upright, the Corsair's spread
+        plan = [(n, ends["flight"]) for n, ends in wing_ends.items()]
         for n in names:
+            if by_record(n):
+                continue
             low = n.lower()
             m = re.search(r"(^|_|:)(flaps?|faps?)_(deploy|open|extend|retract|close)$", low)
             if m:
@@ -641,6 +673,11 @@ try:
             if kind == "gear":
                 plan = gear_plan(True)
 
+    if kind == "gear":
+        # wings that the game moves along with the gear (the Zeus, Aurora Mk II and
+        # Scorpius); on other ships that is the pilot's choice, the Flight mode switch
+        plan += [(n, ends["flight"]) for n, ends in wing_ends.items() if ends.get("with_gear")]
+
     def gear_hangs_below():
         """In the export, does the gear reach below the rest of the ship? Then the export
         has its gear down, whatever the clips say (the F7C-R Mk II plays the F7A's gear
@@ -811,12 +848,22 @@ try:
         tried = [t for t in tried if not made_for_another(t[0])]
         if kind == "weapons_out":
             tried += other_bay_doors(tried)
-    taken = set()
-    for n, mode, parts in sorted(tried, key=lambda t: -len(t[2])):
-        if parts and not (parts & taken):
+    taken, moving = set(), []
+    # going up, the gear's own clips come before the wings that follow it
+    for n, mode, parts in sorted(tried, key=lambda t: (kind == "gear" and by_record(t[0]), -len(t[2]))):
+        # The game plays every clip of its landing gear action at once: the older
+        # Constellations raise their lower engines in one and fold the legs under them in
+        # another. The legs move in both, so parts don't tell; clips without a bone in common
+        # don't undo each other.
+        bones = bones_of(n) if kind == "gear" and (is_gear_clip(n) or by_record(n)) else set()
+        together = bool(parts & taken) and bool(bones) and all(b and not (b & bones) for b in moving)
+        if parts and (together or not (parts & taken)):
             play(n, mode)
             taken |= parts
+            moving.append(bones)
             clip = {"name": n, "mode": mode, "objects": len(parts)}
+            if together:
+                clip["layered"] = True
             root_part = item_root.get(re.sub(r"^fragment:\d+:", "", n))
             if kind == "closed" and root_part:
                 clip.update(root=root_part, parts=sorted(parts))  # see gear.keep_mounts
