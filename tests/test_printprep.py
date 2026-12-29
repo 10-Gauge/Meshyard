@@ -2088,3 +2088,50 @@ def test_a_figures_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch):
     assert len(planned) == 2 and np.allclose(planned[0], planned[1], atol=1.0)
     printprep.peg_preview(glb, opts, lambda *_: None)
     assert np.allclose(planned[2], planned[1], atol=1.0)
+
+
+@pytest.mark.parametrize("posts", [1, 2])
+def test_a_ships_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch, posts):
+    """The MOLE's peg was 22 mm away from where the viewer had it: the finer grid saw bumps there."""
+    glb = tmp_path / "ship.glb"
+    trimesh.Scene(trimesh.creation.box((3, 1.6, 10))).export(glb)
+    seen, plan = [], printprep.plan_stand
+
+    def watched(g, opts, log=print, at=None):
+        if at is None and g.pitch < 1:          # the finer grid would rather have it elsewhere
+            opts = printprep.replace(opts, stand_forward_mm=20.0, stand_side_mm=6.0)
+        seen.append((g.pitch, plan(g, opts, log, at)))
+        return seen[-1][1]
+    monkeypatch.setattr(printprep, "plan_stand", watched)
+    opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.4, stand="peg", stand_posts=posts, format="stl")
+    printprep.peg_preview(glb, opts, log=lambda *_: None)
+    printprep.prepare(glb, tmp_path / "out", opts, log=lambda *_: None)
+    (coarse, shown), (fine, printed) = seen[0], seen[-1]
+    assert fine < coarse
+    spots = [sorted((x, y) for x, y, _, _ in printprep.all_posts(s)) for s in (shown, printed)]
+    assert len(spots[0]) == posts and np.allclose(*spots, atol=1.0)
+    assert printed.peg_depth == shown.peg_depth
+
+
+def test_a_post_given_a_spot_too_thin_for_its_pin_goes_elsewhere():
+    g = printprep.Grid([0, 0, 0], [120, 60, 30], 0.5, pad=2)
+    g.v[20:220, 10:110, 30:50] = True
+    g.v[100:140, 40:80, 32:50] = False      # only a 1 mm skin here
+    opts, said = printprep.PrintOptions(size_mm=120, stand="peg"), []
+    spot = (g.origin[0] + 120 * g.pitch, g.origin[1] + 60 * g.pitch)
+    s = printprep.plan_stand(g, opts, said.append, [spot])
+    assert s.peg_depth > 4 and any("too thin" in m for m in said)
+    g.v[100:140, 40:80, 32:50] = True
+    s = printprep.plan_stand(g, opts, said.append, [spot])
+    assert math.hypot(s.x - spot[0], s.y - spot[1]) < 1.0
+
+
+def test_the_viewer_shows_no_post_in_a_turret_that_comes_off():
+    hull, turret = trimesh.creation.box((100, 40, 20)), trimesh.creation.cylinder(12, 14)
+    turret.apply_translation([0, 0, -15])
+    turret.metadata["item"] = ("t", "Turret", "turret", None)
+    parts = [("hull", hull), ("turret", turret)]
+    opts = printprep.PrintOptions(size_mm=100, stand="peg")
+    whole, _ = printprep._shown_stand(parts, opts)
+    apart, _ = printprep._shown_stand(parts, printprep.replace(opts, pieces="turrets"))
+    assert whole.top_z < -20 and abs(apart.top_z + 10) < 1.5

@@ -312,6 +312,8 @@ class App:
                 if mask:
                     o["stand_logo"] = str(mask)
             po = printprep.PrintOptions.from_settings(self.settings, **o)
+            if split.wanted(po):
+                po.mount_kinds = self._mount_kinds(inst, b)
             r = printprep.peg_preview(Path(glb_for(variant, log)), po, log)
             if r.get("stand_glb"):
                 rel = Path(r.pop("stand_glb")).relative_to(models.models_dir(inst)).as_posix()
