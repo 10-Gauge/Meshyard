@@ -177,6 +177,7 @@ class PrintOptions:
     stand_text2_color: str = ""     # painted 3MF: second plate line filament
     stand_forward_mm: float = 0.0   # move the stand peg toward the nose (+) or tail (-)
     stand_side_mm: float = 0.0      # move the stand peg to the right (+) or left (-)
+    stand_at: list = field(default_factory=list)   # where the viewer shows the posts (stand_spots); empty: picked here
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
     paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
     figure: bool = False            # character figure: the stand goes under its feet
@@ -1600,9 +1601,9 @@ def _cached_parts(glb: Path, exclude: list[str], mount_kinds: dict | None = None
 
 
 # the peg is placed on a coarser grid than the print's: seconds, not minutes
-PEG_PREVIEW_VOXEL_MM = 1.0
+PEG_PREVIEW_VOXEL_MM = 0.5
 PEG_PREVIEW_FIGURE_VOXEL_MM = 0.3    # legs and feet are thin: a coarse grid picks another spot
-PEG_PREVIEW_MAX_VOXELS = 8_000_000
+PEG_PREVIEW_MAX_VOXELS = 24_000_000
 
 
 def _preview_grid(parts, opts: PrintOptions) -> Grid:
@@ -1622,15 +1623,29 @@ def _shown_stand(parts, opts: PrintOptions) -> tuple[StandSpec, Grid]:
     return plan_stand(g, opts, log=lambda *_: None), g
 
 
-def _shown_spots(parts, opts: PrintOptions) -> list[tuple[float, float]]:
-    """Where the viewer shows the posts. The print's finer grid sees small bumps the viewer's
-    doesn't, and picked a spot 22 mm away under the MOLE."""
+def stand_spots(glb: Path, opts: PrintOptions) -> list[list[float]]:
+    """Where the viewer shows the stand's posts on its model, in that model's coordinates."""
+    parts = _cached_parts(Path(glb), opts.exclude_nodes, opts.mount_kinds)
+    _, move = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg, not opts.figure)
+    if opts.scale > 0:
+        lo, hi = _bounds(parts)
+        opts = replace(opts, size_mm=float(np.max(hi - lo)))
+    spec, _ = _shown_stand(apply_overrides(parts, opts, lambda *_: None), opts)
+    tops = np.array([[x, y, z] for x, y, z, _ in all_posts(spec)])
+    return trimesh.transform_points(tops, np.linalg.inv(move)).tolist()
+
+
+def _shown_spots(parts, opts: PrintOptions, move: np.ndarray) -> list[tuple[float, float]]:
+    """Where the viewer shows the posts, in the print. Picked anew on the print's own model and
+    finer grid they ended up elsewhere: 22 mm away under the MOLE."""
+    if opts.stand_at:
+        return [(x, y) for x, y, _ in trimesh.transform_points(np.array(opts.stand_at, float), move)]
     return [(x, y) for x, y, _, _ in all_posts(_shown_stand(parts, opts)[0])]
 
 
 def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     """Where the stand's peg will go, in the model's own coordinates (the viewer's), for
-    the current print settings: picked on a coarser grid. The print takes the same spot (_shown_spots).
+    the current print settings: picked on a coarser grid. The print takes the same spot (stand_spots).
     Returns {"top": [x, y, z] where the post meets the model, "peg_r", "post_r", "depth"
     (meters), "stand"}, or {"stand": "none"}."""
     if opts.stand == "none":
@@ -2653,6 +2668,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     side_w = 1.0 if opts.figure else 3.0
     front_w = 0.0 if opts.figure else 1.0
 
+    def trouble(i: int, j: int) -> float:
+        """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging into
+        its path, and half of what the hull rises away from its end."""
+        down, up = drop[i, j] * g.pitch, rise[i, j] * g.pitch
+        return min(down, 15.0) + min(up, 15.0) / 2 if up > post_r or down > 1.0 else 0.0
+
     def pick(cx: int, cy: int, rad: int) -> tuple[int, int]:
         best, best_score = None, -1e18
         step = max(1, rad // 40)
@@ -2670,9 +2691,9 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
                 d = math.hypot(i - cx, (j - cy) * side_w) * g.pitch
                 # prefer a broad part of the underside (a shallower socket in the belly beats
                 # a deep one up a fin), then columns that fit the socket, then close to the
-                # target, then low
-                steep = rise[i, j] * g.pitch > post_r or drop[i, j] * g.pitch > 1.0
-                score = (1e6 if gap >= need else gap * 100) - (3e6 if steep else 0) \
+                # target, then low. With nothing broad around, the least bad spot
+                bad = trouble(i, j)
+                score = (1e6 if gap >= need else gap * 100) - (3e6 + 3e4 * bad if bad else 0) \
                     - d * 10 - low[i, j] * g.pitch + (cy - j) * g.pitch * front_w  # ties: the front side
                 if score > best_score:
                     best, best_score = (i, j), score
@@ -2688,9 +2709,9 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         for i, j in close:
             col = g.v[i, j, low[i, j]:]
             run[i, j] = gap = np.argmin(col) if not col.all() else len(col)
-            steep = rise[i, j] * g.pitch > post_r or drop[i, j] * g.pitch > 1.0
+            bad = trouble(i, j)
             d = math.hypot(*(g.origin[:2] + (np.array([i, j]) + 0.5) * g.pitch - at))
-            score = (1e6 if gap >= need else gap * 100) - (1e3 if steep else 0) - d * 10
+            score = (1e6 if gap >= need else gap * 100) - (1e3 + 30 * bad if bad else 0) - d * 10
             if score > best_score:
                 best, best_score = (int(i), int(j)), score
         if run[best] * g.pitch < LEAST_PEG_MM + 1.0 and not opts.figure:
@@ -3507,7 +3528,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print) -> dict:
             plan = split.plan_items(g, parts, opts, _file_turn(opts), log)
             shapes = split.shapes(plan, g)
             g = shapes[0].grid          # the hull: the post goes into it, not into a turret that comes off
-        spec = plan_stand(g, opts, log, _shown_spots(parts, opts)) if opts.stand != "none" else None
+        spec = plan_stand(g, opts, log, _shown_spots(parts, opts, move)) if opts.stand != "none" else None
         tower = bambu.TOWER_MM if opts.paint_colors > 1 and fmt == "3mf" else 0.0
         if plan:
             split.add_cuts(plan, g, [(x, y, z, spec.post_r, spec.reach) for x, y, z, _ in all_posts(spec)]

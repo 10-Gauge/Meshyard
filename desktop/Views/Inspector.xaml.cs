@@ -830,7 +830,7 @@ public sealed partial class Inspector : UserControl
         PrintBusyText.Text = "Working… large ships can take a few minutes.";
         try
         {
-            var job = await s.Api.StartJobAsync("api/print", Request(t, new JsonObject { ["options"] = PrintOptions() }));
+            var job = await s.Api.StartJobAsync("api/print", Request(t, new JsonObject { ["variant"] = _variant, ["options"] = PrintOptions() }));
             var r = await s.Jobs.RunAsync(job, line => PrintBusyText.Text = line.Trim());
             var size = string.Join(" × ", (r["size_mm"] as JsonArray ?? []).Select(x => $"{x!.GetValue<double>():0}"));
             var parts = new List<string> { $"{r.Long("triangles"):N0} triangles" };

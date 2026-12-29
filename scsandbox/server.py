@@ -247,6 +247,7 @@ class App:
         inst = self.install(channel)
         name, glb_for, figure, maker = self._target(inst, b)
         key = log_key(self.con(inst), b)
+        variant = b.get("variant") if b.get("variant") in ("preview", "full") else "preview"
         if figure:
             opts = {**opts, "figure": True}
         logo = str(opts.pop("stand_logo", "") or "")
@@ -264,6 +265,11 @@ class App:
             po = printprep.PrintOptions.from_settings(self.settings, **o)
             if split.wanted(po):
                 po.mount_kinds = self._mount_kinds(inst, b)
+            if po.stand != "none" and po.mode == "solid":
+                try:    # on the model in the viewer: another export of it can lead to another spot
+                    po.stand_at = printprep.stand_spots(Path(glb_for(variant, log)), po)
+                except Exception as e:  # noqa: BLE001  the print picks a spot by itself
+                    log(f"couldn't place the stand on the viewer's model: {e}")
             log("exporting untextured full-detail model")
             glb = glb_for(printprep.model_variant(po), log)
             log(f"converting ({po.mode}, " + (f"1:{po.scale:g}" if po.scale > 0 else f"{po.size_mm:g} mm") + ")")

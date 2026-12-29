@@ -2113,6 +2113,26 @@ def test_a_ships_post_is_where_the_viewer_shows_it(tmp_path, monkeypatch, posts)
     assert printed.peg_depth == shown.peg_depth
 
 
+@pytest.mark.parametrize("more", [{}, {"tilt_deg": 20, "roll_deg": 15}, {"stand_posts": 2, "scale": 80}])
+def test_the_print_follows_the_viewers_model_when_its_own_would_lead_elsewhere(tmp_path, monkeypatch, more):
+    """The two are different exports of the same ship, and small differences moved the post by 7 mm."""
+    shown_ship, printed_ship = tmp_path / "preview.glb", tmp_path / "print.glb"
+    hull = trimesh.creation.box((3, 1.6, 10))
+    trimesh.Scene(hull).export(shown_ship)
+    tail = trimesh.creation.box((3, 4, 3), trimesh.transformations.translation_matrix([0, 2, -3.4]))
+    trimesh.Scene([hull, tail]).export(printed_ship)      # heavier at the back
+    opts = printprep.PrintOptions(size_mm=100, voxel_mm=0.4, stand="peg", format="stl", **more)
+    shown = np.array(printprep.stand_spots(shown_ship, opts))
+    assert np.allclose(shown, printprep.peg_preview(shown_ship, opts, log=lambda *_: None)["tops"], atol=2e-3)
+    assert np.abs(shown - printprep.stand_spots(printed_ship, opts)).max() > 0.2      # meters
+    seen, plan, pose = {}, printprep.plan_stand, printprep._orient_and_scale
+    monkeypatch.setattr(printprep, "plan_stand", lambda *a, **k: seen.setdefault("spec", plan(*a, **k)))
+    monkeypatch.setattr(printprep, "_orient_and_scale", lambda *a, **k: seen.setdefault("pose", pose(*a, **k)))
+    printprep.prepare(printed_ship, tmp_path / "out", printprep.replace(opts, stand_at=shown.tolist()), log=lambda *_: None)
+    want = sorted(trimesh.transform_points(shown, seen["pose"][1])[:, :2].tolist())
+    assert np.allclose(sorted((x, y) for x, y, _, _ in printprep.all_posts(seen["spec"])), want, atol=1.0)
+
+
 def test_a_post_given_a_spot_too_thin_for_its_pin_goes_elsewhere():
     g = printprep.Grid([0, 0, 0], [120, 60, 30], 0.5, pad=2)
     g.v[20:220, 10:110, 30:50] = True
@@ -2124,6 +2144,16 @@ def test_a_post_given_a_spot_too_thin_for_its_pin_goes_elsewhere():
     g.v[100:140, 40:80, 32:50] = True
     s = printprep.plan_stand(g, opts, said.append, [spot])
     assert math.hypot(s.x - spot[0], s.y - spot[1]) < 1.0
+
+
+def test_with_nothing_broad_around_the_post_takes_the_least_bad_spot():
+    """Between the MOLE's front parts, hull hung 6 mm into the post although it hung less a bit farther on."""
+    g = printprep.Grid([0, 0, 0], [120, 60, 40], 0.5, pad=2)
+    g.v[20:220, 10:110, 40:70] = True
+    for x in range(20, 220, 10):
+        g.v[x:x + 4, 10:110, 12 if x < 160 else 30:40] = True     # ribs all along, lower ones toward the nose
+    s = printprep.plan_stand(g, printprep.PrintOptions(size_mm=120, stand="peg"), log=lambda *_: None)
+    assert s.x > g.origin[0] + 158 * g.pitch
 
 
 def test_the_viewer_shows_no_post_in_a_turret_that_comes_off():

@@ -512,7 +512,7 @@ $("b-print").onclick = async () => {
   const options = printOptions();
   $("p-result").textContent = "Working… large ships can take a few minutes.";
   try {
-    const { job } = await api("/api/print", { channel: state.channel, ...target(a), options });
+    const { job } = await api("/api/print", { channel: state.channel, ...target(a), variant: state.variant || "preview", options });
     trackJob(job, (r) => {
       const box = $("p-result");
       box.innerHTML = "";
