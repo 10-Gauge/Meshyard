@@ -217,6 +217,8 @@ def growth(v: np.ndarray, f: np.ndarray, spot: np.ndarray, field: np.ndarray, pi
     grow[some] = np.minimum(grow[some], np.maximum(np.minimum(ROOM * room, (room - least.width) / 2), 0))
     grow = _averaged(grow, links(same, near), 4 * around)
     grow[still | (grow < HARDLY)] = 0
+    if not grow.any():      # evened out, a small bit's growth can come to nothing
+        return none
     return grow, many
 
 

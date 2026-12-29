@@ -73,6 +73,13 @@ def test_low_ribs_and_steps_stay_as_they_are():
     assert np.ptp(through(m, 1, 0, 5.2)) < 7.0
 
 
+def test_a_stub_whose_growth_evens_out_to_nothing_stays_as_it_is():
+    stub = box([3, 0.8, 11.4])      # sticks out 1.7 mm, and stopped the whole export
+    m, g = printed(HULL, stub)
+    assert not g.thickened and g.old is None
+    assert abs(m.bounds[1, 2] - printed(HULL, stub, least=0)[0].bounds[1, 2]) < 0.02
+
+
 def test_a_gap_between_two_fins_stays_open():
     fins = [box([12, 0.5, 14], (0, y, 7)) for y in (-1.3, 1.3)]
     a, b, c, d = through(printed(HULL, *fins)[0], 1, 0, 9)
