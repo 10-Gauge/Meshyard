@@ -67,6 +67,8 @@ function trackJob(id, onDone, onError, onPercent) {
       if (j.percent != null && onPercent) onPercent(j.percent);
       return setTimeout(tick, 1000);
     }
+    // the same message again takes the old one's place
+    for (const old of finishedJobs()) if (old !== el && old.textContent === el.textContent) old.remove();
     showClearJobs();
     if (j.state === "done") { onDone && onDone(j.result); leave(6000); }
     else { el.onclick = () => { el.remove(); showClearJobs(); }; onError && onError(j.error || "failed"); leave(Math.min(20000, Math.max(10000, 6000 + 50 * (j.error || "").length))); }

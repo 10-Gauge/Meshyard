@@ -65,10 +65,9 @@ public sealed class Jobs(Api api)
     /// <summary>A message came, went or finished.</summary>
     public event Action? Changed;
 
-    /// <summary>Show a message for a few seconds. The same one again takes the old one's place.</summary>
+    /// <summary>Show a message for a few seconds.</summary>
     public void Notice(string title, string message, bool error)
     {
-        foreach (var old in Items.Where(i => i.IsNotice && i.Label == title && i.Detail == message).ToList()) Items.Remove(old);
         var item = new JobItem { Label = title, Detail = message, State = error ? "error" : "done", IsNotice = true };
         Items.Insert(0, item);
         Leave(item);
@@ -140,6 +139,9 @@ public sealed class Jobs(Api api)
     /// to 20, and not while the pointer is on them.</summary>
     async void Leave(JobItem item)
     {
+        // the same message again takes the old one's place
+        foreach (var old in Items.Where(i => i != item && !i.IsRunning && i.Title == item.Title && i.Detail == item.Detail).ToList())
+            Items.Remove(old);
         Changed?.Invoke();
         await Task.Delay(item.State == "error" ? Math.Clamp(6000 + 50 * item.Detail.Length, 10_000, 20_000) : 5000);
         while (item.Held && Items.Contains(item)) await Task.Delay(1000);
