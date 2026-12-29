@@ -108,6 +108,7 @@ DEFAULTS: dict = {
         "stand": "none",           # none | peg | attached
         "stand_height_mm": 30,
         "pieces": "one",           # one | turrets | guns | kit (see split.py)
+        "engines": False,          # large engines on the sides print on their own
         "fit_printer": False,      # cut a print that is too big into pieces that fit
         "print_pose": "flat",      # flat | nose_up | nose_down | nose_up_45 | nose_down_45
         "printer": "Bambu Lab X1 Carbon",  # "" = another printer, with the build volume below

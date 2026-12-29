@@ -2,7 +2,7 @@
 
 Two kinds of pieces:
 
-- Items: turrets, guns, missile racks and landing gear come off the hull and print on
+- Items: turrets, guns, missile racks, landing gear and large engines come off the hull and print on
   their own, lying the way that needs the least support, so no thin barrel hangs on a
   tall support. Where an item leaves the hull is found on the voxel grid: the flat plane
   that frees the most of the item, lets it lift straight off, and leaves room for a pin.
@@ -34,7 +34,8 @@ MODES = ("one", "turrets", "guns", "kit")
 # item kinds each mode takes off by itself
 MODE_KINDS = {"one": (), "turrets": ("turret",), "guns": ("turret", "gun"),
               "kit": ("turret", "gun", "rack", "gear", "tool")}
-KIND_LABELS = {"turret": "Turret", "gun": "Gun", "pdc": "PDC", "rack": "Missile rack", "tool": "Tool", "gear": "Landing gear"}
+KIND_LABELS = {"turret": "Turret", "gun": "Gun", "pdc": "PDC", "rack": "Missile rack", "tool": "Tool", "gear": "Landing gear",
+               "engine": "Engine"}
 POSES = ("flat", "nose_up", "nose_down", "nose_up_45", "nose_down_45")
 
 # What hangs on a mount point, by the names the game gives the mount and the item on it.
@@ -47,6 +48,9 @@ _KINDS = [("pdc", re.compile(r"(?i)(^|_)pdc(_|$)|point_?defen[cs]e")),
           ("rack", re.compile(r"(?i)missile|^mrck_|torpedo|bomb_?(rack|bay)|rocket_?pod")),
           ("gear", re.compile(r"(?i)landing_?gear")),
           ("gun", re.compile(r"(?i)hardpoint_(weapon|gun)|weapon_?(mount|gun)|mount_gimbal|gimbal_mount|(^|_)cannon"))]
+# an engine with its housing: what the game calls a thruster is often only the nozzle in it
+_ENGINE = re.compile(r"(?i)engine(?!er)|thruster|nacelle")
+ENGINE_LONG, ENGINE_WIDE = 0.15, 0.04      # the least length and width of one that comes off, in ship's lengths
 # pieces of a gun that some exports hang on the ship instead of on the gun
 _GUN_PART = re.compile(r"(?i)barrel|firing_?mech|power_?array|ventilation|_(bar|mec|pow|ven)(_|$)")
 _MOUNT = re.compile(r"(?i)^(hardpoint|helper|port|itemport|turret|hp)_")
@@ -79,6 +83,7 @@ MOST_COST = 0.8                    # a cut as bad as this (see _rate_cuts) isn't
 FAIR_COST = 0.4                    # and racks and gear, which print well enough in place, need a better one
 BED_MARGIN = 5.0                   # free rim around the plate (brim, skirt)
 MAX_PIECES = 60
+PAIRED = ("rack", "gear", "engine")      # come off on both sides of the ship or on neither
 
 
 # --- finding the items --------------------------------------------------------
@@ -159,9 +164,49 @@ def tag_items(scene, parts, kinds: dict | None = None) -> None:
         if best:
             m.metadata["item"] = best
     _adopt_loose(parts, parents)
+    _find_engines(scene, parts)
     for item in items_of(parts).values():
         if item["kind"] in TURNING:
             _find_turning(item, scene.graph, children)
+
+
+def _find_engines(scene, parts) -> None:
+    """Mark the parts of each large engine that stands out on one side of the ship, with its
+    housing and the arm that holds it: the outermost node with an engine's name that doesn't
+    reach across the middle. What a wing carries comes off without the wing."""
+    parents = scene.graph.transforms.parents
+    size = float(np.max(np.max([m.bounds[1] for _, m in parts], axis=0) - np.min([m.bounds[0] for _, m in parts], axis=0)))
+    above, boxes = [], {}
+    for name, m in parts:
+        nodes, node = [], name
+        while node is not None:
+            if _ENGINE.search(node) and not _NOT_ITEMS.search(node):
+                nodes.append(node)
+                lo, hi = boxes.get(node, m.bounds)
+                boxes[node] = np.minimum(lo, m.bounds[0]), np.maximum(hi, m.bounds[1])
+            node = parents.get(node)
+        above.append(nodes)
+
+    def large(node: str) -> bool:
+        lo, hi = boxes[node]
+        ext = np.sort(hi - lo)
+        return (lo[0] > 0 or hi[0] < 0) and ext[2] >= ENGINE_LONG * size and ext[1] >= ENGINE_WIDE * size
+    for (_, m), nodes in zip(parts, above):
+        node = next((n for n in reversed(nodes) if large(n)), None)
+        if node:
+            rot = np.asarray(scene.graph[node][0], float)[:3, :3]
+            n = np.linalg.norm(rot, axis=0)
+            m.metadata["engine"] = (node, _label("engine", node), "engine", rot / np.where(n > 0, n, 1))
+
+
+def take_engines(parts, opts) -> None:
+    """Make the engines that come off items like the others. What sits on one goes along with
+    it: a gun on an engine that stays on the hull is still a gun of its own."""
+    for item in items_of(parts, "engine").values():
+        if choice(item, opts) != "keep":
+            for _, m in item["parts"]:
+                m.metadata["item"] = m.metadata["engine"]
+                m.metadata.pop("joint", None)
 
 
 def _find_turning(item: dict, graph, children: dict) -> None:
@@ -234,17 +279,18 @@ def _label(kind: str, mount: str) -> str:
     """'hardpoint_turret_top_left' -> 'Turret top left'."""
     words = [w for w in re.split(r"[_\s]+", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", mount)) if w]
     drop = {"hardpoint", "helper", "itemport", "port", "hp", "class", "weapon", "gun", "turret", "missile", "missilerack",
-            "rack", "landing", "gear", "landinggear", "scitem", "mount"}
+            "rack", "landing", "gear", "landinggear", "scitem", "mount", "geo", "engine", "engines", "thruster", "thrusters"}
     rest = " ".join(w.lower() for w in words if w.lower() not in drop and not re.fullmatch(r"\d+[a-z]?|[a-z]\d*", w.lower()))
     num = next((w for w in reversed(words) if w.isdigit()), "")
     return " ".join(x for x in (KIND_LABELS[kind], rest, num) if x)
 
 
-def items_of(parts) -> dict[str, dict]:
-    """The removable items among the parts: id -> {id, label, kind, axes, parts}."""
+def items_of(parts, tag: str = "item") -> dict[str, dict]:
+    """The removable items among the parts: id -> {id, label, kind, axes, parts}. tag: "engine"
+    for the engines, which count as items once take_engines says so."""
     out: dict[str, dict] = {}
     for name, m in parts:
-        it = m.metadata.get("item")
+        it = m.metadata.get(tag)
         if it:
             d = out.setdefault(it[0], {"id": it[0], "label": it[1], "kind": it[2], "axes": it[3], "parts": []})
             d["parts"].append((name, m))
@@ -259,7 +305,7 @@ def items_of(parts) -> dict[str, dict]:
 def list_items(parts) -> list[dict]:
     """The removable items for the pages that let people pick: turrets and guns first."""
     out = []
-    for d in items_of(parts).values():
+    for d in [*items_of(parts).values(), *items_of(parts, "engine").values()]:
         lo = np.min([m.bounds[0] for _, m in d["parts"]], axis=0)
         hi = np.max([m.bounds[1] for _, m in d["parts"]], axis=0)
         out.append({"id": d["id"], "label": d["label"], "kind": d["kind"], "length_mm": round(float(np.max(hi - lo)), 1)})
@@ -269,7 +315,7 @@ def list_items(parts) -> list[dict]:
 
 def wanted(opts) -> bool:
     """Whether these print options ask for pieces at all."""
-    return opts.pieces != "one" or opts.fit_printer or any(v in ("separate", "remove") for v in opts.item_choices.values())
+    return opts.pieces != "one" or opts.engines or opts.fit_printer or any(v in ("separate", "remove") for v in opts.item_choices.values())
 
 
 def choice(item: dict, opts) -> str:
@@ -277,6 +323,8 @@ def choice(item: dict, opts) -> str:
     c = opts.item_choices.get(item["id"], "auto")
     if c in ("separate", "keep", "remove"):
         return c
+    if item["kind"] == "engine":
+        return "separate" if opts.engines else "keep"
     return "separate" if item["kind"] in MODE_KINDS[opts.pieces] else "keep"
 
 
@@ -474,6 +522,11 @@ class Joint:
     own: set                    # ids of the part meshes that come off
     turns: bool = False         # its pin sits where the item turns, so it can point another way
     cost: float = 0.0           # how far the cut is from a clean neck
+    second: Pin | None = None   # keeps a large engine from turning on the first
+
+    @property
+    def pins(self) -> list[Pin]:
+        return [self.pin] + ([self.second] if self.second else [])
 
 
 def points_on(parts, lo, hi, step: float) -> np.ndarray:
@@ -719,7 +772,8 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     for tries in (cands, general) if way is None else ([(way, 0.0)],):
         for axis, bonus in tries:
             found, any_seat = _best_cut(near, body, solid, shell, axis, joint, bonus,
-                                        _ridge(axis, up, axes), up if abs(axis @ up) > STANDS else None, wall, pegs)
+                                        _ridge(axis, up, axes), up if abs(axis @ up) > STANDS else None, wall, pegs,
+                                        item["kind"] == "engine")
             seats |= any_seat
             if found is not None and (best is None or found[0] < best[0]):
                 best = found
@@ -727,23 +781,27 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
             break
     if best is None:
         return None, "too thin at its base for a pin" if seats else "it is built into the hull"
-    cost, axis, offset, pin, turns, down = best
-    if cost > FAIR_COST and item["kind"] in ("rack", "gear"):
+    cost, axis, offset, pin, turns, down, second = best
+    if cost > FAIR_COST and item["kind"] in PAIRED:
         return None, "there is no clean place to cut it off"
     offset = _under_its_belly(near, mine, axis, offset, p)
-    pin.at = pin.at + axis * (offset - axis @ pin.at)
+    for p_ in (pin, second):
+        if p_:
+            p_.at = p_.at + axis * (offset - axis @ p_.at)
     fine = max(1, int(math.ceil((float(np.prod(b - a)) / 16e6) ** (1 / 3))))
     if fine != q:
         near = _look_around(g, mine, parts, box, fine)
     mask, gap, left = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin, wall)]
-    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost), ""
+    return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second), ""
 
 
-def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = ()):
+def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = (),
+              two: bool = False):
     """The best flat cut across an axis: (cost, axis, offset, pin, whether the pin sits on the
-    joint, the side to print on), or None; and whether there was any seat for a pin at all.
+    joint, the side to print on, a second pin), or None; and whether there was any seat for a pin at all.
     ridge, stands: which way the roof of the hole in the hull points, and what's up in the
-    print if the hole stands there (None: it lies). wall: see pin_wall; pegs: see _seat_pin."""
+    print if the hole stands there (None: it lies). wall: see pin_wall; pegs: see _seat_pin; two: look
+    for a second pin."""
     from scipy import ndimage
     step = near.step
     view = _View(near, axis, body)
@@ -792,14 +850,37 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
             holes = (-down if lies else None, ridge), (None if lies else axis, stands), wall
             for at in ((joint[:3, 3], None) if middle else (None,)):
                 pin = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, least, *holes, () if boss else pegs, boss)
+                second = None
+                if pin and two:
+                    pin, second = _two_pins(pin, rooms[k], t, s, k, step, view, axis, offset, least, holes)
                 if pin is not None:
                     if pin.peg:
                         down = _best_side(t[:, :, k:], view.F, lying=True)
                     rank += 0.3 if pegs and pin.boss else 0.0
                     # another direction beats one that doesn't free a good part of the item
                     rank += 1.5 * max(0.0, float(c["lost"][k] + c["touch"][k]) - 0.1)
-                    return (rank, axis, offset, pin, at is not None, down), True
+                    return (rank, axis, offset, pin, at is not None, down, second), True
     return None, bool(ways)
+
+
+def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offset: float, least: float, holes: tuple) -> tuple[Pin, Pin | None]:
+    """The pin, or two well apart instead of it where the seat has room, so that a large item
+    can't turn. (None as the second: there's room for one only.)"""
+    U, W = np.meshgrid(*view.lines[:2], indexing="ij")
+    for r in (q for q in (*PIN_RADII, FILAMENT_R) if 0.5 * pin.r <= q <= pin.r):
+        at = np.argwhere(room >= r + PIN_GAP + max(PIN_WALL, holes[-1]))
+        if pin.boss or len(at) < 2:
+            continue
+        way = np.linalg.svd(at - at.mean(axis=0), full_matrices=False)[2][0]        # the seat's long direction
+        along = (at - at.mean(axis=0)) @ way
+        ends = []
+        for end in (at[np.argmin(along)], at[np.argmax(along)]):
+            near = np.hypot(U - view.lines[0][end[0]], W - view.lines[1][end[1]]) <= max(1.0, step)
+            ends.append(_seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near))
+        a, b = ends
+        if a and b and np.linalg.norm(a.at - b.at) >= 5 * a.r:
+            return (a, b) if travel(a) >= travel(b) else (b, a)
+    return pin, None
 
 
 def _under_its_belly(near: _Near, mine, axis, offset: float, pitch: float) -> float:
@@ -990,24 +1071,28 @@ def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, alone: n
 
 
 def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float, at, spot, least: float, ridges, stands, wall: float,
-              pegs: tuple = (), boss_too: bool = True) -> Pin | None:
+              pegs: tuple = (), boss_too: bool = True, radii: tuple = (*PIN_RADII, FILAMENT_R), only=None) -> Pin | None:
     """The thickest pin that fits a seat and goes in at least that deep (mm): on the joint when
     `at` is given, else in the roomiest spot near the middle of the seat. A neck too thin for
     a bit of filament is thickened around it. ridges, stands: for the item's hole and for the
     hull's, where its roof points (None: it has none) and what's up in the print if it stands
     there (None: it lies). pegs: how thick a peg of the item's own may be, where there's no
-    room for a pin; boss_too: whether its neck may get thicker instead."""
+    room for a pin; boss_too: whether its neck may get thicker instead. radii: the pins to try;
+    only: the spots it may have."""
     n = int(math.ceil(_ridge_reach(PIN_RADII[0] + PIN_GAP + wall) / step))
     U, W = np.meshgrid(*[np.arange(-n, n + 1) * step] * 2, indexing="ij")
     roofs = [None if d is None else (d @ view.F)[:2] for d in ridges]
     sides = (t[:, :, k:], np.flip(s[:, :, :k], axis=2))
     lean = None if stands[1] is None or abs(axis @ stands[1]) > UPRIGHT else stands[1]
-    for r, roofed, boss, peg in (*((r, True, False, False) for r in (*PIN_RADII, FILAMENT_R)), (FILAMENT_R, False, False, False),
+    for r, roofed, boss, peg in (*((r, True, False, False) for r in radii),
+                                 *([(FILAMENT_R, False, False, False)] if FILAMENT_R in radii else []),
                                  *((r, roofed, False, True) for r in pegs for roofed in (True, False)),
                                  *([(FILAMENT_R, True, True, False)] if boss_too else [])):
         printed = r > FILAMENT_R and not peg
         R = r + (PIN_GAP if printed else FILAMENT_GAP)
         ok = room >= (THIN_NECK if boss else r if peg else R + (max(PIN_WALL, wall) if printed else wall))
+        if only is not None:
+            ok &= only
         for d in roofs:
             if d is not None and roofed and not boss and not peg and ok.any():
                 ok &= _ridge_fits(room, R, wall, d, step)
@@ -1692,7 +1777,7 @@ class Plan:
 
     @property
     def pins(self) -> list[Pin]:
-        return [j.pin for j in self.joints] + (self.cuts.pins if self.cuts else [])
+        return [p for j in self.joints for p in j.pins] + (self.cuts.pins if self.cuts else [])
 
 
 # what's left hanging free under this share of the hull once the items are off is debris
@@ -1768,6 +1853,20 @@ def _twin(item: dict, items: list[dict], axes: np.ndarray) -> dict | None:
     return None
 
 
+def _fits_plate(j: Joint, pitch: float, opts) -> bool:
+    """Whether an item fits the plate the way it prints, beside a prime tower."""
+    from .bambu import TOWER_MM
+    at = np.argwhere(j.mask & ~_eroded(j.mask)) * pitch @ _face_down(j.down).T
+    w, d, h = np.ptp(at, axis=0) + pitch
+    W, D = opts.bed_w_mm - 2 * BED_MARGIN, opts.bed_d_mm - 2 * BED_MARGIN
+    return bool(h < opts.bed_h_mm and max(w, d) <= W and min(w, d) <= D - (TOWER_MM if opts.paint_colors > 1 else 0))
+
+
+def _eroded(v: np.ndarray) -> np.ndarray:
+    from scipy import ndimage
+    return ndimage.binary_erosion(v)
+
+
 def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.ndarray, opts) -> bool:
     """Make the two of a pair come off the same way, the one that suits both of them best;
     False when there is none."""
@@ -1791,17 +1890,21 @@ def plan_items(g, parts, opts, file_turn: np.ndarray, log=print) -> Plan:
     items = [i for i in items_of(parts).values() if choice(i, opts) != "keep"]
     found = {i["id"]: find_joint(g, parts, i, plan.axes, turn, opts) for i in items}
     for item in items:
+        j = found[item["id"]][0]
+        if j and item["kind"] == "engine" and opts.fit_printer and not _fits_plate(j, g.pitch, opts):
+            found[item["id"]] = None, "it is bigger than the plate"
+    for item in items:
         twin = _twin(item, items, plan.axes)
         if twin is None or items.index(twin) < items.index(item) or not (found[item["id"]][0] and found[twin["id"]][0]):
             continue
-        if not _same_way(g, parts, [item, twin], found, plan.axes, turn, opts) and item["kind"] in ("rack", "gear"):
+        if not _same_way(g, parts, [item, twin], found, plan.axes, turn, opts) and item["kind"] in PAIRED:
             for i in (item, twin):
                 if opts.item_choices.get(i["id"], "auto") == "auto":
                     found[i["id"]] = None, "it can't come off the same way on both sides"
     for item in items:
         c, (j, why) = choice(item, opts), found[item["id"]]
         # racks and gear come in pairs: when one side can't come off, neither does the other
-        if j is not None and item["kind"] in ("rack", "gear") and opts.item_choices.get(item["id"], "auto") == "auto":
+        if j is not None and item["kind"] in PAIRED and opts.item_choices.get(item["id"], "auto") == "auto":
             twin = _twin(item, items, plan.axes)
             if twin is not None and found[twin["id"]][0] is None:
                 j, why = None, f"{twin['label']} can't come off, so the pair stays"
@@ -1823,7 +1926,7 @@ def add_cuts(plan: Plan, hull, posts, tower: float, log=print) -> None:
     if not plan.opts.fit_printer:
         return
     keep = [(np.array([x, y, z + d / 2]), max(r, d / 2) + 3.0) for x, y, z, r, d in posts]
-    keep += [(j.pin.at, max(j.pin.r + 2, j.pin.down) + 2.0) for j in plan.joints]
+    keep += [(p.at, max(p.r + 2, p.down) + 2.0) for j in plan.joints for p in j.pins]
     plan.cuts = plan_cuts(hull, plan.opts, plan.axes, keep, tower, log)
     if plan.cuts:
         turn_over(hull, plan.cuts)
@@ -2107,7 +2210,7 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
     paints = paints or [None] * len(meshes)
     pieces: list[Piece] = []
     play = pin_play(plan.opts)
-    away = [j.pin.hole(play, up=False) for j in plan.joints] + [p.hole(play) for p in (plan.cuts.pins if plan.cuts else [])]
+    away = [p.hole(play, up=False) for j in plan.joints for p in j.pins] + [p.hole(play) for p in (plan.cuts.pins if plan.cuts else [])]
     for shape, mesh, labels in list(zip(shapes_, meshes, paints))[1:]:
         j, g = shape.joint, shape.grid
         clear = _kept_clear(shape, meshes[0])
@@ -2123,7 +2226,8 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
         if any(j is d for d in plan.dropped):
             continue
         level = [(j.axis, float(j.offset))] if abs(j.axis @ j.down) > 0.99 else []
-        body = body + _peg(j.pin, play) if j.pin.peg else body - j.pin.hole(play, down=False)
+        for p in j.pins:
+            body = body + _peg(p, play) if p.peg else body - p.hole(play, down=False)
         m, paint = _back(body, mid, labels, level)
         pieces.append(Piece(j.item["label"], "item", m, paint, _face_down(j.down)))
     hull, mid = model_solid(meshes[0])

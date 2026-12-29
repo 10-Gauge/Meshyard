@@ -184,6 +184,7 @@ class PrintOptions:
     figure: bool = False            # character figure: stands on the base with its feet, no post
     # printing in pieces (split.py; solid mode)
     pieces: str = "one"             # one | turrets | guns (single guns too) | kit (racks, tools and gear too)
+    engines: bool = False           # large engines on the outside print on their own
     item_choices: dict = field(default_factory=dict)   # {item id: separate|keep|remove|auto}, over the mode's own pick
     mount_kinds: dict = field(default_factory=dict)    # what the ship's records say is on each mount (loadout.mount_kinds)
     fit_printer: bool = False       # cut the hull into pieces that fit the build volume
@@ -1629,6 +1630,7 @@ def _shown_stand(parts, opts: PrintOptions) -> tuple[StandSpec, Grid]:
     """The stand as the viewer shows it, and the grid it was planned on. What comes off the
     hull for printing is left out: no post goes into a turret that is a piece of its own."""
     if split.wanted(opts) and opts.mode == "solid" and not opts.figure:
+        split.take_engines(parts, opts)
         off = {i["id"] for i in split.items_of(parts).values() if split.choice(i, opts) != "keep"}
         parts = [(n, m) for n, m in parts if (m.metadata.get("item") or [None])[0] not in off] or parts
     g = _preview_grid(parts, opts)
@@ -3747,6 +3749,8 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
         line2 = "   ".join(t for t in (opts.stand_text2.strip(), _scale_text(scale)) if t)
         opts = replace(opts, stand_text2=line2)
     parts = apply_overrides(parts, opts, log)
+    if in_pieces:
+        split.take_engines(parts, opts)
     report = {"source": str(glb), "mode": opts.mode, "material": opts.material, "scale": _scale_text(scale),
               "real_m": [round(x, 2) for x in real], "longest_mm": round(opts.size_mm, 1),
               "min_feature_mm": round(min_mm, 2), "stand": opts.stand}

@@ -154,6 +154,7 @@ public sealed partial class Inspector : UserControl
         Pick(ShapeBox, p.Str("stand_shape", "round"));
         Pick(PostsBox, $"{Math.Max(1, p.Long("stand_posts"))}");
         Pick(PiecesBox, Prefs.Get("printPieces", p.Str("pieces", "one")));
+        EnginesSwitch.IsOn = Prefs.Get("printEngines", p.Bool("engines") ? "1" : "0") == "1";
         FitSwitch.IsOn = Prefs.Get("printFit", p.Bool("fit_printer") ? "1" : "0") == "1";
         Pick(PoseBox, Prefs.Get("printPose", p.Str("print_pose", "flat")));
         BedWBox.Value = BedPref("printBedW", p.Num("bed_w_mm", 256));
@@ -740,6 +741,7 @@ public sealed partial class Inspector : UserControl
         }
         o["part_overrides"] = overrides;
         o["pieces"] = Picked(PiecesBox);
+        o["engines"] = EnginesSwitch.IsOn;
         o["fit_printer"] = FitSwitch.IsOn;
         o["print_pose"] = Picked(PoseBox);
         o["printer"] = Picked(PrinterBox);
@@ -936,6 +938,7 @@ public sealed partial class Inspector : UserControl
         if (!_piecesReady) return;
         UpdatePieces();
         Prefs.Set("printPieces", Picked(PiecesBox));
+        Prefs.Set("printEngines", EnginesSwitch.IsOn ? "1" : "0");
         Prefs.Set("printFit", FitSwitch.IsOn ? "1" : "0");
         Prefs.Set("printPose", Picked(PoseBox));
         Prefs.Set("printer", Picked(PrinterBox));
@@ -967,7 +970,7 @@ public sealed partial class Inspector : UserControl
         if (t == null) return;
         ClearItems();
         ItemsPanel.Visibility = Visibility.Visible;
-        ItemsSummary.Text = "Looking for turrets, guns, racks and gear…";
+        ItemsSummary.Text = "Looking for turrets, guns, racks, gear and engines…";
         ItemsButton.IsEnabled = false;
         try
         {
@@ -976,7 +979,7 @@ public sealed partial class Inspector : UserControl
             if (s.Selected != t) return;
             var items = r.Items("items").ToList();
             ItemsSummary.Text = items.Count > 0
-                ? "Auto follows the Print setting above. Leave out prints the ship without the item."
+                ? "Auto follows the settings above. Leave out prints the ship without the item."
                 : "Nothing on this model comes off.";
             foreach (var i in items) AddItemRow(i);
         }

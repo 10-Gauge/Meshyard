@@ -110,6 +110,7 @@ def _planned(path, turn=np.eye(3), **kw):
     o = _opts(**{"voxel_mm": 0.5, "pieces": "turrets", "format": "stl", **kw})
     parts = printprep.load_parts(path, [])
     printprep._orient_and_scale(parts, 150)
+    split.take_engines(parts, o)
     g = printprep.voxelize(parts, o, 0.0, QUIET)
     return parts, g, split.plan_items(g, parts, o, turn, QUIET)
 
@@ -348,6 +349,64 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         low = v[v @ j.axis < -0.1]
         assert abs(np.linalg.norm(np.cross(low, j.axis), axis=1).max() - pin.r) < 0.02 and pin.r >= 0.5
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
+
+
+def make_pod_ship(path, sunk=False):
+    """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
+    carries a small thruster, and an engine in the tail that reaches across the middle."""
+    s = trimesh.Scene()
+    s.add_geometry(_colored(trimesh.creation.box([4, 3, 20]), (200, 30, 30), "red"), node_name="body")
+    for x, side in ((1, "left"), (-1, "right")):
+        s.graph.update(frame_to=f"Thruster_Main_Base_{side}", frame_from="body")
+        arm, pod = trimesh.creation.box([2, 1, 2]), trimesh.creation.box([2, 2, 6])
+        arm.apply_translation([(1.1 if sunk else 2.8) * x, 0, -5])
+        pod.apply_translation([(1.15 if sunk else 4.5) * x, 0, -5])
+        nozzle = trimesh.creation.cylinder(radius=0.7, height=1)
+        nozzle.apply_translation([(1.15 if sunk else 4.5) * x, 0, -8.4])
+        small = trimesh.creation.box([0.5, 0.5, 0.8])
+        small.apply_translation([6 * x, 0.3, 3])
+        wing = trimesh.creation.box([5, 0.5, 4])
+        wing.apply_translation([4 * x, 0, 3])
+        for name, m, parent in ((f"arm_{side}", arm, f"Thruster_Main_Base_{side}"), (f"pod_{side}", pod, f"Thruster_Main_Base_{side}"),
+                                (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
+                                (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
+            s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
+    tail = trimesh.creation.box([3.5, 2, 4])
+    tail.apply_translation([0, 0, -10])
+    s.add_geometry(_colored(tail, (30, 160, 30), "green"), node_name="hardpoint_engine_middle", parent_node_name="body")
+    s.export(str(path))
+    return path
+
+
+def test_large_engines_come_off_with_their_housings(tmp_path):
+    ship = make_pod_ship(tmp_path / "s.glb")
+    parts = printprep.load_parts(ship, [])
+    engines = split.items_of(parts, "engine")
+    assert set(engines) == {"Thruster_Main_Base_left", "Thruster_Main_Base_right"}
+    assert all(len(e["parts"]) == 3 for e in engines.values()) and not split.items_of(parts)
+    assert {i["kind"] for i in split.list_items(parts)} == {"engine"}
+    split.take_engines(parts, _opts())
+    assert not split.items_of(parts)                    # only when asked for
+    rep = printprep.prepare(ship, tmp_path / "e", _opts(engines=True, format="stl"), log=QUIET)
+    assert rep["watertight"] and rep["pieces"] == 3 and not rep["kept_on"]
+
+
+def test_an_engine_gets_two_pins_and_slides_out(tmp_path):
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb"), engines=True, pieces="one")
+    pieces = _cut(plan, g, parts)
+    assert len(plan.joints) == 2 and len(plan.pins) == 4 and np.allclose(plan.joints[0].axis, -plan.joints[1].axis)
+    for j, piece in zip(plan.joints, pieces):
+        a, b = j.pins
+        assert np.linalg.norm(a.at - b.at) > 5 * a.r - 0.1 and abs((a.at - b.at) @ j.axis) < 1e-6
+        assert all(_overlap(piece.mesh, pieces[-1].mesh, j.axis, up=u) < 0.1 for u in (0.02, 1, 4))
+
+
+def test_an_engine_sunk_into_the_hull_or_too_big_for_the_plate_stays(tmp_path):
+    _, _, plan = _planned(make_pod_ship(tmp_path / "s.glb", sunk=True), engines=True, pieces="one")
+    assert not plan.joints and len(plan.kept) == 2
+    ship = make_pod_ship(tmp_path / "t.glb")
+    _, _, plan = _planned(ship, engines=True, pieces="one", fit_printer=True, bed_w_mm=50, bed_d_mm=50)
+    assert not plan.joints and all("plate" in why for _, why in plan.kept)
 
 
 def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(tmp_path, monkeypatch):

@@ -151,7 +151,7 @@ def cmd_print(a, s):
         stand_shape="rect" if (a.plate is not None or a.plate_scale) else None,
         stand_text=a.plate if a.plate is not None else (stem if a.plate_scale else None),
         stand_text2=a.plate2, stand_scale=True if a.plate_scale else None, paint_colors=a.colors,
-        paint_detail_mm=a.paint_detail, pieces=a.pieces, print_pose=a.pose, fit_printer=True if a.fit else None,
+        paint_detail_mm=a.paint_detail, pieces=a.pieces, engines=True if a.engines else None, print_pose=a.pose, fit_printer=True if a.fit else None,
         item_choices={**{n: "separate" for n in a.separate}, **{n: "keep" for n in a.keep}} or None, **_printer(a))
     if not a.glb:
         opts.mount_kinds = loadout.mount_kinds(inst, asset)
@@ -287,7 +287,8 @@ def main(argv=None):
     pr.add_argument("--pieces", choices=["one", "turrets", "guns", "kit"],
                     help="turrets print separately and pin back on; guns: single guns on hardpoints too; "
                          "kit: missile racks, tool arms and landing gear too")
-    pr.add_argument("--list-items", action="store_true", help="list the turrets, guns, racks and gear that can come off, and stop")
+    pr.add_argument("--engines", action="store_true", help="large engines on the ship's sides print separately, with their housings")
+    pr.add_argument("--list-items", action="store_true", help="list the turrets, guns, racks, gear and engines that can come off, and stop")
     pr.add_argument("--separate", action="append", default=[], metavar="ID", help="print this item (from --list-items) separately")
     pr.add_argument("--keep", action="append", default=[], metavar="ID", help="leave this item on the hull")
     pr.add_argument("--fit", action="store_true", help="cut the hull into pieces that fit the printer, one per plate")

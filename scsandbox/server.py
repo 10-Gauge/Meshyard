@@ -482,7 +482,7 @@ PRINT_OPTS = {"material": str, "size_mm": float, "scale": float, "mode": str, "v
               "stand_scale": bool, "stand_forward_mm": float, "stand_side_mm": float, "paint_colors": int, "paint_detail_mm": lambda v: min(max(float(v), 0.0), 5.0),
               "stand_posts": lambda v: 2 if int(v) >= 2 else 1, "stand_base_w_mm": float, "stand_base_d_mm": float,
               "stand_base_color": _hex, "stand_logo_color": _hex, "stand_text_color": _hex, "stand_text2_color": _hex, "stand_post_color": _hex,
-              "pieces": str, "item_choices": _choices, "fit_printer": bool, "print_pose": str,
+              "pieces": str, "engines": bool, "item_choices": _choices, "fit_printer": bool, "print_pose": str,
               "printer": lambda v: v if v in bambu.PRINTERS else "", "bed_w_mm": _bed, "bed_d_mm": _bed, "bed_h_mm": _bed,
               "stand_logo": lambda v: re.sub(r"[^A-Za-z]", "", str(v))[:8]}  # manufacturer code or "auto"
 

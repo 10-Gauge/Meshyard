@@ -190,6 +190,8 @@
                         <TextBlock Text="Pieces" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
                         <ComboBox x:Name="PiecesBox" Header="Print" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
                                   ToolTipService.ToolTip="Turrets (or guns too) print on their own, flat on the plate, so no supports pull on thin barrels. Each one gets a pin hole and a matching hole in the hull, and keeps its paint." />
+                        <ToggleSwitch x:Name="EnginesSwitch" Header="Large engines separate" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
+                                      ToolTipService.ToolTip="Engines that stand out on both sides of the ship, like the Cutter's, print on their own with their housings, so the hull needs less support. They pin back on" />
                         <ToggleSwitch x:Name="FitSwitch" Header="Cut the hull to fit my printer" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
                                       ToolTipService.ToolTip="Cuts a hull that is too big for the printer into as few pieces as possible, each on its own plate, with pins to line them up" />
                         <Grid ColumnSpacing="12">

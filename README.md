@@ -93,11 +93,13 @@ Thin barrels and long supports don't mix: the barrel usually snaps when the supp
 - **Turrets and single guns separate** also takes off guns that sit on a hardpoint of their own.
 - **Kit** adds missile racks, tool arms and landing gear.
 
-Point defense turrets always print as part of the hull, and so does anything built into it. **Choose what comes off** lists the turrets, guns, racks and gear on the ship, so you can split one off, keep it on the hull or leave it out of the print. Anything too small or too thin to hold a pin stays on the hull, and the result says so.
+**Large engines separate** works with any of these. Engines that stand out on both sides of the ship, like the ones on the Cutter or the Cutlass Black, come off with their housings and pin back on, so the hull prints with less support under it. Guns and turrets that sit on such an engine go with it. Engines sunk into the hull stay where they are.
+
+Point defense turrets always print as part of the hull, and so does anything built into it. **Choose what comes off** lists the turrets, guns, racks, gear and large engines on the ship, so you can split one off, keep it on the hull or leave it out of the print. Anything too small or too thin to hold a pin stays on the hull, and the result says so.
 
 Each part is cut off flat at its neck, the narrowest spot where it meets the hull, and the hull keeps its own shape underneath. A turret's pin sits on the point it turns on in the game, so you can glue it on facing another way for a scene, as far as nothing on the hull is in its way.
 
-Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament. The result lists what you need. The holes are a little wider than the pins, by an amount that suits your nozzle size, and shaped so that no support ends up inside them. The pins slide in by hand, and a drop of glue keeps them there.
+Every piece gets a pin hole with a matching hole in the hull. Bigger joints use printed pins that come on the plate with the parts, with a spare of each size. Small ones take a short piece of 1.75 mm filament, and a large engine gets two pins where there is room, so it can't turn. A small gun with no room for a pin has a little peg of its own instead, so if a gun ever breaks you can print just that one again. The result lists what you need. The holes are a little wider than the pins, by an amount that suits your nozzle size, and shaped so that no support ends up inside them. The pins slide in by hand, and a drop of glue keeps them there.
 
 **Cut the hull to fit my printer** is for prints bigger than the plate. Pick your printer (the Bambu Lab ones are listed) or type in its build volume, and choose how the hull prints: horizontal, vertical, or at 45 degrees, nose up or down. The hull is then cut into as few pieces as will fit, evenly left and right, with pins to line them up. Each piece stands on its flat cut wherever that prints better, so the back half of a ship printed nose up comes out nose down. A cut moves a little along the ship, by up to 5% of its length, when that keeps the end of a gun or an engine whole.
 
@@ -216,8 +218,9 @@ meshyard print <name> --material resin     finer detail, for a resin printer
 meshyard print <name> --mode parts --format stl    one STL per part
 meshyard print <name> --stand peg --list-thin      list parts too thin to print at that size
 meshyard print <name> --pieces turrets --stand peg    turrets on their own plate, pinned back on
+meshyard print <name> --engines --stand peg    large engines on their own too
 meshyard print <name> --scale 100 --fit --printer H2C    cut to fit the printer, one piece per plate
-meshyard print <name> --list-items         list the turrets, guns and racks that can come off
+meshyard print <name> --list-items         list the turrets, guns, racks and engines that can come off
 meshyard print my_model.glb --glb          make any GLB printable
 meshyard export <name> -f fbx              FBX, OBJ, glTF, DAE, USDZ and so on
 meshyard blender install | open            set up or open the Blender sandbox
