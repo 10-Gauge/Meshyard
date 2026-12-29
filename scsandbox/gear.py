@@ -36,7 +36,7 @@ import numpy as np
 from . import blendertools, gearclips, itemclips, models, tools, wingends
 from .installs import Install
 
-POSE_VERSION = 30
+POSE_VERSION = 31
 # pose kind -> (cache name, file suffix, what it is in messages)
 KINDS = {"gear": ("gearup", "gearup", "landing gear"),
          "weapons_out": ("weapons_out", "wout", "deployable weapons"),
