@@ -322,7 +322,7 @@ def test_the_pin_list_says_how_thick_the_pins_are(on_necks):
     size = 2 * next(j.pin for j in plan.joints if j.pin.printed).thick(0.3)
     assert len(pins) == 2 and all(abs(p.mesh.extents[1] - size) < 0.01 and p.name.startswith(f"Pin {size:.1f} x ") for p in pins)
     assert split.pin_list(plan)[0] == f"1 printed {size:.1f} mm pin(s)"
-    assert split.pin_list(plan)[1].startswith("2 piece(s) of 1.75 mm filament, ")
+    assert split.pin_list(plan)[1].startswith("2 small gun(s) with a peg of their own")
 
 
 @pytest.mark.parametrize("nozzle", [0.2, 0.4, 0.6, 0.8])
@@ -334,8 +334,26 @@ def test_a_ring_around_a_pin_hole_is_thick_enough_for_the_nozzle(nozzle):
         assert distance(x, y, -3.0) < -max(0.4, 1.1 * nozzle)
 
 
-def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(on_necks):
+def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
     _, _, plan, pieces = on_necks
+    for j, piece in zip(plan.joints, pieces):
+        if j.item["kind"] != "gun":
+            continue
+        pin, hull = j.pin, pieces[-1].mesh
+        assert pin.peg and not pin.printed and piece.mesh.is_watertight and len(piece.mesh.split()) == 1
+        # it sticks out of the gun by its length, thinner than its hole, and lies down when it prints
+        under = j.offset - (piece.mesh.vertices @ j.axis).min()
+        assert abs(under - pin.length(0.3)) < 0.01 and under >= 1.5 and abs(j.axis @ j.down) < 0.01
+        v = piece.mesh.vertices - pin.at
+        low = v[v @ j.axis < -0.1]
+        assert abs(np.linalg.norm(np.cross(low, j.axis), axis=1).max() - pin.r) < 0.02 and pin.r >= 0.5
+        assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
+
+
+def test_a_neck_too_thin_for_a_pin_gets_thicker_around_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(split, "PEG_RADII", ())
+    parts, g, plan = _planned(make_neck_ship(tmp_path / "s.glb"), pieces="guns")
+    pieces = _cut(plan, g, parts)
     guns = [j for j in plan.joints if j.item["kind"] == "gun"]
     assert len(guns) == 2 and abs(guns[0].offset - guns[1].offset) < 0.5
     for j in guns:                  # between the wing and the gun, not through the gun

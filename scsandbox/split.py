@@ -65,6 +65,9 @@ CONE_TIP = 0.2                     # radius left at the pointed end of a hole
 STANDS, UPRIGHT = 0.77, 0.985      # how far (cosine) a hole may lean and still get a pointed end, or one on its middle
 END_PLAY = 0.4                     # how far a pin stays away from the end of its hole
 PIN_POINT = 0.5                    # how much of its radius a printed pin loses toward its ends
+PEG_RADII = (1.2, 1.0, 0.8, 0.6, 0.5)    # the peg a small gun gets of its own, instead of a pin
+PEG_ROOT = 1.2                     # how far that peg goes into the gun, so the two are one
+PEG_DEEP = 5.0                     # and how deep its hole in the hull is at most
 THIN_NECK = 0.45                   # half the least width of a neck that is thickened to hold a pin
 JOINT_GAP = 0.2                    # play between an item and the hull around it
 CREVICE_MM = 1.5                   # the hull doesn't reach into gaps in an item under twice this
@@ -321,10 +324,11 @@ class Pin:
     ridges: tuple = (None, None)    # up, down: where the roof of the hole points if it prints lying down
     cones: tuple = (0.0, 0.0)       # up, down: how much of the depth is its pointed end
     lean: np.ndarray | None = None  # what's up when the hull prints, if its hole leans there
+    peg: bool = False    # part of the item, that goes into a hole in the hull: up is how far it's in the item
 
     @property
     def printed(self) -> bool:
-        return self.r > FILAMENT_R + 1e-6
+        return not self.peg and self.r > FILAMENT_R + 1e-6
 
     def bore(self, play: float) -> float:
         """The hole's radius."""
@@ -336,22 +340,33 @@ class Pin:
 
     def length(self, play: float) -> float:
         R, thick = self.bore(play), self.thick(play)
-        tip = thick * (1 - PIN_POINT if self.printed else 1)
+        tip = thick * (1 - PIN_POINT if self.printed or self.peg else 1)
         room = 0.0
-        for depth, cone, lean in zip((self.up, self.down), self.cones, (None, self.lean)):
+        for depth, cone, lean in list(zip((self.up, self.down), self.cones, (None, self.lean)))[1 if self.peg else 0:]:
             cos = 1.0 if lean is None else abs(self.axis @ lean)
             under = max(_under_tip(tip, R, cos), _under_tip(thick, R, cos) - thick + tip)
             room += min(depth, depth - cone + R - under) - END_PLAY
+        if self.peg:            # what sticks out of the item
+            return max(0.5, room)
         return math.floor(2 * room + 1e-6) / 2           # few lengths, so there are few to mix up
 
     def hole(self, play: float, up: bool = True, down: bool = True):
         """The hole on either side of the joint. The slicer would fill a plain one with support,
         and the pin wouldn't go in: so the roof of one that prints lying down is a ridge, and
         the end of one that stands upright a cone."""
-        out = [_bore(self.at, way * self.axis, self.bore(play), depth, ridge, cone, lean, 0.3 if self.printed else 0.0)
+        out = [_bore(self.at, way * self.axis, self.bore(play), depth, ridge, cone, lean, 0.3 if self.printed or self.peg else 0.0)
                for way, depth, ridge, cone, lean, on in zip((1, -1), (self.up, self.down), self.ridges, self.cones,
                                                             (None, self.lean), (up, down)) if on]
         return out[0] + out[1] if len(out) == 2 else out[0]
+
+
+def _peg(pin: Pin, play: float):
+    """The peg of an item as a solid, pointed at its end, from where it's one with the item."""
+    from manifold3d import Manifold
+    far, tip = pin.length(play), PIN_POINT * pin.r
+    rod = Manifold.cylinder(pin.up + far - tip, pin.r, pin.r, 48) \
+        + Manifold.cylinder(tip, pin.r, pin.r - tip, 48).translate((0, 0, pin.up + far - tip))
+    return rod.translate((0, 0, -pin.up)).transform(np.hstack([_frame(-pin.axis), np.asarray(pin.at, float)[:, None]]))
 
 
 def _frame(axis: np.ndarray) -> np.ndarray:
@@ -700,10 +715,11 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
                     general.append((v, 0.06 if col == 2 and A is not axes else 0.0))
     best, seats = None, False
     up, wall = axes @ pose_rotation(opts.print_pose)[2], pin_wall(opts)       # up when the hull prints
+    pegs = tuple(r for r in PEG_RADII if r >= pin_wall(opts)) if item["kind"] == "gun" else ()
     for tries in (cands, general) if way is None else ([(way, 0.0)],):
         for axis, bonus in tries:
             found, any_seat = _best_cut(near, body, solid, shell, axis, joint, bonus,
-                                        _ridge(axis, up, axes), up if abs(axis @ up) > STANDS else None, wall)
+                                        _ridge(axis, up, axes), up if abs(axis @ up) > STANDS else None, wall, pegs)
             seats |= any_seat
             if found is not None and (best is None or found[0] < best[0]):
                 best = found
@@ -723,11 +739,11 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost), ""
 
 
-def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float):
+def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = ()):
     """The best flat cut across an axis: (cost, axis, offset, pin, whether the pin sits on the
     joint, the side to print on), or None; and whether there was any seat for a pin at all.
     ridge, stands: which way the roof of the hole in the hull points, and what's up in the
-    print if the hole stands there (None: it lies). wall: see pin_wall."""
+    print if the hole stands there (None: it lies). wall: see pin_wall; pegs: see _seat_pin."""
     from scipy import ndimage
     step = near.step
     view = _View(near, axis, body)
@@ -754,7 +770,7 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
     # the best cut that also has room for a pin; a thin wing gets a shallow one if it must
     corners = np.ones((3, 3, 3))
     rooms: dict[int, np.ndarray] = {}
-    for least in (1.6, 1.2):
+    for least, boss in ((1.6, not pegs), (1.2, not pegs), *([(1.6, True), (1.2, True)] if pegs else [])):
         for rank, k, room, middle in sorted(ways, key=lambda w: w[:2]):
             if k not in rooms:
                 # in the item itself, not in a bit of it that hangs on nothing but the hull
@@ -775,8 +791,11 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
             lies = abs(axis @ down) < 0.7               # on its side, and then so does its hole
             holes = (-down if lies else None, ridge), (None if lies else axis, stands), wall
             for at in ((joint[:3, 3], None) if middle else (None,)):
-                pin = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, least, *holes)
+                pin = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, least, *holes, () if boss else pegs, boss)
                 if pin is not None:
+                    if pin.peg:
+                        down = _best_side(t[:, :, k:], view.F, lying=True)
+                    rank += 0.3 if pegs and pin.boss else 0.0
                     # another direction beats one that doesn't free a good part of the item
                     rank += 1.5 * max(0.0, float(c["lost"][k] + c["touch"][k]) - 0.1)
                     return (rank, axis, offset, pin, at is not None, down), True
@@ -970,23 +989,27 @@ def _whole_item(item: np.ndarray, solid: np.ndarray, above: np.ndarray, alone: n
     return whole | (solid & above & ~alone & (mine > theirs)), whole & ~item
 
 
-def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float, at, spot, least: float, ridges, stands, wall: float) -> Pin | None:
+def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float, at, spot, least: float, ridges, stands, wall: float,
+              pegs: tuple = (), boss_too: bool = True) -> Pin | None:
     """The thickest pin that fits a seat and goes in at least that deep (mm): on the joint when
     `at` is given, else in the roomiest spot near the middle of the seat. A neck too thin for
     a bit of filament is thickened around it. ridges, stands: for the item's hole and for the
     hull's, where its roof points (None: it has none) and what's up in the print if it stands
-    there (None: it lies)."""
+    there (None: it lies). pegs: how thick a peg of the item's own may be, where there's no
+    room for a pin; boss_too: whether its neck may get thicker instead."""
     n = int(math.ceil(_ridge_reach(PIN_RADII[0] + PIN_GAP + wall) / step))
     U, W = np.meshgrid(*[np.arange(-n, n + 1) * step] * 2, indexing="ij")
     roofs = [None if d is None else (d @ view.F)[:2] for d in ridges]
     sides = (t[:, :, k:], np.flip(s[:, :, :k], axis=2))
     lean = None if stands[1] is None or abs(axis @ stands[1]) > UPRIGHT else stands[1]
-    for r, roofed, boss in (*((r, True, False) for r in (*PIN_RADII, FILAMENT_R)), (FILAMENT_R, False, False), (FILAMENT_R, True, True)):
-        printed = r > FILAMENT_R
+    for r, roofed, boss, peg in (*((r, True, False, False) for r in (*PIN_RADII, FILAMENT_R)), (FILAMENT_R, False, False, False),
+                                 *((r, roofed, False, True) for r in pegs for roofed in (True, False)),
+                                 *([(FILAMENT_R, True, True, False)] if boss_too else [])):
+        printed = r > FILAMENT_R and not peg
         R = r + (PIN_GAP if printed else FILAMENT_GAP)
-        ok = room >= (THIN_NECK if boss else R + (max(PIN_WALL, wall) if printed else wall))
+        ok = room >= (THIN_NECK if boss else r if peg else R + (max(PIN_WALL, wall) if printed else wall))
         for d in roofs:
-            if d is not None and roofed and not boss and ok.any():
+            if d is not None and roofed and not boss and not peg and ok.any():
                 ok &= _ridge_fits(room, R, wall, d, step)
         if at is not None:
             if not ok[spot]:
@@ -1011,7 +1034,11 @@ def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float,
 
         holes = []
         whole = R + wall - step / 2
-        for v, d, stand, reach in zip(sides, roofs, stands, (max(0.0, THIN_NECK - step), r) if boss else (whole, whole)):
+        if peg:                         # nothing but the item has to be around it there
+            if deep(sides[0], max(0.0, r - step / 2)) < 0.6:
+                continue
+            holes.append((min(PEG_ROOT, deep(sides[0], max(0.0, r - step / 2)) + 0.4), 0.0))
+        for v, d, stand, reach in list(zip(sides, roofs, stands, (max(0.0, THIN_NECK - step), r) if boss else (whole, whole)))[len(holes):]:
             depth, cone = deep(v, reach, d if roofed and not boss else None), 0.0
             if stand is not None:       # it gets a pointed end
                 if stand is lean:
@@ -1024,13 +1051,16 @@ def _seat_pin(room, t, s, k: int, step: float, view: _View, axis, offset: float,
                 else:                   # or part of one, in a thin wing
                     cone = min(max(0.0, depth - 1.6), point)
                     depth = min(depth, 1.6 + cone)
-            holes.append((min(depth, 9.0, max(4.5, 3 * r)), cone))
-        if min(depth for depth, _ in holes) < (max(2.0, r) if printed else least) \
+            holes.append((min(depth, 9.0, PEG_DEEP if peg else max(4.5, 3 * r)), cone))
+        if peg:
+            if holes[1][0] - holes[1][1] < max(least, r):
+                continue
+        elif min(depth for depth, _ in holes) < (max(2.0, r) if printed else least) \
                 or min(depth - cone for depth, cone in holes) < max(least, 0.5 * r):
             continue
         c = np.asarray(at, float) if at is not None else view.F[:, 0] * view.lines[0][i] + view.F[:, 1] * view.lines[1][j]
         depths, cones = zip(*holes)
-        return Pin(c + axis * (offset - axis @ c), axis, r, *depths, boss, tuple(d if roofed else None for d in ridges), cones, lean)
+        return Pin(c + axis * (offset - axis @ c), axis, r, *depths, boss, tuple(d if roofed else None for d in ridges), cones, lean, peg)
     return None
 
 
@@ -1038,15 +1068,15 @@ def _run(b: np.ndarray) -> int:
     return int(len(b) if b.all() else np.argmin(b))
 
 
-def _best_side(t: np.ndarray, F: np.ndarray) -> np.ndarray:
+def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False) -> np.ndarray:
     """Which side of an item faces the plate: the one that leaves the least air to hold up
     under it and a fair footprint, without standing a long barrel on end (it would snap
-    between layers)."""
+    between layers). lying: not on either end, where its peg would be in the way or snap."""
     idx = np.argwhere(t)
     t = t[tuple(slice(a, b + 1) for a, b in zip(idx.min(axis=0), idx.max(axis=0)))]
     ext = np.array(t.shape, float)
     vol, best = float(t.sum()), None
-    for ax in range(3):
+    for ax in range(2 if lying else 3):
         for sign in (1, -1):            # sign 1: the low end of the axis is down
             a = np.moveaxis(t, ax, 2)
             if sign < 0:
@@ -2093,7 +2123,8 @@ def cut_pieces(plan: Plan, shapes_: list[Shape], meshes: list[trimesh.Trimesh], 
         if any(j is d for d in plan.dropped):
             continue
         level = [(j.axis, float(j.offset))] if abs(j.axis @ j.down) > 0.99 else []
-        m, paint = _back(body - j.pin.hole(play, down=False), mid, labels, level)
+        body = body + _peg(j.pin, play) if j.pin.peg else body - j.pin.hole(play, down=False)
+        m, paint = _back(body, mid, labels, level)
         pieces.append(Piece(j.item["label"], "item", m, paint, _face_down(j.down)))
     hull, mid = model_solid(meshes[0])
     if away:
@@ -2395,12 +2426,15 @@ def pin_list(plan: Plan, pieces: list[Piece] = []) -> list[str]:
         if p.printed:
             size = f"{2 * p.thick(play):.1f}"
             printed[size] = printed.get(size, 0) + 1
-        else:
+        elif not p.peg:
             filament.append(p.length(play))
     out = [f"{n} printed {d} mm pin(s)" for d, n in printed.items()]
     if filament:
         out.append(f"{len(filament)} piece(s) of 1.75 mm filament, {min(filament):g} to {max(filament):g} mm long"
                    if min(filament) != max(filament) else f"{len(filament)} piece(s) of 1.75 mm filament, {filament[0]:g} mm long")
+    pegs = sum(p.peg for p in plan.pins)
+    if pegs:
+        out.append(f"{pegs} small gun(s) with a peg of their own: a drop of glue holds them")
     tips = [p for p in pieces if p.kind == "item" and p.group]
     if tips:
         out.append(f"glue for {len(tips)} small end(s) a cut took off")
