@@ -194,14 +194,20 @@ def _add_gear_clips(install: Install, settings: dict, out: Path, scene: Path, lo
     mark = out / gearclips.ADDED
     if mark.exists() and mark.read_text(encoding="utf-8").strip() == gearclips.VERSION:
         return
-    try:
-        with tempfile.TemporaryDirectory(prefix="meshyard-clips-") as work:
-            gearclips.use_last_listed(install, settings, Path(_long(scene)), Path(work), log)
-            gearclips.add_missing(install, settings, Path(_long(scene)), Path(work), log)
-    except (tools.ToolError, OSError, ValueError) as e:
-        log(f"couldn't check the export's landing gear clips: {str(e)[-300:]}")
+    failed = False
+    for step in (gearclips.use_last_listed, gearclips.add_missing):
+        try:
+            with tempfile.TemporaryDirectory(prefix="meshyard-clips-") as work:
+                step(install, settings, Path(_long(scene)), Path(work), log)
+        except Exception as e:  # noqa: BLE001 - a rig laid out in a new way mustn't stop a pose
+            failed = True
+            log(f"couldn't check the export's landing gear clips: {str(e)[-300:] or repr(e)}")
+    if failed:
         return
-    mark.write_text(gearclips.VERSION, encoding="utf-8")
+    try:
+        mark.write_text(gearclips.VERSION, encoding="utf-8")
+    except OSError as e:
+        log(f"couldn't note that the landing gear clips were checked: {e}")
 
 
 def pose_for(install: Install, settings: dict, asset: dict, log=print, kind: str = "gear") -> dict:
