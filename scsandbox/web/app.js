@@ -354,7 +354,7 @@ function applyPrintDefaults(p) {
   $("p-mode").value = p.mode || "solid";
   $("p-format").value = p.format || "3mf";
   $("p-colors").value = String(p.paint_colors || 0);
-  $("p-pdetail").value = String(p.paint_detail_mm ?? 1);
+  $("p-pdetail").value = String(p.paint_detail_mm ?? 0.5);
   $("p-stand").value = p.stand || "none";
   $("p-posts").value = String(p.stand_posts || 1);
   for (const [k, id] of Object.entries(STAND_COLORS)) $(id).value = p[k] || "";
@@ -549,7 +549,7 @@ $("b-print").onclick = async () => {
         // painted 3MF: which color goes in which filament slot
         const c = document.createElement("div");
         c.className = "swatches";
-        c.append(r.project ? "Colors: " : "Painted for Bambu Studio: import it into a project (Ctrl+I) to match the colors to your filaments. Colors: ");
+        c.append(r.project ? "Colors: " : "Painted for Bambu Studio: import it into a project (Ctrl+I) to match the colors to your filaments, and set Quality > Wall generator to Arachne for the finest lines. Colors: ");
         r.colors.forEach((hex, i) => {
           const sw = document.createElement("span");
           sw.className = "swatch";

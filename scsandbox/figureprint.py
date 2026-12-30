@@ -11,13 +11,14 @@ import numpy as np
 import trimesh
 
 from . import patterns
-from .paintcut import MIN_ISLAND_MM2, PRINT_WIDTHS
+from .paintcut import MIN_ISLAND_MM2, printed_line
 
 IRIS, WHITE, BROW, SKIN = (re.compile(p) for p in (r"^eyes_iris", r"^eyes_white", r"^(eyebrows|head_brows)", r"^head_skin"))
 EYE_WIDTHS = 2.6        # an open eye is this many irises wide
 EYE_HEIGHT = 0.95       # and this many high
-EYE_SIDE = 0.75         # what shows of the white on each side, in printable lines
-EYE_LINES = 0.9         # how high an eye has to be, in printable lines (the lids cut the iris off)
+EYE_NOZZLES = 2.1       # an iris is at least this many nozzle widths wide: any less, and the white beside it is a speck
+EYE_SIDE = 0.75         # what shows of the white on each side, as a share of that
+EYE_LINES = 0.9         # and how high an eye has to be (the lids cut the iris off)
 EYE_GROWTH = 1.35       # an eye drawn wider than this times its own width looks wrong: leave it out
 BROW_LINES = 2.5        # and so does an eyebrow shorter than this many of its widths
 WHITE_RGB = (232, 227, 221)     # the white of an eye on a print (the game's is shaded gray)
@@ -30,7 +31,7 @@ BROW_WIDE = 0.8         # how wide one is drawn at least, in printable lines
 STEP_MM = 0.08          # points of a drawn eye
 COARSE = 5              # but one of its corners only every so many: the paint looks for triangles by samples on them
 FINE_PX = 0.02          # and pixels (mm)
-USUAL_DETAIL_MM = 1.0   # the usual paint_detail_mm; a higher one asks for simpler paint
+USUAL_DETAIL_MM = 0.5   # the usual paint_detail_mm; a higher one asks for simpler paint
 
 
 def _named(parts, what) -> list:
@@ -41,7 +42,7 @@ def prepare(parts: list, nozzle_mm: float, log=print, detail_mm: float = 0.0) ->
     """A figure's parts (at print size) as its paint should see them. detail_mm: the
     smallest color patches asked for, if larger than usual."""
     nozzle_mm = nozzle_mm * max(1.0, detail_mm / USUAL_DETAIL_MM)
-    line = PRINT_WIDTHS * nozzle_mm
+    line = printed_line(nozzle_mm)
     skin, irises = _named(parts, SKIN), _named(parts, IRIS)
     if not skin or not irises:
         return bolder_marks(parts, nozzle_mm, log) if skin else parts
@@ -85,8 +86,9 @@ def _side_of_face(iris, irises: list, around: list, brows: list, line: float, ga
     up = np.cross(out, side)
 
     own = 2 * float(np.sqrt(area.sum() / np.pi))           # the iris as wide as it is
-    wide = max(own, line)
-    w, h = max(EYE_WIDTHS * own, wide + 2 * EYE_SIDE * line), max(EYE_HEIGHT * own, EYE_LINES * line)
+    least = max(EYE_NOZZLES * gap, line)
+    wide = max(own, least)
+    w, h = max(EYE_WIDTHS * own, wide + 2 * EYE_SIDE * least), max(EYE_HEIGHT * own, EYE_LINES * least)
     eye = bool(w <= own * EYE_WIDTHS * EYE_GROWTH + 1e-6)
     tri = np.concatenate([np.asarray(m.triangles) for m in brows]) if brows else np.zeros((0, 3, 3))
     if others and len(tri):

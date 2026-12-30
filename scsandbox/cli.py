@@ -274,7 +274,7 @@ def main(argv=None):
     pr.add_argument("--paint", metavar="PAINT", help="print in one of the ship's paints (a Paint_... item name)")
     pr.add_argument("--colors", type=int, metavar="N", help="3MF: paint the print in N filament colors for Bambu Studio")
     pr.add_argument("--paint-detail", type=float, metavar="MM",
-                    help="painted 3MF: color patches smaller than this take the color around them (default 1)")
+                    help="painted 3MF: color patches smaller than this take the color around them (default 0.5)")
     pr.add_argument("--no-panel-details", action="store_true",
                     help="don't cut the panel lines, bolts and vents into the surface")
     pr.add_argument("--nozzle", type=float, help="nozzle width, or finest line of a resin printer, in mm (default 0.4 or 0.13)")

@@ -606,6 +606,8 @@ def test_bambu_project_holds_every_plate_painted(ship, tmp_path, monkeypatch):
     assert len(settings["filament_flow_ratio"]) == len(rep["colors"])
     # Bambu Studio only keeps a setting that differs from its own profile when it's listed
     assert settings["enable_support"] == "1" and "enable_support" in settings["different_settings_to_system"][0].split(";")
+    # narrow lines of paint need the Arachne wall generator, and Bambu's own profiles have the classic one
+    assert settings["wall_generator"] == "arachne" and "wall_generator" in settings["different_settings_to_system"][0].split(";")
     # only the pins do without, or the short ones get it all around and marks where they have to fit
     objects = re.findall(r'<object id="\d+">\s*<metadata key="name" value="([^"]*)"/>(.*?)<part ', config, re.S)
     assert any(name.startswith("Pin ") for name, _ in objects) and any(name.startswith("Hull") for name, _ in objects)

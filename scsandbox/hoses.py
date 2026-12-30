@@ -13,7 +13,7 @@ import math
 import numpy as np
 
 from . import panellines, parallel
-from .paintcut import PRINT_WIDTHS, _look_alikes
+from .paintcut import _look_alikes, printed_line
 
 # A hose is at least this many times longer than the way around it.
 LONG = 3.0
@@ -122,7 +122,7 @@ def paint_over(paint, looks, meshes, seen, nozzle_mm: float):
     Returns (seen without those hoses, how many there were)."""
     from scipy.spatial import cKDTree
     hose = _lying(paint, nozzle_mm)
-    width = PRINT_WIDTHS * nozzle_mm
+    width = printed_line(nozzle_mm)
     spots = []
     for sp, mesh, sample in zip(looks, meshes, seen):
         number = hose[paint.face_of[sample]]

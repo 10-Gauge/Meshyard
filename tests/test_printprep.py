@@ -718,10 +718,10 @@ def test_paint_lines_are_cut_smooth_through_the_triangles():
 LIGHT, RED, BLUE, TURNED = (220, 220, 220), (160, 40, 30), (40, 60, 200), 0.3
 
 
-def _painted_plate(*flat, nozzle=0.4):
+def _painted_plate(*flat, nozzle=0.8):
     """Paint a dark 30 x 12 mm plate with flat shapes on it: (outline, color), turned a little
-    against the triangles. Returns how wide a color is, on average over each step along them
-    (from -10 to 10)."""
+    against the triangles. A 0.8 mm nozzle prints lines 1 mm wide. Returns how wide a color
+    is, on average over each step along them (from -10 to 10)."""
     plate = trimesh.creation.box(extents=[30, 12, 3])
     plate.metadata["rgb"] = (60, 60, 60)
     parts = [("plate", plate)]
@@ -754,11 +754,27 @@ def _rib(width, y=0.0, x0=-15, x1=15):
 
 def test_thin_ribs_are_painted_whole_or_not_at_all():
     # 0.3 mm (a Colossus fin rib at 1:100) used to survive in some spots and not in others.
-    # It is printed two and a half nozzle widths wide
-    for nozzle in (0.4, 0.3):
+    # It is printed one and a quarter nozzle widths wide
+    for nozzle in (0.6, 0.4):
         kept = _painted_plate((_rib(0.3), LIGHT), nozzle=nozzle)(LIGHT)
-        assert kept.min() > 2.1 * nozzle and kept.max() < 2.9 * nozzle
+        assert kept.min() > 1.05 * nozzle and kept.max() < 1.45 * nozzle, nozzle
     assert _painted_plate((_rib(0.05), LIGHT))(LIGHT).max() == 0
+
+
+def test_a_line_is_as_wide_as_the_wall_generator_needs():
+    """Arachne prints a strip a nozzle width wide as one line, on every layer. Bambu Studio
+    gives one up to 0.2 mm wide the color beside it, whatever the nozzle."""
+    assert paintcut.printed_line(0.4) == pytest.approx(0.5) and paintcut.printed_line(0.8) == pytest.approx(1.0)
+    assert paintcut.printed_line(0.2) == 0.25 and paintcut.printed_line(0.1) == 0.25
+
+
+def test_fine_lines_close_together_print_with_a_usual_nozzle():
+    # two pinstripes 0.2 mm wide with their middles 0.25 mm apart: one of them used to go
+    widths = _painted_plate((_rib(0.2, 0.15), LIGHT), (_rib(0.2, -0.1), RED), nozzle=0.4)
+    assert widths(LIGHT).min() > 0.4 and widths(RED).min() > 0.4
+    # a stripe that is wide enough keeps its width
+    kept = _painted_plate((_rib(0.7), LIGHT), nozzle=0.4)(LIGHT)
+    assert 0.6 < kept.min() and kept.max() < 0.8
 
 
 def test_ribs_side_by_side_move_apart_where_there_is_room():
@@ -1258,6 +1274,31 @@ def _sharp_edges(m, parts):
     return np.degrees(np.minimum(np.arccos(np.clip(c, 0, 1)), np.arcsin(np.clip(c, 0, 1))))[big].max()
 
 
+def test_lettering_stands_on_a_foot_in_the_bases_color(tmp_path):
+    """Bambu Studio paints over a strip up to 0.5 mm wide between two of another color, so the
+    narrow gaps in a maker's logo came out white. The logo keeps its outline: only its foot is
+    a hair wider."""
+    from PIL import Image
+    a = np.zeros((300, 400), np.uint8)
+    a[:, ::40] = 255
+    for i in range(20):
+        a[:, i * 20:i * 20 + 14] = 255              # stripes with narrow gaps
+    Image.fromarray(a).save(tmp_path / "logo.png")
+    slope = np.array([0, -math.sin(math.radians(printprep.PLATE_ANGLE)), math.cos(math.radians(printprep.PLATE_ANGLE))])
+    for nozzle, tall in ((0.2, 0.8), (0.4, 1.2), (0.6, 1.625)):
+        s = printprep.StandSpec(0.0, 0.0, 40.0, 4.0, 2.2, 6.0, 30.0)
+        printprep._plan_rect(s, 90, 40, "Colossus", "", str(tmp_path / "logo.png"), nozzle_mm=nozzle)
+        assert s.raised == pytest.approx(tall)
+        m = printprep.make_stand_mesh(s, 30.0, peg=True)
+        assert m.is_watertight and m.body_count == 1
+        out = (m.triangles - [0, printprep._base_box(s)[2], printprep.PLATE_FOOT]) @ slope
+        lab = m.metadata["stand_parts"]
+        for part in ("logo", "text"):
+            mine = out[lab == printprep.STAND_PARTS.index(part)]
+            assert np.isclose(mine.min(), printprep.TEXT_FOOT_MM, atol=1e-5) and np.isclose(mine.max(), tall, atol=1e-5)
+        assert ((lab == 0) & (np.abs(out - printprep.TEXT_FOOT_MM) < 1e-5).all(1)).any()        # the step around it
+
+
 def test_stands_have_sharp_exact_edges(tmp_path):
     """Every flat face, chamfer and letter comes out exact, with no steps from a grid."""
     from PIL import Image, ImageDraw
@@ -1273,7 +1314,10 @@ def test_stands_have_sharp_exact_edges(tmp_path):
         m = printprep.make_stand_mesh(s, 30.0, peg=True)
         assert m.is_watertight and m.is_winding_consistent and m.body_count == 1 and m.volume > 0
         x0, x1, y0, y1 = printprep._base_box(s)
-        assert np.allclose(m.bounds, [[x0, y0, 0], [x1, y1, s.base_t + 30 + 6 - 0.4]], atol=1e-6)
+        base = m.triangles[m.metadata["stand_parts"] == 0].reshape(-1, 3)
+        assert np.allclose([base.min(0), base.max(0)], [[x0, y0, 0], [x1, y1, s.base_t]], atol=1e-6)
+        # the lettering leans out over the front edge by a hair
+        assert y0 - 0.3 < m.bounds[0][1] <= y0 and np.isclose(m.bounds[1][2], s.base_t + 30 + 6 - 0.4)
         assert _sharp_edges(m, (1, 2, 3)) < 0.5
         # 1.5 mm chamfers all around the bottom, and on the top edges but the plate's
         v = m.vertices
@@ -1283,7 +1327,9 @@ def test_stands_have_sharp_exact_edges(tmp_path):
         assert np.allclose([hi[:, 0].min(), hi[:, 0].max(), hi[:, 1].min(), hi[:, 1].max()],
                            [x0 + 1.5, x1 - 1.5, y0 + printprep._bevel_run(s), y1 - 1.5], atol=1e-6)
         # the base itself is only a handful of planes, plus the round post
-        base = np.unique(np.round(m.face_normals[(m.metadata["stand_parts"] == 0) & (m.triangles_center[:, 2] < s.base_t - 1e-6)], 4), axis=0)
+        slope = np.array([0, -math.sin(math.radians(printprep.PLATE_ANGLE)), math.cos(math.radians(printprep.PLATE_ANGLE))])
+        out = (m.triangles_center - [0, y0, printprep.PLATE_FOOT]) @ slope      # in front of the plate: the lettering's foot
+        base = np.unique(np.round(m.face_normals[(m.metadata["stand_parts"] == 0) & (out < 1e-6) & (m.triangles_center[:, 2] < s.base_t - 1e-6)], 4), axis=0)
         assert len(base) <= 13
         assert len(m.faces) < 60_000
     s = printprep.StandSpec(0.0, 0.0, 40.0, 4.0, 2.2, 6.0, 30.0)
@@ -1703,7 +1749,7 @@ def test_two_thin_lines_side_by_side_leave_one():
         def color_at(p, n):
             t = p[:, 1] - 6 + 0.02 * (p[:, 0] - 30)
             return np.where((t >= 0) & (t < black), 1, np.where((t >= black) & (t < black + gray), 2, 0))
-        m, lab = paintcut.cut_paint_lines(sheet, color_at, 3, detail_mm=1.0, log=lambda *_: None)
+        m, lab = paintcut.cut_paint_lines(sheet, color_at, 3, detail_mm=1.0, nozzle_mm=0.8, log=lambda *_: None)
         line = m.triangles_center[lab > 0]
         assert len(np.unique(line[:, 0].astype(int))) >= 57, (black, gray)      # from end to end
         assert m.area_faces[lab > 0].sum() > 0.5 * 60, (black, gray)
@@ -1717,7 +1763,7 @@ def _painted_sheet(color_at, middle=None, only=lambda x, y: True, size=24):
     a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
     sheet = trimesh.Trimesh(np.stack([np.repeat(at, 54), np.tile(at, 54), np.zeros(54 * 54)], 1),
                             np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
-    m, lab = paintcut.cut_paint_lines(sheet, lambda p, n: color_at(p[:, 0], p[:, 1]).astype(int), 2, detail_mm=1.0,
+    m, lab = paintcut.cut_paint_lines(sheet, lambda p, n: color_at(p[:, 0], p[:, 1]).astype(int), 2, detail_mm=1.0, nozzle_mm=0.8,
                                       log=lambda *_: None, middle=middle)
     x, y, _ = m.triangles_center.T
     return [m.area_faces[(lab == 1) & (y * s > 0) & only(x, y)].sum() for s in (1, -1)]

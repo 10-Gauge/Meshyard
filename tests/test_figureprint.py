@@ -36,7 +36,12 @@ def _eyes(parts):
 
 
 def test_an_eye_is_drawn_as_large_as_the_nozzle_needs():
-    parts = figureprint.prepare(_head(150), 0.4)
+    for size, wide, brow_wide in ((150, 0.9, 0.7), (110, 0.84, 0.35)):    # the small one's are as large as they have to be
+        _check_eyes(size, wide, brow_wide)
+
+
+def _check_eyes(size, wide, brow_wide):
+    parts = figureprint.prepare(_head(size), 0.4)
     eyes = _eyes(parts)
     assert len(eyes) == 2 and not any(m.metadata["material"].startswith("eyes_white") for _, m in parts)
     for eye in eyes:
@@ -48,17 +53,17 @@ def test_an_eye_is_drawn_as_large_as_the_nozzle_needs():
             white, dark = white[::-1], dark[::-1]
         rows = np.flatnonzero(white.any(1))
         iris = dark[rows[0]:rows[-1] + 1]
-        assert iris.any(0).sum() * figureprint.FINE_PX == pytest.approx(1.0, abs=0.1)   # one printable line
+        assert iris.any(0).sum() * figureprint.FINE_PX == pytest.approx(wide, abs=0.1)
         brow = dark[rows[-1] + 1:]
-        assert np.median(brow.sum(0)[brow.any(0)]) * figureprint.FINE_PX > 0.7
-        assert not dark[rows[-1] + 1:rows[-1] + 15].any()                   # skin between the two
-        assert np.linalg.norm(eye.vertices, axis=1).max() < 9.6             # lies on the face
+        assert np.median(brow.sum(0)[brow.any(0)]) * figureprint.FINE_PX > brow_wide
+        assert not dark[rows[-1] + 3:rows[-1] + 15].any()                   # skin between the two
+        assert np.linalg.norm(eye.vertices, axis=1).max() < 9.6 * size / 150   # lies on the face
 
 
 def test_features_too_small_for_the_nozzle_take_the_skin_color():
-    small = figureprint.prepare(_head(75), 0.4)
+    small = figureprint.prepare(_head(50), 0.4)
     assert [n for n, _ in small] == ["head_skin_1"]
-    fine = figureprint.prepare(_head(75), 0.2)                              # a finer nozzle can
+    fine = figureprint.prepare(_head(60), 0.2)                              # a finer nozzle can
     assert len(_eyes(fine)) == 2 and all(len(m.metadata["pattern"].colors) == 3 for m in _eyes(fine))
     simple = figureprint.prepare(_head(150), 0.4, detail_mm=2.0)            # simpler paint asked for
     assert [n for n, _ in simple] == ["head_skin_1"]

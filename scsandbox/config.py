@@ -100,6 +100,7 @@ DEFAULTS: dict = {
         "nozzle_mm": 0.4,          # printer nozzle width
         "min_feature_nozzles": 4,  # thicken features thinner than this many nozzle widths
         "thicken": True,
+        "paint_detail_mm": 0.5,    # painted 3MF: smaller color patches take the color around them
         "panel_details": True,     # cut panel lines, bolts and vents into the surface
         # what a resin printer uses instead: its finest line takes the nozzle's place
         "resin": {"voxel_mm": 0.05, "nozzle_mm": 0.13, "min_feature_nozzles": 3},

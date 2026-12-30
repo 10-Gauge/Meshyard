@@ -36,15 +36,19 @@ SEARCH_STEPS = 7
 AROUND_MM = 0.35
 # Color islands smaller than this (mm^2) take the color around them: overlapping hull
 # layers poke through as dots too small to print cleanly.
-MIN_ISLAND_MM2 = 0.8
+MIN_ISLAND_MM2 = 0.25
 # A stripe or rib narrower than a print can hold is kept or left out as a whole. It is kept
 # when it is at least this wide (mm, and as a share of the smallest paint detail) and this
-# many times longer than it is wide, and then printed this wide (nozzle widths). A color has
-# to go around in a loop on each layer: with two widths of room it breaks off here and there.
+# many times longer than it is wide, and then printed this wide (nozzle widths, and mm).
+# That is for the Arachne wall generator, which prints a strip as one line of its own width.
+# Sliced in Bambu Studio 2.9 (nozzles from 0.2 to 0.8 mm), one from a nozzle width up came out
+# as wide as painted, without a gap on any layer. A thinner one is widened to a nozzle width
+# or lost, and one up to 0.2 mm wide takes the color beside it, whatever the nozzle.
 MIN_LINE_MM = 0.15
 MIN_LINE_SHARE = 0.2
 LINE_LENGTHS = 4.0
-PRINT_WIDTHS = 2.5
+PRINT_WIDTHS = 1.25
+PRINT_LEAST_MM = 0.25
 # Two stripes with their middles closer together than this share of that width can't both have
 # it: the larger one stays.
 CROWDED = 0.8
@@ -117,6 +121,11 @@ KEEP_FOUND = 0.12
 # to turn by more than 30 degrees on it, or the slicer takes it out.
 RIDGE_MM = 0.015
 RIDGE_FOOT_MM = 0.03
+
+
+def printed_line(nozzle_mm: float) -> float:
+    """How wide the narrowest line of paint is made (mm)."""
+    return max(PRINT_WIDTHS * nozzle_mm, PRINT_LEAST_MM)
 
 
 def _unique_edges(faces: np.ndarray):
@@ -1375,7 +1384,9 @@ def cut_paint_lines(mesh: trimesh.Trimesh, color_at, k: int, edge_mm: float = LI
     stripe is printed. middle: a spot on the plane between a ship's left and right, and the
     way across it. Returns (new mesh, color of each face)."""
     detail_mm = max(0.0, float(detail_mm or 0.0))
-    stripe_mm = PRINT_WIDTHS * nozzle_mm
+    stripe_mm = printed_line(nozzle_mm)
+    if detail_mm:       # no patch is smaller than what a wide nozzle can print
+        detail_mm = max(detail_mm, stripe_mm)
     min_island = max(MIN_ISLAND_MM2, detail_mm ** 2)
     V = np.asarray(mesh.vertices, float).copy()
     F = np.asarray(mesh.faces, np.int64).copy()

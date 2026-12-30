@@ -149,7 +149,7 @@ public sealed partial class Inspector : UserControl
         Pick(ModeBox, p.Str("mode", "solid"));
         Pick(FormatBox, p.Str("format", "3mf"));
         Pick(ColorsBox, $"{p.Long("paint_colors")}");
-        Pick(PaintDetailBox, p.Num("paint_detail_mm", 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Pick(PaintDetailBox, p.Num("paint_detail_mm", 0.5).ToString(System.Globalization.CultureInfo.InvariantCulture));
         Pick(StandBox, p.Str("stand", "none"));
         Pick(ShapeBox, p.Str("stand_shape", "round"));
         Pick(PostsBox, $"{Math.Max(1, p.Long("stand_posts"))}");
@@ -725,7 +725,7 @@ public sealed partial class Inspector : UserControl
             ["tilt_deg"] = Safe(TiltBox.Value), ["roll_deg"] = Safe(RollBox.Value), ["hollow_mm"] = Safe(HollowBox.Value),
             ["paint_colors"] = Picked(FormatBox) == "3mf" && int.TryParse(Picked(ColorsBox), out var nc) ? nc : 0,
             ["paint_detail_mm"] = double.TryParse(Picked(PaintDetailBox), System.Globalization.NumberStyles.Float,
-                                                  System.Globalization.CultureInfo.InvariantCulture, out var pd) ? pd : 1.0,
+                                                  System.Globalization.CultureInfo.InvariantCulture, out var pd) ? pd : 0.5,
             ["stand_posts"] = int.TryParse(Picked(PostsBox), out var np) ? np : 1,
             ["stand_base_w_mm"] = Safe(BaseWBox.Value), ["stand_base_d_mm"] = Safe(BaseDBox.Value),
             ["stand_base_color"] = Picked(BaseColorBox), ["stand_logo_color"] = Picked(LogoColorBox),
@@ -877,7 +877,7 @@ public sealed partial class Inspector : UserControl
             {
                 // the closest Bambu PLA Basic color names the spool to load in each slot
                 var names = r.Items("color_names").Select(c => c.GetValue<string>()).ToList();
-                parts.Add((project.Length > 0 ? "colors " : "painted for Bambu Studio (import it into a project with Ctrl+I to match the colors to your filaments), colors ") + string.Join(", ", colors.Select((c, i) =>
+                parts.Add((project.Length > 0 ? "colors " : "painted for Bambu Studio (import it into a project with Ctrl+I to match the colors to your filaments, and set Quality > Wall generator to Arachne for the finest lines), colors ") + string.Join(", ", colors.Select((c, i) =>
                     i < names.Count ? $"{i + 1} {c} ({names[i]})" : $"{i + 1} {c}")));
                 Tell("small parts blended into the color around them, more colors would show them", "blended");
             }

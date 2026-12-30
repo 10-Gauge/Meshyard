@@ -155,6 +155,8 @@ def project_settings(profiles: Profiles, printer: str, colors: list[str], nozzle
         "enable_prime_tower": "1" if n > 1 else "0",
         # wings, bellies and barrels hang in the air, and opening a project puts its settings first
         "enable_support": "1",
+        # thin paint lines and the lettering on a stand need walls of any width
+        "wall_generator": "arachne",
     }
     changed = ";".join(k for k, v in ours.items() if process.get(k) != v)
     out.update({

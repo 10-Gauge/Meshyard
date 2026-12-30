@@ -180,7 +180,7 @@ class PrintOptions:
     stand_side_mm: float = 0.0      # move the stand peg to the right (+) or left (-)
     stand_at: list = field(default_factory=list)   # where the viewer shows the posts (stand_spots); empty: picked here
     paint_colors: int = 0           # 3MF only: paint the model in this many filament colors (Bambu Studio)
-    paint_detail_mm: float = 1.0    # painted 3MF: color patches and slivers smaller than this take the color around them
+    paint_detail_mm: float = 0.5    # painted 3MF: color patches and slivers smaller than this take the color around them
     figure: bool = False            # character figure: stands on the base with its feet, no post
     # printing in pieces (split.py; solid mode)
     pieces: str = "one"             # one | turrets | guns (single guns too) | kit (racks, tools and gear too)
@@ -2622,6 +2622,7 @@ class StandSpec:
     text2: str = ""         # rect: second, smaller line
     logo: str = ""          # rect: path of a logo mask (white = raised)
     text_band: float = 0.0  # rect: depth of the front strip that carries the text
+    raised: float = 1.2      # rect: how far lettering and logo stand out of the plate, mm
     min_stroke: float = 0.6  # rect: narrowest letter or logo stroke (and gap) the nozzle prints, mm
     mouth_z: float | None = None  # lowest point of the underside around the socket (sloped
                                   # undersides: top_z is the highest, so the socket is full depth)
@@ -3044,6 +3045,7 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
     s.text = (text or "").strip()[:60]
     s.text2 = (text2 or "").strip()[:60]
     s.logo = logo if logo and Path(logo).is_file() else ""
+    s.raised = TEXT_FOOT_MM + max(TEXT_NOZZLES * float(nozzle_mm or 0.4), TEXT_LEAST_MM)
     s.min_stroke = max(PLATE_STROKE_MIN_MM, PLATE_STROKE_NOZZLES * float(nozzle_mm or 0.4))
     if _has_plate(s):
         t = 0.18 * s.base_d
@@ -3076,7 +3078,14 @@ def _has_plate(s: StandSpec) -> bool:
 
 PLATE_ANGLE = 55.0        # degrees from horizontal: steep enough to read from the front
 PLATE_FOOT = 1.5          # the bevel starts this high above the bed (keeps a crisp first layer)
-TEXT_RELIEF_MM = 0.8
+# Lettering and logo stand on a foot in the base's color, a hair wider than they are. Bambu
+# Studio paints over a strip of color up to 0.5 mm wide between two of another one, so narrow
+# gaps in a logo came out in the logo's color. With the feet beside it a gap is never that
+# narrow, and the step gives each layer a corner to change color at. What is above the foot has
+# to be this high (nozzle widths, and mm): a thin stroke is one short line on each layer, and
+# Arachne leaves out those that are hardly longer than they are wide.
+TEXT_FOOT_MM, TEXT_STEP_MM = 0.35, 0.03
+TEXT_NOZZLES, TEXT_LEAST_MM = 2.125, 0.45
 PLATE_MARGIN_U, PLATE_MARGIN_V = 3.0, 1.2   # mm kept clear around the plate's contents
 OUTLINE_PX_MM = 100.0     # letters are traced from a drawing this fine
 OUTLINE_MAX_PX = 12e6     # (coarser for a very long line)
@@ -3312,7 +3321,7 @@ def _outline(item: PlateItem):
 def _stand_solid(s: StandSpec, height: float, peg: bool):
     """The stand as an exact solid (base bottom at z=0) and which part each of its source
     shapes is: {shape id: index into STAND_PARTS}."""
-    from manifold3d import Manifold, OpType
+    from manifold3d import JoinType, Manifold, OpType
     shapes, part_of = [], {}
 
     def add(shape, part: str = "base"):
@@ -3365,7 +3374,9 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
         frame = np.array([[1, 0, 0, u],
                           [0, math.cos(th), -math.sin(th), y0 + v * math.cos(th)],
                           [0, math.sin(th), math.cos(th), PLATE_FOOT + v * math.sin(th)]])
-        add(Manifold.extrude(shape, TEXT_RELIEF_MM + 0.6).translate((0, 0, -0.6)).transform(frame), item.part)
+        foot = shape.offset(TEXT_STEP_MM, JoinType.Miter)
+        add(Manifold.extrude(foot, TEXT_FOOT_MM + 0.6).translate((0, 0, -0.6)).transform(frame))
+        add(Manifold.extrude(shape, s.raised - TEXT_FOOT_MM + 0.1).translate((0, 0, TEXT_FOOT_MM - 0.1)).transform(frame), item.part)
     return Manifold.batch_boolean(shapes, OpType.Add), part_of
 
 
