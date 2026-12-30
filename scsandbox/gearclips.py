@@ -155,6 +155,63 @@ def _sidecar_bones(bones: dict[int, dict], source: int, skeleton: str) -> dict[s
     return out
 
 
+def _tracks(bone) -> list[dict]:
+    """A bone's moves in a clip: one set, or a list of them when several items name a bone
+    the same (the four legs of the Guardian)."""
+    return bone if isinstance(bone, list) else [bone]
+
+
+def _rewrite(package: dict, scene: Path, wanted: dict[str, list], files: dict[str, Path], change, log) -> int:
+    """Let change(clip file's data, clip, bones, what) at every wanted clip and save what it
+    changed; returns the clips changed. One that can't be done is left as it was."""
+    texts: dict[Path, str] = {}
+    done = 0
+    for path, file in files.items():
+        try:
+            bones = read_caf(file.read_bytes())
+        except Exception as e:  # noqa: BLE001 - one odd file mustn't stop the others
+            log(f"couldn't read the landing gear clip {path}: {e!r}")
+            continue
+        for clip, what in wanted[path]:
+            try:
+                side = scene.parent / clip["sidecar"]
+                data = json.loads(texts.get(side) or side.read_text(encoding="utf-8"))
+                new = json.loads(json.dumps(clip))
+                if not change(data, new, bones, what):
+                    continue
+                text = json.dumps(data)
+            except Exception as e:  # noqa: BLE001
+                log(f"left the landing gear clip {clip.get('name')} as it was, {path} doesn't fit it: {e!r}")
+                continue
+            texts[side] = text
+            clip.clear()
+            clip.update(new)
+            done += 1
+    if done:
+        _save(texts | {scene: json.dumps(package)})
+    return done
+
+
+def _save(texts: dict[Path, str]) -> None:
+    """Write all of these files or, when one fails, none."""
+    before = {path: path.read_bytes() for path in texts}
+    parts = {path: path.with_name(path.name + ".part") for path in texts}
+    swapped = []
+    try:
+        for path, text in texts.items():
+            parts[path].write_text(text, encoding="utf-8")
+        for path, part in parts.items():
+            models.replace_file(part, path)
+            swapped.append(path)
+    except BaseException:
+        for path in swapped:
+            path.write_bytes(before[path])
+        raise
+    finally:
+        for part in parts.values():
+            part.unlink(missing_ok=True)
+
+
 def _plays(clip: dict) -> set[str]:
     """The names the game's actions call a clip by."""
     names = {str(clip.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".caf")}
@@ -210,40 +267,31 @@ def add_missing(install, settings: dict, scene: Path, work: Path, log=print) -> 
     for params, file in _extract(install, settings, work, list(lists)).items():
         try:
             named = clip_paths(file.read_text(encoding="utf-8"))
-        except (ET.ParseError, ValueError):
+        except Exception as e:  # noqa: BLE001 - one odd list mustn't stop the others
+            log(f"couldn't read the landing gear's clip list {params}: {e!r}")
             continue
         for clip in clips:
             for name in sorted(_plays(clip) & set(named)):
                 wanted.setdefault(named[name], []).append((clip, lists[params]))
     if not wanted:
         return 0
-    added = 0
-    for path, file in _extract(install, settings, work, list(wanted)).items():
-        try:
-            bones = read_caf(file.read_bytes())
-        except (ValueError, struct.error) as e:
-            log(f"couldn't read the landing gear clip {path}: {e}")
-            continue
-        for clip, skeleton in wanted[path]:
-            side = scene.parent / clip["sidecar"]
-            data = json.loads(side.read_text(encoding="utf-8"))
-            sources = data.setdefault("sources", clip.get("sources") or [])
-            new = _sidecar_bones(bones, len(sources), skeleton)
-            new = {k: v for k, v in new.items() if k not in data.get("bones", {})}
-            if not new:
-                continue
-            last = max([max(b["rotation_time"] + b["position_time"]) for b in new.values()])
-            sources.append({"fps": data.get("fps", 30), "frame_count": int(last), "skeleton_path": skeleton})
-            data.setdefault("bones", {}).update(new)
-            clip["sources"] = sources
-            for d in (data, clip):
-                d["frame_count"] = max(int(d.get("frame_count") or 0), int(last))
-            side.write_text(json.dumps(data), encoding="utf-8")
-            added += 1
+
+    def add(data: dict, clip: dict, bones: dict, skeleton: str) -> bool:
+        sources = data.setdefault("sources", clip.get("sources") or [])
+        new = _sidecar_bones(bones, len(sources), skeleton)
+        new = {k: v for k, v in new.items() if k not in data.get("bones", {})}
+        if not new:
+            return False
+        last = max([max(b["rotation_time"] + b["position_time"]) for b in new.values()])
+        sources.append({"fps": data.get("fps", 30), "frame_count": int(last), "skeleton_path": skeleton})
+        data.setdefault("bones", {}).update(new)
+        clip["sources"] = sources
+        for d in (data, clip):
+            d["frame_count"] = max(int(d.get("frame_count") or 0), int(last))
+        return True
+
+    added = _rewrite(package, scene, wanted, _extract(install, settings, work, list(wanted)), add, log)
     if added:
-        tmp = scene.with_name("scene.json.part")
-        tmp.write_text(json.dumps(package), encoding="utf-8")
-        models.replace_file(tmp, scene)
         log(f"added {added} landing gear clip(s) the ship's export left out")
     return added
 
@@ -281,40 +329,40 @@ def use_last_listed(install, settings: dict, scene: Path, work: Path, log=print)
     for params, file in _extract(install, settings, work, sorted(lists)).items():
         try:
             twice = doubled_clips(file.read_text(encoding="utf-8"))
-        except (ET.ParseError, ValueError):
+        except Exception as e:  # noqa: BLE001 - one odd list mustn't stop the others
+            log(f"couldn't read the landing gear's clip list {params}: {e!r}")
             continue
         for clip, i in lists[params]:
             for name in sorted(_plays(clip) & set(twice)):
                 wanted.setdefault(twice[name], []).append((clip, i))
     if not wanted:
         return 0
-    changed = 0
-    for path, file in _extract(install, settings, work, list(wanted)).items():
-        try:
-            bones = read_caf(file.read_bytes())
-        except (ValueError, struct.error) as e:
-            log(f"couldn't read the landing gear clip {path}: {e}")
-            continue
-        for clip, i in wanted[path]:
-            side = scene.parent / clip["sidecar"]
-            data = json.loads(side.read_text(encoding="utf-8"))
-            have = data.get("bones") or {}
-            new = _sidecar_bones(bones, i, clip["sources"][i]["skeleton_path"])
-            old = {k: b for k, b in have.items() if b.get("source") == i}
-            new = {k: b for k, b in new.items() if k in old or k not in have}
-            if not new or _same(old, new):
+
+    def redo(data: dict, clip: dict, bones: dict, i: int) -> bool:
+        have = data.get("bones") or {}
+        new = _sidecar_bones(bones, i, clip["sources"][i]["skeleton_path"])
+        old = {k: track for k, b in have.items() for track in _tracks(b) if track.get("source") == i}
+        new = {k: b for k, b in new.items() if k in old or k not in have}
+        if not new or _same(old, new):
+            return False
+        out = {}
+        for k, b in have.items():
+            if k not in old:
+                out[k] = b
                 continue
-            data["bones"] = {k: b for k, b in have.items() if k not in old} | new
-            last = int(max(max(b["rotation_time"] + b["position_time"]) for b in new.values()))
-            for d in (data, clip):
-                if len(d.get("sources") or []) > i:
-                    d["sources"][i]["frame_count"] = last
-                d["frame_count"] = max([int(s.get("frame_count") or 0) for s in d.get("sources") or []] + [last])
-            side.write_text(json.dumps(data), encoding="utf-8")
-            changed += 1
+            left = [new.get(k) if track.get("source") == i else track for track in _tracks(b)]
+            left = [track for track in left if track]
+            if left:
+                out[k] = left if isinstance(b, list) else left[0]
+        data["bones"] = out | {k: b for k, b in new.items() if k not in old}
+        last = int(max(max(b["rotation_time"] + b["position_time"]) for b in new.values()))
+        for d in (data, clip):
+            if len(d.get("sources") or []) > i:
+                d["sources"][i]["frame_count"] = last
+            d["frame_count"] = max([int(s.get("frame_count") or 0) for s in d.get("sources") or []] + [last])
+        return True
+
+    changed = _rewrite(package, scene, wanted, _extract(install, settings, work, list(wanted)), redo, log)
     if changed:
-        tmp = scene.with_name("scene.json.part")
-        tmp.write_text(json.dumps(package), encoding="utf-8")
-        models.replace_file(tmp, scene)
         log(f"read {changed} landing gear clip(s) again from the file the game lists last")
     return changed

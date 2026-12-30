@@ -122,6 +122,87 @@ def test_a_leg_made_from_the_first_of_two_files_gets_the_last(tmp_path, monkeypa
     assert before == ((tmp_path / "c0.json").read_bytes(), (tmp_path / "scene.json").read_bytes())
 
 
+TWICE = (("landing_gear_deploy", "leg_2_compress.caf"), ("landing_gear_deploy", "leg_2_deploy.caf"))
+
+
+def _files(tmp_path):
+    return {f.name: f.read_bytes() for f in tmp_path.iterdir() if f.is_file()}
+
+
+def test_legs_that_name_a_bone_the_same_keep_their_own_moves(tmp_path, monkeypatch):
+    # the Guardian: a bone of all four legs has a list with the moves of each
+    _two_legs(tmp_path, monkeypatch, _params(*TWICE))
+    name = f"0x{zlib.crc32(BONE.encode()):X}"
+    side = json.loads((tmp_path / "c0.json").read_text())
+    first = {**side["bones"][name], "source": 0}
+    side["bones"] = {name: [first, side["bones"][name]], "0x2": [first, side["bones"]["0x2"]], "0x3": [first]}
+    (tmp_path / "c0.json").write_text(json.dumps(side))
+    fix = lambda: gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work", log=lambda *_: None)  # noqa: E731
+    assert fix() == 1
+    bones = json.loads((tmp_path / "c0.json").read_text())["bones"]
+    assert bones[name][0] == first and bones["0x2"] == [first] and bones["0x3"] == [first]
+    assert bones[name][1]["source"] == 1 and np.allclose(bones[name][1]["position"], [(0.5, 0.25, -2), (0.5, 0.25, 3)], atol=1e-4)
+    before = _files(tmp_path)
+    assert fix() == 0 and _files(tmp_path) == before
+
+
+def _with_a_bad_twin(tmp_path, bad):
+    """The rig's clip a second time, ahead of the good one, with a file laid out in another way."""
+    scene = json.loads((tmp_path / "scene.json").read_text())
+    clips = scene["root_entity"]["animations"]
+    clips.insert(0, {**clips[0], "sidecar": "bad.json"})
+    (tmp_path / "scene.json").write_text(json.dumps(scene))
+    if bad is not None:
+        (tmp_path / "bad.json").write_text(json.dumps(bad))
+    return clips[0]
+
+
+@pytest.mark.parametrize("bad", [None, [], {"bones": [1]}, {"bones": {"0x1": 5}}, {"bones": {"0x1": {"source": 1, "rotation": 3}}, "sources": 4}])
+def test_a_clip_that_cant_be_read_again_is_skipped(tmp_path, monkeypatch, bad):
+    _two_legs(tmp_path, monkeypatch, _params(*TWICE))
+    twin = _with_a_bad_twin(tmp_path, bad)
+    before, said = _files(tmp_path), []
+    assert gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work", log=said.append) == 1
+    after = _files(tmp_path)
+    assert after.get("bad.json") == before.get("bad.json") and after["c0.json"] != before["c0.json"]
+    assert json.loads(after["scene.json"])["root_entity"]["animations"][0] == twin
+    assert any("left the landing gear clip" in s for s in said)
+
+
+def test_nothing_changes_when_the_files_cant_be_saved(tmp_path, monkeypatch):
+    _two_legs(tmp_path, monkeypatch, _params(*TWICE))
+    before, swap = _files(tmp_path), gearclips.models.replace_file
+
+    def fail(src, dst):
+        if dst.name == "scene.json":
+            raise PermissionError("in use")
+        swap(src, dst)
+
+    monkeypatch.setattr(gearclips.models, "replace_file", fail)
+    with pytest.raises(PermissionError):
+        gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work", log=lambda *_: None)
+    assert _files(tmp_path) == before
+
+
+@pytest.mark.parametrize("broken", ["use_last_listed", "add_missing"])
+@pytest.mark.parametrize("error", [KeyError("bones"), IndexError(), AttributeError("get"), gear.tools.ToolError("x")])
+def test_a_repair_that_fails_stops_neither_the_other_nor_the_pose(tmp_path, monkeypatch, broken, error):
+    ran, said = [], []
+
+    def step(name):
+        def go(*_a):
+            ran.append(name)
+            if name == broken:
+                raise error
+        return go
+
+    for name in ("use_last_listed", "add_missing"):
+        monkeypatch.setattr(gearclips, name, step(name))
+    gear._add_gear_clips(None, {}, tmp_path, tmp_path / "scene.json", said.append)
+    assert ran == ["use_last_listed", "add_missing"] and len(said) == 1
+    assert not (tmp_path / gearclips.ADDED).exists()        # looked at again next time
+
+
 def test_legs_whose_clips_are_listed_once_are_left_alone(tmp_path, monkeypatch):
     runs = _two_legs(tmp_path, monkeypatch, _params(("landing_gear_deploy", "leg_2_deploy.caf")))
     assert gearclips.use_last_listed(None, {}, tmp_path / "scene.json", tmp_path / "work") == 0
@@ -165,6 +246,29 @@ def test_the_missing_half_of_a_clip_is_added(tmp_path, monkeypatch):
     assert np.allclose(bone["position"][1], (0.5, 0.25, 3), atol=1e-4)          # z up
     # and only once: the gear has clips now
     assert gearclips.without_clips(json.loads(scene.read_text())) == []
+
+
+def test_a_clip_the_missing_half_doesnt_fit_is_skipped(tmp_path, monkeypatch):
+    lists = "Data/" + GEAR.replace("_SKIN.skin", "_CHR.chrparams")
+    game = {lists: _params(("bird_vtol_deploy", "feather_vtol.caf")).encode(),
+            "Data/Animations/Bird/feather_vtol.caf": _caf([(HALF, 0, 0, HALF), (0, 0, 0, 1)], (-2, 3))}
+
+    def run(_settings, _command, _install, out, regex):
+        for path, data in game.items():
+            if gearclips.re.search(regex, path):
+                file = tmp_path / "work" / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+
+    monkeypatch.setattr(gearclips.tools, "run", run)
+    (tmp_path / "work").mkdir()
+    scene = _rig(tmp_path, [{"skeleton_path": "Objects/Ships/bird.cga"}])
+    twin, said = _with_a_bad_twin(tmp_path, {"bones": 3}), []
+    assert gearclips.add_missing(None, {}, scene, tmp_path / "work", log=said.append) == 1
+    assert json.loads(scene.read_text())["root_entity"]["animations"][0] == twin
+    assert json.loads((tmp_path / "bad.json").read_text()) == {"bones": 3}
+    assert len(json.loads((tmp_path / "animations" / "c0.json").read_text())["bones"]) == 2
+    assert any("left the landing gear clip" in s for s in said)
 
 
 def test_gear_that_has_its_clips_is_left_alone(tmp_path, monkeypatch):
