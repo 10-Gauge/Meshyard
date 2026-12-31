@@ -1,5 +1,6 @@
 """Asset-free regression tests for the Blender receiver (no bpy required)."""
 import ast
+import importlib
 import os
 import sys
 import traceback
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "scsandbox/blender/sc_sandbox_addon.py"
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-namespace = {"os": os, "traceback": traceback}
+namespace = {"importlib": importlib, "os": os, "traceback": traceback}
 for node in tree.body:
     if isinstance(node, ast.FunctionDef) and node.name in {
         "compatible_package_animation_items", "refresh_appended_materials"
@@ -102,6 +103,11 @@ class MaterialRefreshTests(unittest.TestCase):
         with patch.dict(sys.modules, {mod.__name__: mod}), patch.object(traceback, "print_exc"):
             self.assertEqual(refresh("context", ["new", "bad", "another"]), (14, ["test failure"]))
         self.assertEqual(calls, [("context", "new"), ("context", "bad"), ("context", "another")])
+
+    def test_starbreaker_without_a_refresh_is_not_an_error(self):
+        mod = ModuleType("starbreaker_addon.runtime.package_ops")  # 0.4.1 has no such function
+        with patch.dict(sys.modules, {mod.__name__: mod}):
+            self.assertEqual(refresh("context", ["new"]), (0, []))
 
 
 if __name__ == "__main__":

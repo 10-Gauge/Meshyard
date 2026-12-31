@@ -11,6 +11,7 @@ bl_info = {
 # Talks to the running Meshyard app (or `meshyard serve`), which does the
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
+import importlib
 import json
 import math
 import os
@@ -151,9 +152,12 @@ def _view3d_override():
 def refresh_appended_materials(context, roots):
     """Translate materials for newly appended package roots only."""
     try:
-        from starbreaker_addon.runtime.package_ops import refresh_materials_for_package_root
+        package_ops = importlib.import_module("starbreaker_addon.runtime.package_ops")
     except ImportError as exc:
         return 0, [str(exc)]
+    refresh_materials_for_package_root = getattr(package_ops, "refresh_materials_for_package_root", None)
+    if refresh_materials_for_package_root is None:
+        return 0, []  # StarBreaker 0.4.1 and newer finish the materials during the export
     slots, errors = 0, []
     for root in roots:
         try:
@@ -202,8 +206,10 @@ def append_package_scene(blend, label):
     slots, errors = refresh_appended_materials(bpy.context, pkg_roots)
     if errors:
         st.status = f"Spawned {label}; material refresh failed: {errors[0]}"
-    else:
+    elif slots:
         st.status = f"Spawned {label}; {slots} material slots refreshed"
+    else:
+        st.status = f"Spawned {label}: pick a pose under Animations below"
     bpy.context.view_layer.update()
     frame_view([o for c in colls for o in c.all_objects])
     return roots[0] if roots else None
@@ -253,13 +259,12 @@ def wait_for_job(job_id, label, on_done):
         if j["state"] == "error":
             st.status = f"{label} failed: {j['error'][:200]}"
             return None
+        st.status = f"{label}: done"  # the import may have more to say
         try:
             on_done(j["result"])
         except Exception as e:
             traceback.print_exc()
             st.status = f"{label} failed in Blender: {e}"
-            return None
-        st.status = f"{label}: done"
         return None
     bpy.app.timers.register(tick, first_interval=0.5)
 
