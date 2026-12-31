@@ -2860,40 +2860,36 @@ def _plan_figure(g: Grid, opts: PrintOptions, log=print, at=None, soles: float |
     if soles is None:
         soles = _soles(g, [])
     room = _base_room(opts)
-    lo, hi = g.origin, g.origin + np.array(g.shape) * g.pitch
     height = np.ptp(np.nonzero(g.v.any(axis=(0, 1)))[0]) * g.pitch
     floor = low[any_z].min()
     on_it = any_z & (low <= floor + SOLE_FILL * height / g.pitch)
     under = any_z & (low <= floor + max(1.5, 0.05 * height) / g.pitch)    # with a raised heel or toe
     post_r = float(np.clip(opts.size_mm * 0.03, 3.0, 8.0))
-    base_r = float(np.clip(0.3 * max(hi[0] - lo[0], hi[1] - lo[1]), 25.0, min(150.0, *(side / 2 for side in room))))
+    # the base goes under the middle of the feet and is just big enough for them, and for the
+    # figure's balance point to be well inside. Bigger ones dwarfed a 75 mm figure
+    feet = g.origin[:2] + (np.argwhere(under) + 0.5) * g.pitch
+    a, b = feet.min(axis=0), feet.max(axis=0)
+    middle = (a + b) / 2
+    com = np.array(ndimage.center_of_mass(g.v))
+    steady = max(FIGURE_STEADY * height, min(0.2 * height, 13.0))     # small ones are easier to knock over
+    off = np.abs(g.origin[:2] + (com[:2] + 0.5) * g.pitch - middle)
+    base_r = float(max(np.linalg.norm(feet - middle, axis=1).max() + FEET_MARGIN_MM, np.linalg.norm(off) + steady))
+    wide, deep = np.maximum((b - a) / 2 + FEET_MARGIN_MM, off + steady) * 2
     # a figure prints standing up, so the holes for its pins are upright
-    spec = StandSpec(0.0, 0.0, soles, post_r, post_r * 0.55 + 0.05, float(np.clip(opts.size_mm * 0.05, 4.0, 10.0)), base_r,
-                     mouth_z=soles, clearance=socket_gap(opts.nozzle_mm) + LYING_GAP, feet=True)
+    spec = StandSpec(*middle.tolist(), soles, post_r, post_r * 0.55 + 0.05, float(np.clip(opts.size_mm * 0.05, 4.0, 10.0)),
+                     min(base_r, min(room) / 2), base_t=float(np.clip(FIGURE_BASE_T * height, 2.4, 4.0)),
+                     mouth_z=soles, clearance=socket_gap(opts.nozzle_mm) + LYING_GAP, middle=tuple(middle.tolist()), feet=True)
     if opts.stand_shape == "rect":
-        _plan_rect(spec, hi[0] - lo[0], hi[1] - lo[1], opts.stand_text, opts.stand_text2, opts.stand_logo,
+        _plan_rect(spec, wide, deep, opts.stand_text, opts.stand_text2, opts.stand_logo,
                    opts.stand_base_w_mm, opts.stand_base_d_mm, nozzle_mm=opts.nozzle_mm, room=room)
     elif opts.stand_base_w_mm > 0:
         spec.base_r = opts.stand_base_w_mm / 2
-    # the base goes under the middle of the feet, and is wide enough for them
-    feet = g.origin[:2] + (np.argwhere(under) + 0.5) * g.pitch
-    a, b = feet.min(axis=0), feet.max(axis=0)
-    spec.x, spec.y = spec.middle = tuple(((a + b) / 2).tolist())
-    wide, deep = b - a + 2 * FEET_MARGIN_MM
-    if spec.shape == "rect":
-        if opts.stand_base_w_mm <= 0:
-            spec.base_w = max(spec.base_w, min(wide, room[0]))
-        if opts.stand_base_d_mm <= 0:
-            spec.base_d = max(spec.base_d, min(deep + spec.text_band, room[1]))
-    elif opts.stand_base_w_mm <= 0:
-        reach = np.linalg.norm(feet - spec.middle, axis=1).max() + FEET_MARGIN_MM
-        spec.base_r = max(spec.base_r, min(reach, min(room) / 2))
     spec.sole_gap = SOLE_FILL * height
     if opts.stand == "peg":
         _pins_in_the_feet(spec, g, low, on_it, opts, at)
         log(f"  the figure stands on its base, with {spec.pins} pin(s) up into the feet" if spec.pins else
             "  the feet are too small for pins at this size: the figure stands flat on its base, glue it on")
-    _balance(spec, g, np.array(ndimage.center_of_mass(g.v)), log)
+    _balance(spec, g, com, log)
     return spec
 
 
@@ -3035,35 +3031,48 @@ def _plan_rect(s: StandSpec, model_w: float, model_d: float, text: str,
     small ship gets a taller face (and a wider base if the text needs it) rather than
     lettering too fine to print."""
     s.shape = "rect"
-    s.base_w = float(np.clip(0.55 * model_w, 50.0, min(400.0, room[0])))
-    s.base_d = float(np.clip(0.4 * model_d, 35.0, min(300.0, room[1])))
+    if s.feet:      # a figure's: as big as it says, plus the plate
+        s.base_w, s.base_d = float(min(model_w, room[0])), float(min(model_d, room[1]))
+    else:
+        s.base_w = float(np.clip(0.55 * model_w, 50.0, min(400.0, room[0])))
+        s.base_d = float(np.clip(0.4 * model_d, 35.0, min(300.0, room[1])))
     if base_w > 0:
         s.base_w = float(base_w)
     if base_d > 0:
         s.base_d = float(base_d)
-    s.base_w = max(s.base_w, spread + 2 * s.post_r + 10.0)   # both posts on the base
+    if not s.feet:
+        s.base_w = max(s.base_w, spread + 2 * s.post_r + 10.0)   # both posts on the base
     s.text = (text or "").strip()[:60]
     s.text2 = (text2 or "").strip()[:60]
     s.logo = logo if logo and Path(logo).is_file() else ""
     s.raised = TEXT_FOOT_MM + max(TEXT_NOZZLES * float(nozzle_mm or 0.4), TEXT_LEAST_MM)
     s.min_stroke = max(PLATE_STROKE_MIN_MM, PLATE_STROKE_NOZZLES * float(nozzle_mm or 0.4))
     if _has_plate(s):
-        t = 0.18 * s.base_d
+        t = 2.2 * s.base_t if s.feet else 0.18 * s.base_d
         if s.text and s.text2:
             t *= 1.3  # two lines need a taller face
-        s.base_t = float(np.clip(t, 9.0, 20.0 if s.text2 else 16.0))   # tall enough to read
+        s.base_t = float(np.clip(t, 5.0 if s.feet else 9.0, 20.0 if s.text2 else 16.0))   # tall enough to read
         # never smaller than the lettering and logo need at their minimum printable size
         need_w, need_h = _plate_min_box(s)
         face_need = need_h + 2 * PLATE_MARGIN_V
         s.base_t = max(s.base_t, face_need * math.sin(math.radians(PLATE_ANGLE)) + PLATE_FOOT)
         s.base_w = max(s.base_w, need_w + 2 * PLATE_MARGIN_U)
-        s.text_band = _bevel_run(s) + 4.0
-        s.base_d = max(s.base_d, s.text_band + 2 * s.post_r + 4.0)   # the post clears the bevel
+        if s.feet:      # they stand behind the bevel, with their margin
+            s.text_band = _bevel_run(s)
+            if base_d <= 0:
+                s.base_d = float(min(s.base_d + s.text_band, room[1]))
+        else:
+            s.text_band = _bevel_run(s) + 4.0
+            s.base_d = max(s.base_d, s.text_band + 2 * s.post_r + 4.0)   # the post clears the bevel
+    elif s.feet:
+        s.text_band = 0.0
     else:
         s.base_t, s.text_band = 5.0, 0.0
 
 
 FEET_MARGIN_MM = 3.0      # of the base around a figure's feet
+FIGURE_STEADY = 0.14      # of its height: how far its balance point is inside the edge of the base
+FIGURE_BASE_T = 0.035     # of its height: how thick the base is, without a name plate
 SOLE_FILL = 0.007         # of a figure's height: the gap under an arch, a heel or a toe that the
                           # print fills, so all of the foot is on the base
 SOLE_STEPS = 4            # the filling slopes in by 45 degrees, in this many steps

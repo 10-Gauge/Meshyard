@@ -2230,6 +2230,25 @@ def test_a_figure_stands_on_its_base_without_a_post(tmp_path, monkeypatch, shape
             assert at[:, 0].min() < -10 and at[:, 0].max() > 10
 
 
+@pytest.mark.parametrize("size", [75, 150])
+def test_a_figures_base_is_not_bigger_than_it_needs(tmp_path, size):
+    """Every base was at least 50 mm wide and 9 mm thick with a name on it, under a 75 mm figure too."""
+    glb = _figure(tmp_path, ((0.1, 0.9, 0.28), (-0.13, 0.45, 0)), ((0.1, 0.9, 0.28), (0.13, 0.45, 0)), ((0.6, 0.9, 0.3), (0, 1.3, 0)))
+    parts = printprep.load_parts(glb, [])
+    printprep._orient_and_scale(parts, size, 0, 0, 0, False)
+    for shape, text in (("round", ""), ("rect", ""), ("rect", "Marine")):
+        opts = printprep.PrintOptions(figure=True, stand="attached", stand_shape=shape, stand_text=text, size_mm=size, voxel_mm=0.5)
+        g = printprep.voxelize(parts, opts, extra_mm=0.0, log=lambda *_: None)
+        spec = printprep.plan_stand(g, opts, lambda *_: None)
+        x0, x1, y0, y1 = printprep._base_box(spec)
+        assert max(x1 - x0, y1 - y0) < 0.45 * size + spec.text_band and spec.base_t < 0.1 * size
+        assert spec.balance > 0.13 * size
+        # as big as it was asked to be
+        spec = printprep.plan_stand(g, printprep.replace(opts, stand_base_w_mm=80), lambda *_: None)
+        x0, x1, _, _ = printprep._base_box(spec)
+        assert x1 - x0 == pytest.approx(80)
+
+
 def test_a_figures_pins_fit_their_holes(tmp_path, monkeypatch):
     glb = _figure(tmp_path, *LEGS)
     opts = printprep.PrintOptions(figure=True, stand="peg", size_mm=75, voxel_mm=0.2, format="stl")
