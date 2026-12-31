@@ -14,8 +14,10 @@ bl_info = {
 import json
 import math
 import os
+import re
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -148,18 +150,139 @@ def _view3d_override():
     return {}
 
 
+# Lists of bpy.data that aren't things in the scene
+_NOT_CONTENT = {"all_ids", "brushes", "libraries", "palettes", "screens", "window_managers", "workspaces"}
+
+
+def _data_lists():
+    for prop in bpy.data.bl_rna.properties:
+        if prop.type == "COLLECTION" and prop.identifier not in _NOT_CONTENT:
+            yield prop.identifier, getattr(bpy.data, prop.identifier)
+
+
+def can_open_package(blend):
+    """Whether open_package_scene() is safe and worth it. Appending takes minutes for a ship:
+    Blender goes over the whole file for every block it brings in. Opening the ship's file and
+    bringing the sandbox into that one takes seconds, as long as the sandbox is the smaller."""
+    if bpy.data.filepath:  # a file of the user's own, which has to stay the open one
+        return False
+    if bpy.context.mode != "OBJECT" or any(i.is_dirty and i.type == "IMAGE" for i in bpy.data.images):
+        return False  # painted pictures that aren't saved would be lost
+    with bpy.data.libraries.load(blend, link=True) as (src, _):
+        ship = sum(len(getattr(src, kind)) for kind in dir(src) if isinstance(getattr(src, kind), list))
+    return sum(len(blocks) for _, blocks in _data_lists()) < ship
+
+
+def _absolute_paths(folder):
+    """The file is open without a name of its own, so paths next to it need spelling out."""
+    for kind in ("libraries", "images", "fonts", "sounds", "movieclips", "cache_files", "volumes"):
+        for block in getattr(bpy.data, kind):
+            if block.filepath.startswith("//") and (kind == "libraries" or block.library is None):
+                path = os.path.normpath(bpy.path.abspath(block.filepath, start=folder))
+                if kind == "images":
+                    block.filepath_raw = path  # setting filepath would read the picture again
+                else:
+                    block.filepath = path
+
+
+def _mark_changed():
+    # Runs a moment later: a file opened from a timer counts as unchanged, and Blender would
+    # close it without asking.
+    try:
+        with bpy.context.temp_override(**_view3d_override()):
+            bpy.ops.ed.undo_push(message="Spawn")
+    except RuntimeError:
+        pass
+    return None
+
+
+def open_package_scene(blend):
+    """Open the ship's scene.blend as an unnamed file and bring what was in the sandbox into
+    it. Returns the ship's collections, or None with the sandbox as it was."""
+    # a new name each time: Blender won't write a file it has read from
+    kept = os.path.join(bpy.app.tempdir, f"meshyard_sandbox_{time.time_ns()}.blend")
+    scenes = [s.name for s in bpy.data.scenes if s.library is None]
+    shown = [w.scene.name for w in bpy.context.window_manager.windows]
+    fakes = {kind: [b.name for b in blocks if b.use_fake_user and b.library is None]
+             for kind, blocks in _data_lists() if kind != "scenes"}
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=kept, copy=True)
+    except RuntimeError as e:
+        print("Meshyard:", e)
+        return None
+    try:
+        # read_homefile leaves the file without a name, so Ctrl+S asks for one instead of
+        # writing over the export.
+        bpy.ops.wm.read_homefile(filepath=blend, load_ui=False)
+        _absolute_paths(os.path.dirname(blend))
+        colls = [c for c in bpy.data.collections if c.library is None and c.name.startswith("StarBreaker")]
+        nested = {k.name for c in colls for k in c.children_recursive}
+        colls = [c for c in colls if c.name not in nested]
+        exported = list(bpy.data.scenes)
+        for s in exported:  # the names belong to the sandbox
+            s.name = "Exported scene"
+            if s.world is not None:
+                s.world.name = "Exported world"
+        if not colls:
+            raise RuntimeError(f"No StarBreaker collection found in {blend}")
+        with bpy.data.libraries.load(kept, link=False) as (_, dst):
+            dst.scenes = list(scenes)
+            for kind, names in fakes.items():
+                if names:
+                    setattr(dst, kind, list(names))
+        for lib in [b for b in bpy.data.libraries if b.name == os.path.basename(kept)]:
+            bpy.data.libraries.remove(lib)
+        back = dict(zip(scenes, dst.scenes))
+        if not all(back.values()):
+            raise RuntimeError("the sandbox didn't come back")
+        for kind, names in fakes.items():
+            for block in getattr(dst, kind) if names else ():
+                if block is not None:
+                    block.use_fake_user = True
+        for window, name in zip(bpy.context.window_manager.windows, shown):
+            window.scene = back[name]
+        for c in colls:
+            c.use_fake_user = True  # keeps it until it is linked into the sandbox
+        for s in exported:
+            world = s.world
+            bpy.data.scenes.remove(s)
+            if world is not None and not world.users:
+                bpy.data.worlds.remove(world)
+        bpy.app.timers.register(_mark_changed, first_interval=0.5)
+        return colls
+    except Exception:
+        traceback.print_exc()
+        bpy.ops.wm.read_homefile(filepath=kept, load_ui=False)
+        return None
+    finally:
+        try:
+            os.remove(kept)
+        except OSError:
+            pass
+
+
 def append_package_scene(blend, label):
     """StarBreaker 0.3+ writes each package as a ready Blender scene (scene.blend, with
-    meshes linked from per-part .blend files). Append its "StarBreaker ..." collection."""
-    with bpy.data.libraries.load(blend, link=False) as (src, dst):
-        dst.collections = [c for c in src.collections if c.startswith("StarBreaker")]
-    colls = [c for c in dst.collections if c is not None]
+    meshes linked from per-part .blend files). Bring in its "StarBreaker ..." collection."""
+    colls = open_package_scene(blend) if can_open_package(blend) else None
+    if colls is None:
+        with bpy.data.libraries.load(blend, link=False) as (src, dst):
+            dst.collections = [c for c in src.collections if c.startswith("StarBreaker")]
+        colls = [c for c in dst.collections if c is not None]
     if not colls:
         raise RuntimeError(f"No StarBreaker collection found in {blend}")
+    # Opening a file from a timer leaves Blender without a current window until the timer ends.
+    with bpy.context.temp_override(**_view3d_override()):
+        return place_package(colls, blend, label)
+
+
+def place_package(colls, blend, label):
+    """Put a ship that just came in beside the earlier ones, selected and in view."""
     parent = ensure_collection(SPAWN_COLL)
     roots = []
     for c in colls:
         parent.children.link(c)
+        c.use_fake_user = False
         roots += [o for o in c.all_objects if o.parent is None]
     bpy.context.view_layer.update()
     offset = bpy.context.scene.cursor.location.copy()
@@ -235,13 +358,14 @@ def wait_for_job(job_id, label, on_done):
             return None
         try:
             on_done(j["result"])
+            message = f"{label}: done"
         except Exception as e:
             traceback.print_exc()
-            st.status = f"{label} failed in Blender: {e}"
-            return None
-        st.status = f"{label}: done"
+            message = f"{label} failed in Blender: {e}"
+        bpy.context.window_manager.sc_sandbox.status = message  # looked up again: the spawn may have opened a file
         return None
-    bpy.app.timers.register(tick, first_interval=0.5)
+    # persistent: spawning a ship can open its file, which drops ordinary timers
+    bpy.app.timers.register(tick, first_interval=0.5, persistent=True)
 
 
 _incoming = []  # queue entries fetched and waiting to be imported
@@ -271,10 +395,12 @@ def poll_queue():
         it = _incoming.pop(0)
         try:
             spawn_path(it["glb"], it["name"])
-            st.status = f"Spawned {it['name']}"
+            message = f"Spawned {it['name']}"
         except Exception as e:
             traceback.print_exc()
-            st.status = f"Could not import {it['name']}: {e}"
+            message = f"Could not import {it['name']}: {e}"
+        st = bpy.context.window_manager.sc_sandbox  # the spawn may have opened a file
+        st.status = message
         redraw_sidebar()
     if _fetcher is None or not _fetcher.is_alive():
         _fetcher = threading.Thread(target=_fetch, args=(server_url(),), daemon=True)
@@ -362,6 +488,7 @@ class SCState(bpy.types.PropertyGroup):
     index: IntProperty()
     status: StringProperty()
     last_package: StringProperty()
+    show_doors: BoolProperty(name="Doors", description="Show the ship's doors, hatches and ramps", default=True)
     watch: BoolProperty(name="Spawn from Meshyard", description="Import assets sent with the Spawn button in Meshyard",
                         default=False, update=lambda self, ctx: start_watch(self))
     print_size: FloatProperty(name="Longest side (mm)", default=150.0, min=10.0)
@@ -493,6 +620,7 @@ class SC_OT_spawn(bpy.types.Operator):
 
 
 _clip_cache = {}
+_door_cache = {}
 
 
 def package_root_for_panel(context):
@@ -507,6 +635,72 @@ def package_root_for_panel(context):
     if root is None:
         root = bpy.data.objects.get(context.window_manager.sc_sandbox.last_package)
     return root if root is not None and root.get("starbreaker_package_root") else None
+
+
+def door_rows(animations, listed):
+    """One row for each door the add-on's clip list leaves out: (name, open clip, close clip).
+
+    It shows one clip per kind of action, so of a ship's many "SCItemDoor" doors a single one
+    is there, and a hull door without an action (a cargo door) isn't there at all. All of
+    them play by name. `listed` holds the clip names it does show; the door that stands for
+    the others gets a row too."""
+    ends = {"open": "open", "deploy": "open", "close": "close", "retract": "close"}
+    pairs = {}
+    for clip in animations:
+        name = str(clip.get("name") or "")
+        m = re.match(r"(?i)(.+)_(open|close|deploy|retract)(?:\.caf)?$", name)
+        if not m:
+            continue
+        base, end = m.group(1), m.group(2).lower()
+        stem = base.replace("\\", "/").rsplit("/", 1)[-1].split("__", 1)[-1]
+        door = re.search(r"(?i)door|hatch|ramp|airlock|canopy|lift|elevator|ladder", stem)
+        if re.search(r"(?i)(^|_)(bed|seat|jumpseat)(_|$)|gear|turret", stem) or (end in ("deploy", "retract") and not door):
+            continue
+        pair = pairs.setdefault(base.lower(), {"clips": {}, "kinds": set(), "door": False})
+        pair["clips"].setdefault(ends[end], clip)
+        pair["door"] = pair["door"] or bool(door)
+        pair["kinds"] |= {re.sub(r"[^a-z]", "", str(f.get("fragment") or "").lower())
+                          for f in clip.get("fragments") or []}
+    # a lone "x_close" is only taken for a door when it says so; doors that go with the
+    # landing gear have the gear's own rows
+    pairs = [p for p in pairs.values() if (p["door"] or len(p["clips"]) == 2)
+             and not any("gear" in k or "seat" in k for k in p["kinds"])]
+    hidden = [p for p in pairs if any(c["name"] not in listed for c in p["clips"].values())]
+    kinds = set().union(*(p["kinds"] for p in hidden)) if hidden else set()
+    rows, seen = [], {}
+    for p in pairs:
+        if p not in hidden and not p["kinds"] & kinds:
+            continue
+        clip = p["clips"].get("open") or p["clips"]["close"]
+        label = next((v.strip() for v in map(clip.get, ("localized_name", "display_name", "label", "title", "ui_name"))
+                      if isinstance(v, str) and v.strip()), "")
+        if " \u2014 " in label:  # the item, then the clip
+            label = label.split(" \u2014 ", 1)[0]
+        else:
+            stem = clip["name"].replace("\\", "/").rsplit("/", 1)[-1].split("__", 1)[-1]
+            label = re.sub(r"(?i)_(open|close|deploy|retract)(\.caf)?$", "", stem).replace("_", " ").capitalize()
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            label = f"{label} ({seen[label]})"
+        rows.append((label, *((p["clips"].get(end) or {}).get("name", "") for end in ("open", "close"))))
+    return sorted(rows, key=lambda row: row[0].lower())
+
+
+def package_doors(root):
+    path = root.get("starbreaker_scene_path", "")
+    if path not in _door_cache:
+        try:
+            with open(path, encoding="utf-8") as f:
+                animations = (json.load(f).get("root_entity") or {}).get("animations") or []
+            _door_cache[path] = door_rows(animations, {clip_name(c[0]) for c in package_clips(root)})
+        except Exception as e:
+            print("Meshyard: could not read the doors:", e)
+            _door_cache[path] = []
+    return _door_cache[path]
+
+
+def clip_name(key):
+    return re.sub(r"^fragment:\d+:", "", key)
 
 
 def package_clips(root):
@@ -650,15 +844,29 @@ class SC_PT_panel(bpy.types.Panel):
         col.prop(st, "watch", icon="LINKED")
         root = package_root_for_panel(context)
         if root is not None:
-            clips = package_clips(root)
+            doors = package_doors(root)
+            in_rows = {clip for _, *pair in doors for clip in pair}
+            clips = [c for c in package_clips(root) if clip_name(c[0]) not in in_rows]
             box = col.box()
             box.label(text=f"Animations: {root.get('starbreaker_package_name', root.name)}", icon="ARMATURE_DATA")
-            if not clips:
+            if not clips and not doors:
                 box.label(text="No clips in this export")
             for clip, label in clips:
                 row = box.row(align=True)
                 row.label(text=label)
                 for mode, text in (("snap_first", "Start"), ("snap_last", "End"), ("play", "Play")):
+                    op = row.operator("sc_sandbox.pose", text=text)
+                    op.root, op.clip, op.mode = root.name, clip, mode
+            if doors:
+                box.prop(st, "show_doors", text=f"Doors ({len(doors)})", emboss=False,
+                         icon="TRIA_DOWN" if st.show_doors else "TRIA_RIGHT")
+            for label, opens, closes in doors if st.show_doors else ():
+                col2 = box.column(align=True)
+                col2.label(text=label)  # above the buttons: the names are long
+                row = col2.row(align=True)
+                for text, clip, mode in (("Close", closes or opens, "snap_last" if closes else "snap_first"),
+                                         ("Open", opens or closes, "snap_last" if opens else "snap_first"),
+                                         ("Play", opens or closes, "play")):
                     op = row.operator("sc_sandbox.pose", text=text)
                     op.root, op.clip, op.mode = root.name, clip, mode
         col.separator()
