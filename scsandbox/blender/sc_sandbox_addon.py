@@ -11,6 +11,7 @@ bl_info = {
 # Talks to the running Meshyard app (or `meshyard serve`), which does the
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
+import hashlib
 import json
 import math
 import os
@@ -34,19 +35,24 @@ def prefs():
     return bpy.context.preferences.addons[__name__].preferences
 
 
-def server_url():
-    """Where Meshyard is listening. The app gets a new port on every launch and writes
-    its address down, so read it each time: it may have restarted since Blender opened."""
-    if prefs().server:
-        return prefs().server.rstrip("/")
+def sandbox_folder():
+    """The app's sandbox folder, in its data folder."""
     folder = os.environ.get("MESHYARD_SANDBOX")
     if not folder:  # Blender wasn't opened from the app
         home = os.environ.get("MESHYARD_HOME")
         if not home and sys.platform == "win32":
             home = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Meshyard")
         folder = os.path.join(home or os.path.expanduser("~/.local/share/meshyard"), "sandbox")
+    return folder
+
+
+def server_url():
+    """Where Meshyard is listening. The app gets a new port on every launch and writes
+    its address down, so read it each time: it may have restarted since Blender opened."""
+    if prefs().server:
+        return prefs().server.rstrip("/")
     try:
-        with open(os.path.join(folder, "server.txt"), encoding="utf-8") as f:
+        with open(os.path.join(sandbox_folder(), "server.txt"), encoding="utf-8") as f:
             return f.read().strip().rstrip("/")
     except OSError:
         return "http://127.0.0.1:8765"
@@ -349,6 +355,33 @@ def place_package(colls, blend, label):
     return roots[0] if roots else None
 
 
+def short_path(path):
+    """The same file of an export by way of a short link to the export's folder.
+
+    Windows programs refuse paths over 259 characters, and a big ship's part files go past
+    that: Blender then leaves those parts out of the ship without a word."""
+    if sys.platform != "win32":
+        return path
+    path = os.path.abspath(path)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(path)))  # <root>/Packages/<ship>/scene.json
+    name = hashlib.md5(os.path.normcase(root).encode()).hexdigest()[:6]
+    link = os.path.join(os.path.dirname(sandbox_folder()), "l", name)
+    if len(link) >= len(root):
+        return path
+    try:
+        import _winapi
+        if os.path.lexists(link) and not os.path.exists(link):
+            os.rmdir(link)  # left from an export that is gone: takes the link away, nothing else
+        if not os.path.lexists(link):
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            _winapi.CreateJunction(root, link)
+        if os.path.samefile(link, root):
+            return os.path.join(link, os.path.relpath(path, root))
+    except (ImportError, OSError) as e:
+        print("Meshyard: no short link for the export:", e)
+    return path
+
+
 def _ensure_starbreaker_import():
     # StarBreaker's add-on (0.2.2+addon.6) defines its package importer and progress popup
     # but leaves them out of its CLASSES list, so Blender never registers them.
@@ -367,6 +400,7 @@ def spawn_path(path, label):
         return import_glb(path, label)
     if not starbreaker_ready():
         raise RuntimeError("Animated spawns need the StarBreaker add-on: run  meshyard blender install")
+    path = short_path(path)
     blend = os.path.join(os.path.dirname(path), "scene.blend")
     if os.path.isfile(blend):
         return append_package_scene(blend, label)
