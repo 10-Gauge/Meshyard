@@ -584,6 +584,74 @@ def test_stand_peg_stays_off_a_fin_and_can_be_moved():
     assert right.y < s.y                              # toward the right wing (the stand's front)
 
 
+@pytest.mark.parametrize("posts", [1, 2])
+def test_an_incline_or_tilt_leaves_the_peg_near_the_balance_point(tmp_path, posts):
+    """From 10 to 15 degrees of incline the Asgard's peg went 65 mm along the hull and 42 mm to
+    the side: no flat belly was flat enough once it sloped, but the chamfers at its edges were."""
+    wide, half = np.array([[-15, -4], [-9, -10], [9, -10], [15, -4], [15, 6], [-15, 6]]) / 10, 4.0
+    hull = trimesh.convex.convex_hull([[x, y, z] for x, y in wide for z in (-half, half)])
+    glb = tmp_path / "ship.glb"
+    trimesh.Scene(hull).export(glb)
+    last = None
+    for incline, tilt in ((0, 20), (5, 20), (10, 20), (15, 20), (20, 20), (30, 20)):
+        opts = printprep.PrintOptions(size_mm=200, stand="peg", tilt_deg=incline, roll_deg=tilt, stand_posts=posts)
+        spots = np.array(sorted(printprep.stand_spots(glb, opts), key=lambda p: p[2])) * 200 / 8     # mm
+        assert last is None or np.abs(spots - last).max() < 8
+        last = spots
+
+
+def _slab(fin=False):
+    g = printprep.Grid([0, 0, 0], [120, 60, 30], 0.5, pad=2)
+    g.v[20:220, 10:110, 30:50] = True
+    if fin:
+        g.v[80:160, 58:62, 6:30] = True     # hangs 12 mm under the middle
+    return g
+
+
+@pytest.mark.parametrize("fin", [False, True])
+def test_the_peg_moves_as_far_as_it_is_told(fin):
+    """A spot the app didn't like made it look for a better one, often the one it came from."""
+    def at(forward=0.0, side=0.0):
+        s = printprep.plan_stand(_slab(fin), printprep.PrintOptions(size_mm=120, stand="peg", stand_forward_mm=forward,
+                                                                    stand_side_mm=side), log=lambda *_: None)
+        return np.array([s.x, s.y]), s
+    home, s = at()
+    assert s.in_way == 0
+    for forward, side in ((1, 0), (2, 0), (-6, 0), (0, 2), (0, -3), (10, 4)):
+        assert np.allclose(at(forward, side)[0] - home, (forward, -side), atol=0.3)
+    if fin:
+        beside = at(side=home[1] - (_slab().origin[1] + 60 * 0.5) - 3)[1]       # right next to the fin
+        assert beside.in_way > 10
+
+
+def test_a_peg_moved_off_the_hull_stays_on_it():
+    said = []
+    s = printprep.plan_stand(_slab(), printprep.PrintOptions(size_mm=120, stand="peg", stand_forward_mm=300), said.append)
+    assert s.x > 100 and s.peg_depth > 4 and any("thick enough" in m for m in said)
+
+
+@pytest.mark.parametrize("more", [{"stand_shape": "rect", "stand_text": "ASGARD"}, {"stand_shape": "rect"}, {"stand_shape": "round"}])
+def test_the_base_reaches_under_the_balance_point(more):
+    """The Asgard's was 9 mm from the back edge and 72 mm up, which is easy to tip over."""
+    g, said = _slab(), []
+    opts = printprep.PrintOptions(size_mm=120, stand="peg", **more)
+    plain = printprep.plan_stand(g, opts, log=lambda *_: None)
+    opts.stand_side_mm = 22         # toward the stand's front: the ship's weight is behind the post
+    s = printprep.plan_stand(g, opts, said.append)
+    height = opts.stand_height_mm + s.base_t + 5        # the slab's middle is 5 mm up
+    assert s.balance > 0.24 * height and not s.tippy and not said
+    x0, x1, y0, y1 = printprep._base_box(s)
+    if s.shape == "rect":
+        assert s.base_d > plain.base_d and y0 + s.text_band < s.y - s.post_r    # the post stays behind the bevel
+    assert x0 < s.x - s.post_r and x1 > s.x + s.post_r and y0 < s.y - s.post_r
+    mesh = printprep.make_stand_mesh(s, opts.stand_height_mm, True)
+    assert mesh.is_watertight and mesh.body_count == 1
+    # a size of the user's own stays, with a warning
+    own = printprep.replace(opts, stand_base_w_mm=50, stand_base_d_mm=40)
+    s = printprep.plan_stand(g, own, said.append)
+    assert s.middle is None and (s.tippy or s.balance < 0) and said
+
+
 def test_solid_glow_trim_prints_but_flat_glow_sheets_do_not(tmp_path):
     """The Alpha Wolf's nozzle rims are glow-named solid parts; light strips are flat."""
     sc = trimesh.Scene()

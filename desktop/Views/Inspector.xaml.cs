@@ -648,8 +648,12 @@ public sealed partial class Inspector : UserControl
             : "The stand in the viewer is a simple stand-in: the exported stand adds the name plate, lettering, logo and beveled front.";
         var balance = r["balance"]?.GetValue<double>() is double b
             ? b < 0 ? $" Warning: the ship's balance point is {-b:0} mm outside the base, so it would tip over. Make the base bigger, add a second post or move the peg."
-                    : $" Balance point {b:0} mm inside the base edge."
+                    : r["tippy"]?.GetValue<bool>() == true
+                        ? $" Warning: the ship's balance point is only {b:0} mm inside the base edge, so a nudge would tip it over. Make the base bigger, add a second post or move the peg."
+                        : $" Balance point {b:0} mm inside the base edge."
             : "";
+        if (r["in_way"]?.GetValue<double>() is double w && w > 0)
+            balance += $" Warning: {Math.Ceiling(w):0} mm of hull hangs in the post's way here. Move the peg a little.";
         return $"Seen from the stand's front (the light edge): nose to the right, {pitch}, {bank}. " + stand + balance;
     }
 
