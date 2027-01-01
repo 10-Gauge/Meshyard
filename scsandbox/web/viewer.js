@@ -596,8 +596,11 @@ function tintGlass(root) {
   const panes = [], rest = [], glass = new Set();
   root.traverse((o) => {
     if (!o.isMesh || !o.visible || Array.isArray(o.material) || !o.geometry.attributes.position) return;
-    if (isGlass(o.material)) { panes.push(o); glass.add(o.material); }
-    else if (!o.material.transparent && !INSIDE.test(`${o.name} ${o.material.name}`)) rest.push(o);
+    // (bolts and trim from the full model don't change what color a hull is: with them counted
+    // the Taurus's dark canopy went bright blue)
+    const small = o.userData.small_part;
+    if (isGlass(o.material)) { if (!small) panes.push(o); glass.add(o.material); }
+    else if (!small && !o.material.transparent && !INSIDE.test(`${o.name} ${o.material.name}`)) rest.push(o);
   });
   if (!panes.length) return;
   const cell = (v) => `${Math.floor(v.x / GLASS_AROUND)},${Math.floor(v.y / GLASS_AROUND)},${Math.floor(v.z / GLASS_AROUND)}`;

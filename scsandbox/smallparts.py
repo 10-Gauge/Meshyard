@@ -1,8 +1,8 @@
 """Small parts the viewer model of a ship lacks.
 
 The viewer shows a ship's second level of detail, which is lighter and looks the same. Some
-small parts have no mesh of their own on that level: the 600i's blue glow line along the nose
-was a black groove. They are taken from the full model and put in their places.
+small parts have no mesh of their own on that level: the 600i lacked the blue glow lines
+beside its nose. They are taken from the full model and put in their places.
 """
 
 from __future__ import annotations
@@ -16,8 +16,17 @@ import numpy as np
 from . import loadout, models, tools
 
 LIGHT = "export_entity_preview_light"     # the viewer's export without the interior
-# What an intact ship doesn't show (the 600i's 14 damage parts were the largest of what it lacks).
-UNSEEN = re.compile(r"(?i)(^|[_\s])dmg|damage|destroy|broken|debris|proxy|collision|\$physics|(?<!wind)(?<!wind_)shield|thruster_flame|helper")
+# What an intact ship doesn't show (the 600i's 14 damage parts were the largest of what it lacks),
+# with all that hangs on it...
+UNSEEN = re.compile(r"(?i)(^|[_\s])dmg|damage|destroy|broken|debris|proxy|collision|\$physics")
+# ...and what it doesn't show of itself: screens and buttons hang on helpers, and some are for shields.
+UNDRAWN = re.compile(r"(?i)(?<!wind)(?<!wind_)shield|thruster_flame|helper")
+BUTTON = re.compile(r"(?i)(^|_)btn|button|switch|screen|mfd")
+
+
+def _unseen(path: tuple) -> bool:
+    names = [name for name, _ in path[1:]]
+    return any(UNSEEN.search(n) for n in names) or bool(UNDRAWN.search(path[-1][0]) and not BUTTON.search(path[-1][0]))
 
 
 def _paths(doc: dict) -> dict[tuple, int]:
@@ -48,7 +57,7 @@ def missing(doc: dict, full: dict) -> list[tuple[int, int]]:
         j = there.get(path)
         # (a part with bones is shaped by them, its bare mesh would be in the wrong place)
         if j is not None and path[-1][0] and not _drawn(doc, doc["nodes"][i]) and _drawn(full, full["nodes"][j]) \
-                and "skin" not in full["nodes"][j] and not any(UNSEEN.search(name) for name, _ in path[1:]):
+                and "skin" not in full["nodes"][j] and not _unseen(path):
             out.append((i, j))
     return sorted(out)
 
@@ -135,7 +144,8 @@ def _only(full: dict, full_bin: bytes, meshes: list[int], have: set[str]) -> tup
                         materials[p["material"]] = len(out["materials"]) - 1
                     q["material"] = materials[p["material"]]
             prims.append(q)
-        out["meshes"].append({"name": full["meshes"][mi].get("name", ""), "primitives": prims})
+        out["meshes"].append({"name": full["meshes"][mi].get("name", ""), "primitives": prims,
+                              "extras": {"small_part": True}})      # (see tintGlass in viewer.js)
     return {k: v for k, v in out.items() if v}, bytes(data)
 
 

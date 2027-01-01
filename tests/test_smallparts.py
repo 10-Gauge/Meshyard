@@ -59,6 +59,8 @@ def test_parts_without_a_mesh_get_the_full_models(tmp_path, monkeypatch):
     view = doc["bufferViews"][doc["images"][texture["source"]]["bufferView"]]
     assert bin_[view["byteOffset"]:view["byteOffset"] + view["byteLength"]] == b"PNG!"
     assert nodes[2]["translation"] == [0, 0, 7]
+    # the viewer's window tint goes by the hull alone
+    assert [bool((m.get("extras") or {}).get("small_part")) for m in doc["meshes"]] == [False, True, True]
 
 
 def test_without_a_full_model_the_viewer_keeps_what_it_has(tmp_path, monkeypatch):
@@ -92,10 +94,11 @@ def test_only_ships_and_vehicles_are_exported_a_second_time(tmp_path, monkeypatc
 
 def test_damage_parts_and_helpers_stay_out():
     """The 600i has damage parts on the full level of detail only."""
-    names = ["glow_underpanel_front_a_01", "windshield_trim", "dmg_turbine_cover_01", "Nose_3D_dmg", "Front_2D_dmg", "hull_proxy", "Shield_bubble"]
+    names = ["glow_underpanel_front_a_01", "windshield_trim", "dmg_turbine_cover_01", "Nose_3D_dmg", "Front_2D_dmg", "hull_proxy", "Shield_bubble",
+             "btn_shield_up", "screen_helper_01", "mount_helper"]
     nodes = [{"name": "ship_damage_test", "children": list(range(1, len(names) + 1))}, *({"name": n} for n in names)]
-    nodes.append({"name": "screw"})
-    nodes[4]["children"] = [len(nodes) - 1]         # on a damage part
+    nodes += [{"name": "screw"}, {"name": "gauge"}]
+    nodes[4]["children"], nodes[10]["children"] = [11], [12]        # on a damage part and on a helper
     doc = {"scenes": [{"nodes": [0]}], "nodes": nodes}
     full = {"scenes": [{"nodes": [0]}], "nodes": [{**n, "mesh": 0} for n in nodes], "meshes": [{"primitives": [{}]}]}
-    assert [nodes[i]["name"] for i, _ in smallparts.missing(doc, full)] == ["ship_damage_test", *names[:2]]
+    assert [nodes[i]["name"] for i, _ in smallparts.missing(doc, full)] == ["ship_damage_test", *names[:2], *names[7:9], "gauge"]
