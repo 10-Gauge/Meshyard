@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 from scsandbox import printlog, printprep
@@ -35,3 +36,10 @@ def test_scale_goes_on_the_plate(tmp_path, monkeypatch):
                                       stand_text="Box", stand_text2=line2, stand_scale=True, format="stl")
         rep = printprep.prepare(glb, tmp_path / f"out{len(line2)}", opts, log=lambda *_: None)
         assert rep["scale"] == "1:100" and seen["text2"] == want
+        # the viewer's stand, also when it is rebuilt, reads the same as the export
+        for _ in range(2):
+            seen.clear()
+            shown = printprep.peg_preview(glb, opts, log=lambda *_: None)
+            assert seen["text2"] == want and shown["stand_glb"]
+        off = printprep.peg_preview(glb, replace(opts, stand_scale=False), log=lambda *_: None)
+        assert seen["text2"] == line2 and off["stand_glb"] != shown["stand_glb"]
