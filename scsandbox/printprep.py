@@ -898,7 +898,14 @@ class SurfacePaint:
             some = np.nonzero(self._other_colors(centers, lab, weight, all_of_it=True))[0]
             if not len(some):
                 break
-            F, w = _lab(centers), np.bincount(lab, weights=weight, minlength=len(centers))
+            # (each filament as it is without them: the 600i's blue tinted the gray one it was in,
+            # so that gray didn't pass for a shade of the others and kept the blue from a filament)
+            plain, others = centers.copy(), np.isin(np.arange(len(lab)), some)
+            for f in np.unique(lab[some]):
+                rest = np.where((lab == f) & ~others, weight, 0.0)
+                if rest.sum() > 0:
+                    plain[f] = np.average(self.colors, axis=0, weights=rest)
+            F, w = _lab(plain), np.bincount(lab, weights=weight, minlength=len(centers))
             alike = np.linalg.norm(L[some, None] - L[None, some], axis=2) < OTHER_DE
             # (one sees a wrong color sooner than a wrong shade, even where little of it blends in)
             size = alike @ weight[some]
@@ -1006,7 +1013,10 @@ class SurfacePaint:
         served = np.where(apart < GLASS_DE, np.inf, alike)
         best = int(np.argmin(served))
         gray = max(np.hypot(*hull[best][1:]), np.hypot(*_lab(tone)[1:]) if pick < len(own) else 0) < GLASS_TINT
-        if any_color or (gray and served[best] < GLASS_ALIKE_DE):
+        # Dark glass isn't to share the hull's accent color: it passed for steel blue on the 600i,
+        # and the blue panel in front of its roof window ran into the window.
+        smoke = bool(len(own)) and pick >= len(own) and np.linalg.norm(hull - _lab(own[0]), axis=1).min() < GLASS_DE_MIN
+        if any_color or ((gray or smoke) and served[best] < GLASS_ALIKE_DE):
             # nothing reads as a window like the hull's own black: with the frame around it a
             # canopy is one dark shape, as long as there is another color outside. (Light gray
             # is about the color of clear glass, and the Apollo Triage's windows went pale with it.)

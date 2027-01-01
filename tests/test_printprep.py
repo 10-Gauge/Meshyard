@@ -1933,6 +1933,29 @@ def test_a_small_part_without_a_filament_takes_the_color_around_it():
         assert told["blended"] == (["Orange #E6781E"] if colors == 2 else [])
 
 
+def test_a_thin_blue_accent_gets_a_filament_and_the_windows_do_not_take_it():
+    """The 600i's blue is half a percent of it. At three colors it was gone, because the blue tinted
+    the gray it shared a filament with. At six the smoked windows were printed in it as well."""
+    blue, gray, smoke, smoke2 = (50, 126, 183), (110, 110, 110), (28, 28, 28), (50, 50, 51)
+    shares = {(172, 172, 172): 31473, (50, 50, 50): 23599, gray: 813, (231, 231, 231): 639, blue: 300, (223, 223, 223): 245,
+              (75, 75, 75): 104, (79, 79, 79): 99, (143, 141, 136): 66, (104, 99, 100): 43, (31, 128, 189): 15, (185, 113, 83): 4,
+              smoke: 1405, smoke2: 598}
+    near = {(172, 172, 172): 857, (50, 50, 50): 215, blue: 21, (223, 223, 223): 25}
+    far = {(172, 172, 172): 1922, (50, 50, 50): 690, blue: 40, (223, 223, 223): 25}
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors, paint.pattern_colors, area = np.array(list(shares), float), [], np.array(list(shares.values()), float)
+    paint.glass = np.array([c in (smoke, smoke2) for c in shares])
+    paint._around_glass = lambda seen, area, points, reach=None: np.array([(far if reach else near).get(c, 0) for c in shares], float)
+    points = np.zeros((len(shares), 3))
+    points[0, 0] = 200.0
+    for colors in (3, 4, 5, 6):
+        paint.choose_filaments(np.arange(len(shares)), area, colors, points)
+        slot = dict(zip(shares, paint.slot))
+        assert paint.hexes[slot[blue]] in ("#327EB7", "#317EB7") and not paint.odd[list(shares).index(blue)], colors
+        assert slot[smoke] == slot[smoke2] == slot[(50, 50, 50)], colors      # dark windows, as in the game
+        assert (slot[gray] != slot[(50, 50, 50)]) and (colors == 3 or slot[gray] != slot[(172, 172, 172)])
+
+
 def test_a_little_brown_does_not_take_the_filament_of_light_gray():
     """The red 300i at four colors, one of them for the windows: some brown had a filament, while
     its light gray missiles were printed in one dark gray with everything black."""
