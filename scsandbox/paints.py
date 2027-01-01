@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 48   # bump to repaint cached painted models
+LIVERY_VERSION = 50   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = models.VEHICLES
 # an exported color counts as the ship's default paint when every channel is this close
@@ -354,12 +354,27 @@ def _submaterial_list(path: Path) -> list[tuple[str, dict]]:
 
 
 def _submaterials(path: Path) -> dict[str, dict]:
-    """A material sidecar's submaterials by name (the first of a repeated name)."""
-    out = {}
-    for name, sm in _submaterial_list(path):
-        if name:
-            out.setdefault(name, sm)
-    return out
+    """A material sidecar's submaterials by name, repeated names with their slot."""
+    return {name: sm for name, sm in _by_slot(_submaterial_list(path)) if name}
+
+
+def _by_slot(subs: list) -> list:
+    """The pairs with "name#slot" for a name that comes more than once: the Asgard has two
+    unused slots called "--", and its paints put a decal in one or the other."""
+    names = [n for n, _ in subs]
+    slot = lambda i, sm: sm.get("index", i) if isinstance(sm, dict) else i  # noqa: E731
+    return [(f"{n}#{slot(i, sm)}" if n and names.count(n) > 1 else n, sm) for i, (n, sm) in enumerate(subs)]
+
+
+def _sub_key(m: dict, subs: dict) -> str | None:
+    """The name a glTF material's submaterial goes by in subs (see _by_slot). The export
+    ends the material's name in its slot."""
+    name = (m.get("extras") or {}).get("source_name")
+    if not name or name in subs:
+        return name
+    slot = re.search(r"_0(\d+)(?:_mounted)?$", m.get("name") or "")
+    key = f"{name}#{slot[1]}" if slot else ""
+    return key if key in subs else next((k for k in subs if k.startswith(f"{name}#")), name)
 
 
 def _channel(sm: dict | None) -> str | None:
@@ -536,10 +551,12 @@ def _match_livery(base: list, liv: list) -> dict:
     livery doesn't name takes the livery's one in the same slot when that one is new
     (the Railen liveries renamed Painted_Panel_Dark, its biggest panel, to
     Trim_Paint_Panel_Base)."""
+    base, liv = _by_slot(base), _by_slot(liv)
     out = dict(liv)
-    base_names = {n for n, _ in base}
+    plain = lambda n: n.split("#", 1)[0]  # noqa: E731
+    base_names = {plain(n) for n, _ in base}
     for i, (name, _) in enumerate(base):
-        if name not in out and i < len(liv) and liv[i][0] not in base_names:
+        if name not in out and i < len(liv) and plain(liv[i][0]) not in base_names - {plain(name)}:
             out[name] = liv[i][1]
     return out
 
@@ -715,6 +732,12 @@ def _finish_color(color: list[float], spec: list[float]) -> list[float]:
         # black with a pure orange shine (the Polaris's) too
         cast = colored * (1.0 - _ramp(_saturation(color), 0.1, 0.3)) * (1.0 - _ramp(_saturation(spec), 0.6, 0.9))
         share = max(share, cast * _ramp(hi, 0.05, PLAIN_SPEC[0]) * _ramp(max(color), 0.01, 0.02) * dark)
+        # a near black under a faint shine of its very own color: gloss has no color, so that
+        # is the paint (the sea green of Alliance Aid, which came out almost black)
+        size = lambda c: max(sum(v * v for v in c) ** 0.5, 1e-9)  # noqa: E731
+        same = sum(c * s for c, s in zip(color, spec)) / (size(color) * size(spec))
+        share = max(share, _ramp(same, 0.985, 0.995) * _ramp(_saturation(color), 0.3, 0.5) * _ramp(hi, 0.045, 0.05)
+                    * (1.0 - _ramp(hi, 0.06, PLAIN_SPEC[0])) * (1.0 - _ramp(max(color), 0.01, 0.02)))
         out = [c + s * share for c, s in zip(color, spec)]
     else:
         return list(color)
@@ -1100,6 +1123,8 @@ def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: b
 
 # a base color texture darker than this (mean linear luminance) has a dark tint baked in
 DARK_TEXTURE = 0.2
+# how close (of 1) a part's picture is to its own map times the stock paint to hold that paint
+BAKED_TINT = 0.015
 
 
 def _dull_sheen(png: Path) -> bool:
@@ -1115,15 +1140,20 @@ def _dull_sheen(png: Path) -> bool:
     return float((a.max(axis=2) - a.min(axis=2)).mean()) < SHEEN_COLOR
 
 
+def _own_map(sm: dict | None) -> str | None:
+    """The color map a submaterial's main layer (or the panel itself) brings along."""
+    layer = ((sm or {}).get("layer_manifest") or [{}])[0]
+    return next((t["export_path"] for t in layer.get("texture_slots") or []
+                 if t.get("role") == "base_color" and t.get("export_path")), None) or _texture(sm, "base_color", "TexSlot1")
+
+
 def _dark_by_itself(sm: dict | None, root: Path | None, cache: dict) -> bool:
     """Whether a submaterial's own color map is dark before any tint: engine pipes, trims
     and the structure behind the panels. The export multiplies the tint into the map, so a
     light panel with a dark tint looks just as dark there; only the map itself can tell."""
     import numpy as np
     from PIL import Image
-    layer = ((sm or {}).get("layer_manifest") or [{}])[0]
-    rel = next((t["export_path"] for t in layer.get("texture_slots") or []
-                if t.get("role") == "base_color" and t.get("export_path")), None) or _texture(sm, "base_color", "TexSlot1")
+    rel = _own_map(sm)
     if blendpaint.layered(sm):
         rel = _texture_file(sm, "TexSlot9") or rel      # the picture the export shows there
     if root is None or not rel:
@@ -1137,6 +1167,72 @@ def _dark_by_itself(sm: dict | None, root: Path | None, cache: dict) -> bool:
             lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
             cache[rel] = float((lin @ np.array([0.2126, 0.7152, 0.0722])).mean()) < DARK_TEXTURE
     return cache[rel]
+
+
+def _plain_pictures(doc: dict, bin_: bytes, root: Path | None, hull: tuple[str, ...]) -> tuple[bytes, int]:
+    """Take the stock paint out of the pictures of painted parts. The export multiplies the
+    palette color into the picture of some parts (the Asgard's side doors and missile pod)
+    and gives it as the color as well, so a light one showed twice: tan squared, an olive
+    green, whatever the paint. hull: its material files, whose dark pictures
+    _neutral_base_texture lifts. Returns (binary, pictures changed)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    files = _sidecars(root) if root is not None else {}
+    subs: dict[str, dict] = {}
+    made: dict = {}
+    n = 0
+
+    def pixels(src):
+        a = np.asarray(Image.open(src).convert("RGB"), float) / 255.0
+        return a, a.reshape(-1, 3).mean(axis=0)
+
+    for m in doc.get("materials", []):
+        ex, pbr = m.get("extras") or {}, m.get("pbrMetallicRoughness") or {}
+        t, color = pbr.get("baseColorTexture"), (pbr.get("baseColorFactor") or [1.0] * 3)[:3]
+        if ex.get("palette_tint") not in (1, 2, 3) or not t or m.get("alphaMode", "OPAQUE") != "OPAQUE" \
+                or min(color) <= 0 or min(color) > 0.95:
+            continue
+        stem = (m.get("name") or "").lower().split("_mtl_")[0]
+        if stem in files and stem not in subs:
+            subs[stem] = _submaterials(files[stem])
+        rel = _own_map(subs[stem].get(_sub_key(m, subs[stem]))) if stem in subs else None
+        key = (t.get("index"), tuple(round(c, 4) for c in color), rel)
+        if key not in made:
+            made[key] = None
+            try:
+                view = doc["bufferViews"][doc["images"][doc["textures"][t["index"]]["source"]]["bufferView"]]
+                off = view.get("byteOffset", 0)
+                a, seen = pixels(io.BytesIO(bin_[off:off + view["byteLength"]]))
+                own = pixels(root / rel)[1] if rel and (root / rel).is_file() else None
+            except (KeyError, IndexError, OSError, ValueError):
+                continue
+            tint = np.asarray(color)
+            lin = np.where(seen <= 0.04045, seen / 12.92, ((seen + 0.055) / 1.055) ** 2.4)
+            if stem in hull and float(lin @ np.array([0.2126, 0.7152, 0.0722])) < DARK_TEXTURE:
+                continue
+            flat = float(np.ptp(a, axis=(0, 1)).max()) < BAKED_TINT
+            if own is None and not flat:
+                continue
+            base = own if own is not None else np.ones(3)
+            share = seen / np.maximum(base, 1e-3)
+            spread = lambda v: float(v.max() / max(v.min(), 1e-3)) - 1.0  # noqa: E731
+            if (abs(seen - base * tint) < BAKED_TINT).all() and (abs(seen - base) > 2 * BAKED_TINT).any():
+                png = (root / rel).read_bytes() if own is not None else None
+            elif own is not None and min(color) > 0.1 and spread(tint) > 0.05 and spread(share / tint) < spread(share) / 2:
+                png = None      # wear darkened it as well: only the color comes out
+            else:
+                continue
+            if png is None:
+                buf = io.BytesIO()
+                Image.fromarray((np.clip(a / tint, 0, 1) * 255).round().astype("uint8"), "RGB").save(buf, "PNG")
+                png = buf.getvalue()
+            bin_, made[key] = _add_texture(doc, bin_, png)
+        if made[key] is not None:
+            pbr["baseColorTexture"] = {**t, "index": made[key]}
+            n += 1
+    return bin_, n
 
 
 def _neutral_base_texture(doc: dict, bin_: bytes, pbr: dict, cache: dict) -> bytes:
@@ -1218,22 +1314,27 @@ def _glossy_paint(doc: dict, bin_: bytes, mi: int, sm: dict, root: Path | None) 
     return True, bin_
 
 
-def _mounted_gloss(doc: dict, bin_: bytes, root: Path, hull: tuple[str, ...]) -> tuple[bytes, int]:
-    """_glossy_paint for the parts in other material files than the hull's (the ROC-DS
-    wears some of the ROC's)."""
+def _sidecars(root: Path) -> dict[str, Path]:
+    """Every material sidecar in the package by its material file's name, lower case."""
     files: dict[str, Path] = {}
     for f in sorted(root.rglob("*.materials.json")):
         files.setdefault(re.sub(r"_TEX\d+\.materials$", "", f.stem, flags=re.I).lower(), f)
+    return files
+
+
+def _mounted_gloss(doc: dict, bin_: bytes, root: Path, hull: tuple[str, ...]) -> tuple[bytes, int]:
+    """_glossy_paint for the parts in other material files than the hull's (the ROC-DS
+    wears some of the ROC's)."""
+    files = _sidecars(root)
     subs: dict[str, dict] = {}
     n = 0
     for mi, m in enumerate(doc.get("materials", [])):
         stem = (m.get("name") or "").lower().split("_mtl_")[0]
-        sub = (m.get("extras") or {}).get("source_name")
         if stem in hull or stem not in files or m.get("alphaMode", "OPAQUE") != "OPAQUE":
             continue
         if stem not in subs:
             subs[stem] = _submaterials(files[stem])
-        sm = subs[stem].get(sub)
+        sm = subs[stem].get(_sub_key(m, subs[stem]))
         if sm:
             done, bin_ = _glossy_paint(doc, bin_, mi, sm, root)
             n += done
@@ -1318,7 +1419,7 @@ def draw_emblems(doc: dict, bin_: bytes, picture: Path, colors: list[list[float]
         if ships and _palette_name(m) not in ("", ships):
             continue
         ex = m["extras"]
-        sm = subs.get(ex.get("source_name")) or {}
+        sm = subs.get(_sub_key(m, subs)) or {}
         own = ex["semantic"]
         # some versions of the shader brighten it; others only mottle it with a noise picture
         graph = (sm.get("shader_graph") or {}).get("textures")
@@ -1740,7 +1841,9 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
     for mi, m in enumerate(doc.get("materials", [])):
         ex = m.get("extras") or {}
         pbr = m.setdefault("pbrMetallicRoughness", {})
-        sub = ex.get("source_name")
+        sub = _sub_key(m, base)
+        if sub not in base and liv is not None:
+            sub = _sub_key(m, liv)
         hull = bool(prefix) and (m.get("name") or "").lower().startswith(prefixes) \
             and (sub in base or (liv is not None and sub in liv))
         if not hull and mounts:
@@ -2030,6 +2133,20 @@ def _activated(base: dict, liv: dict | None) -> list[str]:
     return [n for n, sm in (liv or {}).items() if n in base and state(base[n]) == "inactive" and state(sm) == "active"]
 
 
+def _graftable(doc: dict, keys: list[str], prefix: str, base: dict) -> list[str]:
+    """The plain names of those submaterials, as the package's mesh files know them. Two
+    slots can share a name there, so a repeated one counts only when the model wears just
+    the slot the paint switches on: the SteelTek switches on the Asgard's other "--", and
+    got the faces of the Skullcrusher's skull in solid gray."""
+    worn: dict[str, set] = {}
+    for m in doc.get("materials", []):
+        name = (m.get("extras") or {}).get("source_name")
+        if name and (m.get("name") or "").lower().startswith(prefix):
+            worn.setdefault(name, set()).add(_sub_key(m, base))
+    plain = {k: k if k in worn else k.rsplit("#", 1)[0] for k in keys}
+    return [n for k, n in plain.items() if k == n or worn.get(n) == {k}]
+
+
 def graft_faces(doc: dict, bin_: bytes, parts: list[dict], prefix: str) -> tuple[bytes, int]:
     """Add livery-only faces (from livery_faces.py: per object, in its own coordinates)
     under the export's node of the same name, drawn with the doc's material for that
@@ -2216,6 +2333,8 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
         if plain:
             sources = (*sources[:2], _match_livery(worn, kept))
         own = own_paint_items(install, doc, tag or paint, bool(mtl)) if sources and sources[2] is not None and not plain else set()
+        bin_, _ = _plain_pictures(doc, bin_, pkg.parent.parent if pkg else None,
+                                  (sources[0].lower(), *also) if sources else ())
         bin_, n = repaint(doc, bin_, old, new, sources, pkg.parent.parent if pkg else None, own,
                           stock=paint == DEFAULT, standard=plain, also=also)
         if mtl:
@@ -2238,7 +2357,7 @@ def _repainted(install: Install, settings: dict, asset: dict, glb: Path, paint: 
                 bin_, k = draw_emblems(doc, bin_, root / emblem, new["decal"], {**sources[1], **(sources[2] or {})}, sources[0])
                 n += k
         if sources and sources[2] is not None and not plain:
-            names = _activated(sources[1], sources[2])
+            names = _graftable(doc, _activated(sources[1], sources[2]), f"{sources[0].lower()}_mtl_", sources[1])
             geo = _paint_geometry(_record_json(install, asset) or {}, paint) if names else ""
             parts = livery_faces(install, settings, asset, pkg, geo, names, log) if geo else []
             if parts:

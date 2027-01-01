@@ -523,6 +523,10 @@ function blank(m) {
   const gen = (attrs.find((a) => a.name === "StringGenMask") || {}).value || "";
   // the HUD the game projects in front of the pilot: only its pixel grid comes through
   if ((attrs.find((a) => a.name === "Shader") || {}).value === "UIPlane") return true;
+  // the ship's name and number, which the game writes at run time: the export has a blue
+  // test pattern there (the long bars on the Asgard's hull). Screens are only switched off
+  if (!m.userData.diffuse_tex && /decal/i.test((attrs.find((a) => a.name === "Shader") || {}).value || "")
+      && (((m.userData.semantic || {}).texture_slots) || []).some((t) => t.slot === "TexSlot1" && /^\$RenderToTexture/i.test(t.path || t.source_path || ""))) return true;
   // the hull's insides the game shows only once it's shot through (the Railen's mirror-like
   // damage structure sits right under its skin and showed through as glitter)
   if (/(^|_)damage_internal/i.test(m.userData.source_name || m.name || "")) return true;
