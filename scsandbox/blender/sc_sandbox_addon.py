@@ -11,6 +11,7 @@ bl_info = {
 # Talks to the running Meshyard app (or `meshyard serve`), which does the
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
+import array
 import hashlib
 import json
 import math
@@ -319,6 +320,30 @@ def append_package_scene(blend, label):
         return place_package(colls, blend, label)
 
 
+def lowest_point(objects):
+    """Height of the lowest visible point. A turned part's box reaches lower than the part,
+    so the real points count, looked up only for boxes that could still hold a lower one."""
+    boxes = []
+    for o in objects:
+        if o.type == "MESH" and len(o.data.vertices) and o.visible_get():
+            boxes.append((min((o.matrix_world @ Vector(c)).z for c in o.bound_box), o.name, o))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    low = None
+    for box_low, _, o in sorted(boxes, key=lambda b: b[:2]):
+        if low is not None and box_low >= low:
+            break
+        shown = o.evaluated_get(depsgraph)
+        if shown.type != "MESH" or not len(shown.data.vertices):
+            continue
+        row = shown.matrix_world[2]
+        points = array.array("f", bytes(12 * len(shown.data.vertices)))
+        shown.data.vertices.foreach_get("co", points)
+        z = min(row[0] * points[i] + row[1] * points[i + 1] + row[2] * points[i + 2]
+                for i in range(0, len(points), 3)) + row[3]
+        low = z if low is None else min(low, z)
+    return low
+
+
 def place_package(colls, blend, label):
     """Put a ship that just came in beside the earlier ones, selected and in view."""
     parent = ensure_collection(SPAWN_COLL)
@@ -332,6 +357,9 @@ def place_package(colls, blend, label):
     offset.x += _spawn_offset[0]
     xs = [(o.matrix_world @ Vector(c)).x for o in colls[0].all_objects if o.type == "MESH" for c in o.bound_box]
     _spawn_offset[0] += ((max(xs) - min(xs)) if xs else 5.0) * 1.2
+    low = lowest_point([o for c in colls for o in c.all_objects])
+    if low is not None:  # a ship's origin is in its middle: stand it on its landing gear
+        offset.z -= low
     for o in bpy.context.selected_objects:
         o.select_set(False)
     # The package root stores its scene.json relative to an export root it leaves blank,
@@ -692,6 +720,7 @@ class SC_OT_spawn(bpy.types.Operator):
 
 _clip_cache = {}
 _door_cache = {}
+_bone_cache = {}
 
 
 def package_root_for_panel(context):
@@ -794,6 +823,74 @@ def package_clips(root):
     return _clip_cache[path]
 
 
+# Where StarBreaker's add-on keeps, on the ship, which clips were played and posed
+PLAYED, POSED = "starbreaker_animation_instances_v1", "starbreaker_animation_modes"
+
+
+def _stored(root, key, empty):
+    try:
+        value = json.loads(root.get(key) or "")
+    except (TypeError, ValueError):
+        return empty
+    return value if isinstance(value, type(empty)) else empty
+
+
+def _bone_keys(bones):
+    """Bone names as the clips write them, hashes in hex or as a number, in one spelling."""
+    keys = set()
+    for bone in bones or ():
+        try:
+            keys.add(int(str(bone), 16 if str(bone).lower().startswith("0x") else 10) & 0xFFFFFFFF)
+        except ValueError:
+            keys.add(str(bone))
+    return keys
+
+
+def clip_bones(root, key):
+    """The bones a clip moves, read from the export."""
+    path = root.get("starbreaker_scene_path", "")
+    if (path, key) not in _bone_cache:
+        bones = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+            clip = next((c for c in listed if c.get("name") == clip_name(key)), {})
+            bones = clip.get("bones")
+            if not isinstance(bones, dict) and clip.get("sidecar"):
+                with open(os.path.join(os.path.dirname(path), clip["sidecar"]), encoding="utf-8") as f:
+                    bones = json.load(f).get("bones")
+        except (OSError, ValueError, AttributeError) as e:
+            print("Meshyard: could not read the clip:", e)
+        _bone_cache[path, key] = _bone_keys(bones)
+    return _bone_cache[path, key]
+
+
+def stop_played(root, key):
+    """Take out what Play put on the timeline for the parts a clip is about to move: it
+    would take them over again as soon as the timeline moves."""
+    bones = clip_bones(root, key)
+    played = _stored(root, PLAYED, [])
+    gone = {p.get("id") for p in played if bones & _bone_keys(p.get("driven_hashes"))}
+    if not gone:
+        return
+    def old(action):
+        return action is not None and action.get("starbreaker_animation_instance_id") in gone
+    actions = [a for a in bpy.data.actions if old(a)]
+    for o in [root, *root.children_recursive]:
+        data = o.animation_data
+        if data is None:
+            continue
+        if old(data.action):
+            data.action = None
+        for track in list(data.nla_tracks):
+            for strip in [x for x in track.strips if old(x.action)]:
+                track.strips.remove(strip)
+            if not len(track.strips):
+                data.nla_tracks.remove(track)
+    bpy.data.batch_remove(actions)
+    root[PLAYED] = json.dumps([p for p in played if p.get("id") not in gone])
+
+
 class SC_OT_pose(bpy.types.Operator):
     bl_idname = "sc_sandbox.pose"
     bl_label = "Pose"
@@ -814,8 +911,22 @@ class SC_OT_pose(bpy.types.Operator):
         root.select_set(True)
         context.view_layer.objects.active = root
         sb_mode = "action" if self.mode == "play" else self.mode
-        with context.temp_override(active_object=root, object=root, selected_objects=[root]):
-            res = bpy.ops.starbreaker.apply_animation_mode(animation_name=self.clip, mode=sb_mode)
+        stop_played(root, self.clip)
+        # Changing a clip makes StarBreaker apply the others again, and it would put the ones
+        # that are playing on the timeline a second time. They keep playing without that.
+        modes = _stored(root, POSED, {})
+        bones = clip_bones(root, self.clip)
+        playing = {name: mode for name, mode in modes.items()
+                   if mode == "action" and name != self.clip and not bones & clip_bones(root, name)}
+        if playing:
+            root[POSED] = json.dumps({n: m for n, m in modes.items() if n not in playing})
+        try:
+            with context.temp_override(active_object=root, object=root, selected_objects=[root]):
+                res = bpy.ops.starbreaker.apply_animation_mode(animation_name=self.clip, mode=sb_mode)
+        finally:
+            if playing:
+                root[POSED] = json.dumps({**_stored(root, POSED, {}), **playing})
+        context.scene.frame_set(context.scene.frame_current)  # what is playing goes back to its place
         if "FINISHED" not in res:
             return {"CANCELLED"}
         if self.mode == "play":
