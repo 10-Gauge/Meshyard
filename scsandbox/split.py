@@ -23,7 +23,7 @@ from __future__ import annotations
 import copy
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import trimesh
@@ -668,19 +668,25 @@ def _look_around(g, mine, parts, box, q: int) -> _Near:
 
 class _View:
     """The space around an item turned so that an axis points up. look(v) gives a grid array
-    as (across, across, height); lines are the positions along those three."""
+    as (across, across, height); lines are the positions along those three. With like and
+    flip it shows the other side of the ship the way that view shows this one."""
 
-    def __init__(self, near: _Near, axis, cells: np.ndarray):
+    def __init__(self, near: _Near, axis, cells: np.ndarray | None, like: "_View | None" = None, flip: "_Mirror | None" = None):
         self.F = _frame(axis)
-        rim = max(6, int(math.ceil(3.5 / near.step)))
-        at = (near.origin + (np.argwhere(cells) + 0.5) * near.step) @ self.F
-        self.lines = [lo + np.arange(-rim, int(round((hi - lo) / near.step)) + rim + 1) * near.step
-                      for lo, hi in zip(at.min(axis=0), at.max(axis=0))]
+        if like is None:
+            rim = max(6, int(math.ceil(3.5 / near.step)))
+            at = (near.origin + (np.argwhere(cells) + 0.5) * near.step) @ self.F
+            self.lines = [lo + np.arange(-rim, int(round((hi - lo) / near.step)) + rim + 1) * near.step
+                          for lo, hi in zip(at.min(axis=0), at.max(axis=0))]
+        else:
+            self.lines = like.lines
+        ways = self.F if flip is None else np.stack([flip.way(v) for v in self.F.T], axis=1)
+        start = near.origin if flip is None else near.origin - 2 * flip.c * flip.n
         self._at = np.zeros([len(x) for x in self.lines], np.int32)
         self._in = np.ones(self._at.shape, bool)
         for d, size in enumerate(near.solid.shape):
-            a, b, c = [x * self.F[d, i] for i, x in enumerate(self.lines)]
-            i = np.floor(((a[:, None, None] + b[None, :, None] - near.origin[d]) + c[None, None, :]) / near.step + 1e-6).astype(np.int32)
+            a, b, c = [x * ways[d, i] for i, x in enumerate(self.lines)]
+            i = np.floor(((a[:, None, None] + b[None, :, None] - start[d]) + c[None, None, :]) / near.step + 1e-6).astype(np.int32)
             self._in &= (i >= 0) & (i < size)
             self._at = self._at * size + i
         self._at[~self._in] = 0
@@ -742,11 +748,43 @@ def _is_round(m, joint: np.ndarray) -> bool:
     return bool(reach.min() > 0 and reach.max() < 1.12 * reach.min())
 
 
-def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, way=None, like=None) -> tuple[Joint | None, str]:
-    """Where and which way the item comes off the hull; (None, why) if it can't.
-    axes: the ship's own directions in the grid; turn: the model file's directions to the
-    grid's (item["axes"] is in the file's); way: try this direction only; like: and a cut
-    this far along it, with a pin no thicker than that, as (mm, mm)."""
+@dataclass
+class _Site:
+    """An item with what is around it, looked at closely enough to find its cut."""
+    item: dict
+    mine: list                  # its parts that come off
+    joint: np.ndarray | None    # what they turn on
+    box: tuple
+    q: int                      # how many of the print's cells one of near's is wide
+    near: _Near
+    body: np.ndarray            # the item's cells, those of anything solid, and the item's visible ones
+    solid: np.ndarray
+    shell: np.ndarray
+
+
+class _Mirror:
+    """What is at one spot on the left of the ship against the same on the right."""
+
+    def __init__(self, across: np.ndarray, middle: float):
+        self.n, self.c = across, middle
+
+    def way(self, v):
+        return None if v is None else v - 2 * (v @ self.n) * self.n
+
+    def spot(self, x: np.ndarray) -> np.ndarray:
+        return self.way(x) + 2 * self.c * self.n
+
+    def offset(self, axis: np.ndarray, offset: float) -> float:
+        """Where the mirrored plane is along the mirrored axis."""
+        return offset - 2 * self.c * float(axis @ self.n)
+
+    def pin(self, p: Pin | None) -> Pin | None:
+        return p and replace(p, at=self.spot(p.at), axis=self.way(p.axis), ridges=tuple(self.way(d) for d in p.ridges),
+                             lean=self.way(p.lean))
+
+
+def _site(g, parts, item: dict) -> tuple[_Site | None, str]:
+    """An item's surroundings; (None, why) if there is nothing to cut off."""
     from scipy import ndimage
     mine, joint = _what_comes_off(item)
     lo = np.min([m.bounds[0] for _, m in mine], axis=0)
@@ -770,7 +808,57 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     shell = body & ndimage.binary_dilation(near.outside | gap, structure=ndimage.generate_binary_structure(3, 1))
     if shell.sum() < 12:
         return None, "it sits inside the hull"
+    return _Site(item, mine, joint, box, q, near, body, solid, shell), ""
 
+
+def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, way=None, like=None) -> tuple[Joint | None, str]:
+    """Where and which way the item comes off the hull; (None, why) if it can't.
+    axes: the ship's own directions in the grid; turn: the model file's directions to the
+    grid's (item["axes"] is in the file's); way: try this direction only; like: and a cut
+    this far along it, with a pin no thicker than that, as (mm, mm)."""
+    site, why = _site(g, parts, item)
+    if site is None:
+        return None, why
+    best, why = _search([site], None, axes, turn, opts, way, like)
+    if best is None:
+        return None, why
+    best[2] = _level_cut(site, best[1], best[2], g.pitch)
+    return _joint_at(g, parts, site, best, opts), ""
+
+
+def find_pair(g, parts, pair: list[dict], axes: np.ndarray, turn: np.ndarray, opts) -> tuple[list[Joint] | None, str]:
+    """One cut for the two of a pair, in the same place left and right, with the same pins:
+    every spot is tried on both, and has to do for both."""
+    sites = []
+    for item in pair:
+        site, why = _site(g, parts, item)
+        if site is None:
+            return None, why
+        sites.append(site)
+    ends = [(float(h.min()), float(h.max())) for h in (np.concatenate([np.asarray(m.vertices) for _, m in s.mine]) @ axes[:, 1] for s in sites)]
+    flip = _Mirror(axes[:, 1], (ends[0][0] + ends[0][1] + ends[1][0] + ends[1][1]) / 4)
+    sites[1].q = sites[0].q
+    if sites[1].near.step != sites[0].near.step:
+        return None, "the two sides are not the same size"
+    best, why = _search(sites, flip, axes, turn, opts)
+    if best is None:
+        return None, why
+    cost, axis, offset, pin, turns, down, second = best
+    level = [_level_cut(sites[0], axis, offset, g.pitch),
+             offset + _level_cut(sites[1], flip.way(axis), flip.offset(axis, offset), g.pitch) - flip.offset(axis, offset)]
+    if abs(level[0] - level[1]) < 0.3:
+        best[2] = sum(level) / 2
+    other = [cost, flip.way(axis), flip.offset(axis, best[2]), flip.pin(pin), turns, flip.way(down), flip.pin(second)]
+    both = [_joint_at(g, parts, site, b, opts) for site, b in zip(sites, (best, other))]
+    if (both[0].raised is None) != (both[1].raised is None) or abs(flip.way(both[0].down) @ both[1].down) < 0.97:
+        both[1].down = flip.way(both[0].down)
+    return both, ""
+
+
+def _search(sites: list[_Site], flip: _Mirror | None, axes, turn, opts, way=None, like=None) -> tuple[list | None, str]:
+    """The best cut for an item, or for a pair as it lies on the first one's side: [cost, axis,
+    offset, pin, whether that sits on the joint, the side to print on, second pin]."""
+    item, joint = sites[0].item, sites[0].joint
     cands = [(s * joint[:3, 2] / np.linalg.norm(joint[:3, 2]), 0.0) for s in (1, -1)] if joint is not None else []
     general = []
     for A in (turn @ item["axes"], axes):
@@ -784,7 +872,7 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     pegs = tuple(r for r in PEG_RADII if r >= pin_wall(opts)) if item["kind"] == "gun" else ()
     for tries in (cands, general) if way is None else ([(way, 0.0)],):
         for axis, bonus in tries:
-            found, any_seat = _best_cut(near, body, solid, shell, axis, joint, bonus,
+            found, any_seat = _best_cut(sites, flip, axis, joint, bonus,
                                         _ridge(axis, up, axes), up if abs(axis @ up) > STANDS else None, wall, pegs,
                                         item["kind"] == "engine", like)
             seats |= any_seat
@@ -794,36 +882,50 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
             break
     if best is None:
         return None, "too thin at its base for a pin" if seats else "it is built into the hull"
-    cost, axis, offset, pin, turns, down, second = best
-    if cost > FAIR_COST and item["kind"] in PAIRED:
+    if best[0] > FAIR_COST and item["kind"] in PAIRED:
         return None, "there is no clean place to cut it off"
-    offset = _under_its_belly(near, mine, axis, offset, p)
+    return list(best), ""
+
+
+def _level_cut(site: _Site, axis, offset: float, pitch: float) -> float:
+    return _under_its_belly(site.near, site.mine, axis, offset, pitch)
+
+
+def _joint_at(g, parts, site: _Site, best, opts) -> Joint:
+    """The item taken off at a cut that _search found."""
+    cost, axis, offset, pin, turns, down, second = best
+    item, mine, box = site.item, site.mine, site.box
     for p_ in (pin, second):
         if p_:
             p_.at = p_.at + axis * (offset - axis @ p_.at)
-    fine = max(1, int(math.ceil((float(np.prod(b - a)) / 16e6) ** (1 / 3))))
-    if fine != q:
-        near = _look_around(g, mine, parts, box, fine)
-    mask, gap, left, raised = [_as_fine(v, fine, g.v[box]) for v in _take_off(near, axis, offset, pin, wall, item["kind"] == "engine")]
+    fine = max(1, int(math.ceil((float(np.prod([s.stop - s.start for s in box])) / 16e6) ** (1 / 3))))
+    near = _look_around(g, mine, parts, box, fine) if fine != site.q else site.near
+    mask, gap, left, raised = [_as_fine(v, fine, g.v[box])
+                               for v in _take_off(near, axis, offset, pin, pin_wall(opts), item["kind"] == "engine")]
     if raised.any() and axis @ down < -0.7:             # its cut face isn't its flat side then
         down = _best_side(mask | raised, np.eye(3), flat=False)
     return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second=second,
-                 raised=raised if raised.any() else None), ""
+                 raised=raised if raised.any() else None)
 
 
-def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = (),
+def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: float, ridge, stands, wall: float, pegs: tuple = (),
               two: bool = False, like=None):
-    """The best flat cut across an axis: (cost, axis, offset, pin, whether the pin sits on the
+    """The best flat cut across an axis, for an item or for both of a pair (flip: from one to
+    the other), which then counts as well as it does on its worse side: (cost, axis, offset, pin, whether the pin sits on the
     joint, the side to print on, a second pin), or None; and whether there was any seat for a pin at all.
     ridge, stands: which way the roof of the hole in the hull points, and what's up in the
     print if the hole stands there (None: it lies). wall: see pin_wall; pegs: see _seat_pin; two: look
     for a second pin; like: see find_joint."""
     from scipy import ndimage
-    step = near.step
-    view = _View(near, axis, body)
-    t, s, e = view.look(body), view.look(solid), view.look(shell)
-    c = _rate_cuts(t, s, e, step)
-    cost = 0.7 * c["lost"] + c["through"] + 0.5 * c["touch"] + 0.3 * c["close"] + 0.8 * c["stuck"] - 0.25 * c["flat"] - bonus
+    step = sites[0].near.step
+    view = _View(sites[0].near, axis, sites[0].body)
+    views = [view] + [_View(site.near, axis, None, view, flip) for site in sites[1:]]
+    sides = [(v.look(site.body), v.look(site.solid)) for v, site in zip(views, sites)]
+    rates = [_rate_cuts(t, s, v.look(site.shell), step) for (t, s), v, site in zip(sides, views, sites)]
+    cost = np.max([0.7 * c["lost"] + c["through"] + 0.5 * c["touch"] + 0.3 * c["close"] + 0.8 * c["stuck"] - 0.25 * c["flat"]
+                   for c in rates], axis=0) - bonus
+    c = {k: np.max([x[k] for x in rates], axis=0) for k in ("lost", "touch", "stuck")}
+    t, s = (np.logical_and.reduce(v) for v in zip(*sides))      # what is there on both
     spot = None
     if joint is not None:
         spot = tuple(int(round((x - line[0]) / step)) for x, line in zip(joint[:3, 3] @ view.F[:, :2], view.lines))
@@ -863,18 +965,19 @@ def _best_cut(near: _Near, body, solid, shell, axis, joint, bonus: float, ridge,
             if some and least > 1.2 and rank > first + 0.1:
                 break
             if k not in rooms:
-                # in the item itself, not in a bit of it that hangs on nothing but the hull
-                lab, n = ndimage.label(t[:, :, k:], structure=corners)
-                if n > 1:
-                    whole = lab == 1 + int(np.argmax(np.bincount(lab.ravel())[1:]))
-                    room = np.where(whole[:, :, 0] & (whole.sum() >= 0.8 * (lab > 0).sum()), room, 0.0)
-                # and on the hull, not on an end of the item that nothing else holds
-                rest = s.copy()
-                rest[:, :, k:] &= ~t[:, :, k:]
-                lab, n = ndimage.label(rest)
-                if n > 1:
-                    hull = 1 + int(np.argmax(np.bincount(lab[rest & ~t], minlength=n + 1)[1:]))
-                    room = np.where(lab[:, :, k - 1] == hull, room, 0.0)
+                for mine, all_ in sides:
+                    # in the item itself, not in a bit of it that hangs on nothing but the hull
+                    lab, n = ndimage.label(mine[:, :, k:], structure=corners)
+                    if n > 1:
+                        whole = lab == 1 + int(np.argmax(np.bincount(lab.ravel())[1:]))
+                        room = np.where(whole[:, :, 0] & (whole.sum() >= 0.8 * (lab > 0).sum()), room, 0.0)
+                    # and on the hull, not on an end of the item that nothing else holds
+                    rest = all_.copy()
+                    rest[:, :, k:] &= ~mine[:, :, k:]
+                    lab, n = ndimage.label(rest)
+                    if n > 1:
+                        hull = 1 + int(np.argmax(np.bincount(lab[rest & ~mine], minlength=n + 1)[1:]))
+                        room = np.where(lab[:, :, k - 1] == hull, room, 0.0)
                 rooms[k] = room
             offset = float(view.lines[2][k] - step / 2)
             down = _best_side(t[:, :, k:], view.F)
@@ -1924,12 +2027,12 @@ def _twin(item: dict, items: list[dict], axes: np.ndarray) -> dict | None:
 
 
 def _alike(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: np.ndarray, opts) -> None:
-    """Cut two engines or guns that come off the same way at the same distance from the middle,
+    """Cut two guns that aren't each other's mirror image, and that come off the same way at the same distance from the middle,
     with the same pins, or one would be thicker than the other. As they were when that can't be,
     or when it would cut a gun in a worse place."""
     both = [found[i["id"]][0] for i in pair]
     r = min(j.pin.r for j in both)
-    for model in sorted(both, key=lambda j: j.cost)[:2 if pair[0]["kind"] == "engine" else 1]:
+    for model in sorted(both, key=lambda j: j.cost)[:1]:
         now = [find_joint(g, parts, i, axes, turn, opts, way=j.axis, like=(model.offset, r))[0] for i, j in zip(pair, both)]
         if None in now or abs(now[0].offset - now[1].offset) > 2 * g.pitch + 1e-3:
             continue
@@ -1967,7 +2070,7 @@ def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: n
         return v - 2 * (v @ axes[:, 1]) * axes[:, 1]
     a, b = [found[i["id"]][0] for i in pair]
     if mirrored(a.axis) @ b.axis > 0.97:
-        if pair[0]["kind"] in ("engine", "gun") and (abs(a.offset - b.offset) > g.pitch or a.pin.r != b.pin.r or bool(a.second) != bool(b.second)):
+        if pair[0]["kind"] == "gun" and (abs(a.offset - b.offset) > g.pitch or a.pin.r != b.pin.r or bool(a.second) != bool(b.second)):
             _alike(g, parts, pair, found, axes, turn, opts)
         return True
     one, other = [find_joint(g, parts, i, axes, turn, opts, way=mirrored(j.axis))[0] for i, j in ((pair[0], b), (pair[1], a))]
@@ -1980,14 +2083,26 @@ def _same_way(g, parts, pair: list[dict], found: dict, axes: np.ndarray, turn: n
 
 def _find_joints(g, parts, items: list[dict], axes: np.ndarray, turn: np.ndarray, opts) -> dict:
     """item id -> (its joint, "") or (None, why there is none), alike on both sides of the ship."""
-    found = {i["id"]: find_joint(g, parts, i, axes, turn, opts) for i in items}
+    found = {}
+    for item in items:          # left and right together first
+        twin = _twin(item, items, axes) if item["kind"] in ("engine", "gun") else None
+        if item["id"] in found or twin is None or twin["id"] in found:
+            continue
+        both, why = find_pair(g, parts, [item, twin], axes, turn, opts)
+        if both or item["kind"] == "engine":
+            found[item["id"]], found[twin["id"]] = [(j, why) for j in both or (None, None)]
+    made = set(found)
+    for item in items:
+        if item["id"] not in found:
+            found[item["id"]] = find_joint(g, parts, item, axes, turn, opts)
     for item in items:
         j = found[item["id"]][0]
         if j and item["kind"] == "engine" and opts.fit_printer and not _fits_plate(j, g.pitch, opts):
             found[item["id"]] = None, "it is bigger than the plate"
     for item in items:
         twin = _twin(item, items, axes)
-        if twin is None or items.index(twin) < items.index(item) or not (found[item["id"]][0] and found[twin["id"]][0]):
+        if twin is None or item["id"] in made or items.index(twin) < items.index(item) \
+                or not (found[item["id"]][0] and found[twin["id"]][0]):
             continue
         if not _same_way(g, parts, [item, twin], found, axes, turn, opts) and item["kind"] in PAIRED:
             for i in (item, twin):

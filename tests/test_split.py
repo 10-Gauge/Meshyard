@@ -435,11 +435,30 @@ def test_a_panel_on_an_engine_stays_on_it(tmp_path):
         assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.1
 
 
-def test_both_engines_are_cut_off_alike(tmp_path):
-    _, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", uneven=True), engines=True, pieces="one")
+@pytest.mark.parametrize("uneven,pitch", [(False, 0.5), (False, 0.37), (True, 0.5), (True, 0.37)])
+def test_both_engines_are_cut_off_in_the_same_place(tmp_path, uneven, pitch):
+    """Mirrored to the last digit, also when there is more hull around one of them."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", uneven=uneven, panel=0.2), engines=True, pieces="one", voxel_mm=pitch)
     a, b = plan.joints
-    assert abs(a.offset - b.offset) <= 2 * g.pitch and a.pin.r == b.pin.r and len(a.pins) == len(b.pins)
     assert {j.item["label"] for j in plan.joints} == {"Engine main left", "Engine main right"}
+    over = np.array([1, -1, 1])
+    middle = sum(m.bounds[:, 1].sum() for n, m in parts if n.startswith("pod_")) / 4
+    assert np.allclose(a.axis * over, b.axis) and np.allclose(a.down * over, b.down) and len(a.pins) == len(b.pins)
+    assert abs((a.offset - 2 * middle * a.axis[1]) - b.offset) < 1e-6
+    for p, q in zip(a.pins, b.pins):
+        assert np.allclose(p.at * over + [0, 2 * middle, 0], q.at) and (p.r, p.up, p.down, p.cones) == (q.r, q.up, q.down, q.cones)
+
+
+def test_an_engine_stays_on_when_the_other_cannot_come_off(tmp_path):
+    """A spot has to do for both sides, so one that is built in keeps its twin on the hull."""
+    path = make_pod_ship(tmp_path / "s.glb")
+    s = trimesh.load(path)
+    block = trimesh.creation.box([3.6, 2.6, 6.5])
+    block.apply_translation([3.7, 0, -5])
+    s.add_geometry(_colored(block, (200, 30, 30), "red"), node_name="cowl", parent_node_name="body")
+    s.export(str(path))
+    _, _, plan = _planned(path, engines=True, pieces="one")
+    assert not plan.joints and len(plan.kept) == 2
 
 
 def test_a_gun_comes_off_the_engine_it_sits_on(tmp_path):
