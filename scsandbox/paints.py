@@ -58,7 +58,7 @@ LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that on
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
 LIVERY_VERSION = 48   # bump to repaint cached painted models
 DEFAULT = "default"
-VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
+VEHICLES = models.VEHICLES
 # an exported color counts as the ship's default paint when every channel is this close
 MATCH = 0.02
 # what the export gives the paintable parts of a ship whose record names no palette

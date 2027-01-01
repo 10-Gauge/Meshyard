@@ -35,12 +35,13 @@ VARIANTS = {
 # The -g tags: the repeated item repair mixed up a ship's nameless interior parts, and the
 # meshes they had can't be told from the file afterwards.
 # preview-h: big ships were shown with their distance mesh, whose torn hull broke up the paint.
+# preview-i: with the small parts that only the full model has (smallparts.py).
 FILE_TAG = {"print": "print-g",     # exported with material names
             "full": "full-g",
-            "preview": "preview-h",  # LOD 1, eighth-size textures, no lights
+            "preview": "preview-i",  # LOD 1, eighth-size textures, no lights
             "details": "details-b"}  # -b: with the average colors of the textures
 OLD_TAGS = {"print": ("print-m", "print-e", "print-f"), "full": ("full", "full-e", "full-f"),
-            "preview": ("preview-d", "preview-e", "preview-f", "preview-g"), "details": ("details-a",)}
+            "preview": ("preview-d", "preview-e", "preview-f", "preview-g", "preview-h"), "details": ("details-a",)}
 # Past this the viewer model is exported again without its interior, which is over half of
 # a big ship's file (the Polaris: 475 MB with it, 181 MB without).
 PREVIEW_MAX_BYTES = 250 * 2**20
@@ -52,6 +53,7 @@ _failed: dict[str, float] = {}      # model file -> when its export last failed
 # Print models past this (capital ships) take their panel details from the viewer model: a
 # textured export at full detail would run to gigabytes, for lines far too fine to print.
 DETAILS_MAX_BYTES = 400 * 2**20
+VEHICLES = ("spaceships", "groundvehicles")   # the catalog's categories
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -142,6 +144,9 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     # triangles that break up the paint. "Full detail" has the interior.
                     log("large ship: leaving the interior out of the viewer model (Full detail has it)")
                     export_entity(settings, "export_entity_preview_light", install, asset, out, "1", tag, log)
+                if variant == "preview" and out.exists() and asset.get("category") in VEHICLES:
+                    from . import smallparts
+                    smallparts.fill(out, install, settings, asset, tag, log)
                 if out.exists() and "fps_weapons" in (asset.get("subcategory") or ""):
                     complete_weapon(out, install, settings, asset, log)
                 if out.exists():
