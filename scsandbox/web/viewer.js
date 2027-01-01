@@ -531,6 +531,7 @@ function blank(m) {
   return !m.userData.diffuse_tex && /%STENCIL_MAP|%USE_RTT_UV_FOR_DIFFUSE/.test(gen);
 }
 
+const GLOW = 4;   // matched to the 600i's intake strips in the game
 const RAW_METAL =/(^|[_/ ])(steel|chrome|aluminium|aluminum|copper|brass|titanium|bare_metal|raw_steel|metal_raw)/i;
 function tune(m) {
   if (!m.isMeshStandardMaterial || m.userData.tuned) return;
@@ -563,6 +564,9 @@ function tune(m) {
   } else if (/^metal/i.test(surface) && !painted) {
     m.metalness = 0.35;
   }
+  // glowing strips come through no brighter than paint (the teal in the 600i's intakes looked
+  // dark blue), so turn them up; black emissive stays black
+  if (!isGlass(m)) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
   m.needsUpdate = true;
 }
 
