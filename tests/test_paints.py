@@ -616,6 +616,8 @@ def test_a_dark_paint_shows_the_color_of_its_shine():
 
 def test_only_a_colorful_gradient_makes_a_sheen(tmp_path):
     """The Sabre Firebird and Guardian Wikelo War came out green, pink and purple."""
+    import base64
+
     from PIL import Image
     for name, colors in (("dull", [(33, 16, 33), (82, 81, 82), (90, 97, 115)]), ("bright", [(8, 69, 58), (132, 53, 49), (140, 89, 90)])):
         img = Image.new("RGB", (3, 1))
@@ -628,8 +630,12 @@ def test_only_a_colorful_gradient_makes_a_sheen(tmp_path):
         sm["texture_slots"].append({"role": "iridescence", "slot": "TexSlot10", "export_path": f"{name}.png"})
         doc = {"materials": [{"name": "Ship_mtl_Panel", "extras": {"source_name": "Panel"}, "pbrMetallicRoughness": {}}]}
         paints.repaint(doc, b"", pal, pal, ("Ship", {"Panel": sm}, None), tmp_path)
-        return "KHR_materials_iridescence" in doc["materials"][0].get("extensions", {})
-    assert sheen("bright") and not sheen("dull")
+        return doc["materials"][0]["extras"].get("sheen")
+    assert sheen("dull") is None and sheen("missing") is None
+    got = sheen("bright")       # the colors go along as they are, for the viewer
+    rgb = base64.b64decode(got["rgb"])
+    assert got["strength"] == 1.3 and got["reach"] == [1.0, 1.0]
+    assert tuple(rgb[:3]) == (8, 69, 58) and tuple(rgb[-3:]) == (140, 89, 90)
 
 
 def _layered(color, **ex):
@@ -1157,3 +1163,14 @@ def test_a_black_under_a_shine_of_its_own_color_is_that_color():
     out = paints._finish_color([0.002, 0.008, 0.008], [0.021, 0.053, 0.053])      # Alliance Aid Green
     assert out[1] > 0.055 and out[1] == out[2] > 2 * out[0]
     assert paints._finish_color([0.008] * 3, [0.053] * 3) == [0.008] * 3          # plain gloss
+
+
+def test_a_stencils_own_shine_shows_under_a_sheen_only():
+    """The Prowler Harmony's teal: its decal color alone is near black."""
+    sm = {"public_params": {"StencilTintOverride": 2, "IridescenceStrength": 1.4, "StencilSpecularColor": "0.03,0.16,0.28",
+                            "StencilSpecularColor2": "0.04,0.04,0.04"}}
+    pal = {**_pal([39, 23, 23], [10, 26, 34], [35, 36, 44]), "decal": [[0.001, 0.014, 0.017]] * 3}
+    assert paints._stencil_colors(sm, pal) == pal["decal"]                       # no sheen
+    sm["texture_slots"] = [{"role": "iridescence", "slot": "TexSlot10", "export_path": "teal.png"}]
+    teal, plain, _ = paints._stencil_colors(sm, pal)
+    assert teal[2] > 0.29 and plain == pal["decal"][1]                          # plain gloss adds nothing

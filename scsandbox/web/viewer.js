@@ -574,7 +574,33 @@ function tune(m) {
   // glowing strips come through no brighter than paint (the teal in the 600i's intakes looked
   // dark blue), so turn them up; black emissive stays black
   if (!isGlass(m) && LAMP.test(m.name.replace(/^.*_mtl_/i, ""))) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
+  if (ud.sheen) sheen(m, ud.sheen);
   m.needsUpdate = true;
+}
+
+// Paint that changes color with the angle it's seen at (the Prowler Torchbearer's red, the
+// Railen's teal): the livery brings a small picture of those colors (_sheen_colors in
+// paints.py), middle gray leaving the paint as it is. three.js's own iridescence only knows
+// one rainbow, and turned the red Torchbearer teal and purple.
+function sheen(m, { size, rgb, strength, reach }) {
+  const raw = atob(rgb), px = new Uint8Array(size * size * 4).fill(255);
+  for (let i = 0; i < size * size; i++) for (let k = 0; k < 3; k++) px[4 * i + k] = raw.charCodeAt(3 * i + k);
+  const map = new THREE.DataTexture(px, size, size);
+  map.magFilter = map.minFilter = THREE.LinearFilter;
+  map.needsUpdate = true;
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { sheenColors: { value: map }, sheenStrength: { value: strength },
+      sheenReach: { value: new THREE.Vector2(reach[0], reach[1]) } });
+    shader.fragmentShader = `uniform sampler2D sheenColors;\nuniform float sheenStrength;\nuniform vec2 sheenReach;\n${shader.fragmentShader}`
+      .replace("#include <lights_physical_fragment>", `
+        float headOn = saturate(dot(normal, normalize(vViewPosition)));
+        vec3 turned = 2.0 * texture2D(sheenColors, clamp(headOn * sheenReach, 0.03, 0.97)).rgb;
+        vec3 glow = pow(0.5 * turned, vec3(2.2));
+        diffuseColor.rgb *= max(vec3(0.0), mix(vec3(1.0), turned, sheenStrength));
+        diffuseColor.rgb += 0.06 * sheenStrength * (glow - min(glow.r, min(glow.g, glow.b)));
+        #include <lights_physical_fragment>`);
+  };
+  m.customProgramCacheKey = () => "sheen";
 }
 
 // Windows that would look like the hull around them (the Alpha Wolf's are black on black,

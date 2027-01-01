@@ -56,7 +56,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 50   # bump to repaint cached painted models
+LIVERY_VERSION = 51   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = models.VEHICLES
 # an exported color counts as the ship's default paint when every channel is this close
@@ -900,6 +900,17 @@ def _stencil_specs(sm: dict):
     return [c1, c2 or c1], max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0)))
 
 
+def _stencil_shine(sm: dict) -> list[list[float]] | None:
+    """The shine a tint-override stencil adds in its red, green and blue areas under an
+    iridescent sheen; None without one. The teal and purple of the Harmony paints and the
+    blue of the 600i's Best in Show are near black without it. Plain gloss adds nothing."""
+    if _param(sm, "IridescenceStrength", 0.0) <= 0 or not _texture(sm, "iridescence", "TexSlot10"):
+        return None
+    shine = [_rgb_param(sm, f"StencilSpecularColor{k}") or [0.0] * 3 for k in ("", 2, 3)]
+    shine = [c if max(c) > PLAIN_GLOSS else [0.0] * 3 for c in shine]
+    return shine if any(max(c) > 0 for c in shine) else None
+
+
 def _stencil_colors(sm: dict, pal: dict, borrowed: bool = False) -> list[list[float]]:
     """The colors a tint-override stencil paints in its red, green and blue areas.
     StencilTintOverride 1 takes the palette's three paints, 2 its three decal colors: the
@@ -913,11 +924,14 @@ def _stencil_colors(sm: dict, pal: dict, borrowed: bool = False) -> list[list[fl
     A paint's own stencil keeps its white. A paint shows its shine, as on the panels: a
     metallic one's tint is black (the Tiburon's grey white silver)."""
     decal = pal.get("decal") or []
+    shine = _stencil_shine(sm) or [[0.0] * 3] * 3
+    lit = lambda cs: [[min(1.0, v + s) for v, s in zip(c, x)] if max(x) > max(c) else list(c)  # noqa: E731
+                      for c, x in zip(cs, shine)]
     is_set = [min(c) < 1.0 for c in decal]
     if _param(sm, "StencilTintOverride", 1) >= 2 and (all(is_set) if borrowed else any(is_set)) and decal:
-        return [list(c) for c in decal]
+        return lit(decal)
     spec = pal.get("spec") or {}
-    return [_finish_color(pal[ch], spec[ch]) if ch in spec else list(pal[ch]) for ch in CHANNELS]
+    return lit([_finish_color(pal[ch], spec[ch]) if ch in spec else list(pal[ch]) for ch in CHANNELS])
 
 
 def _stencil_paints(sm: dict | None) -> list[list[float]] | None:
@@ -992,7 +1006,7 @@ def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], o
 
 
 def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]], opacity: float,
-                    tiling: float = 1.0) -> bytes | None:
+                    tiling: float = 1.0, layered: bool = False) -> bytes | None:
     """Base color image for a tint-override stencil.
 
     A camo "generator" stencil (blue marks the camo, green its pattern inside the blue:
@@ -1003,13 +1017,14 @@ def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]]
     own colors, and brought up like one when it is lighter than the panel's paint (the
     Meteor PYAM Exec's); a darker one keeps its place under the hull's color (the
     Nightbreak greys). Other stencils lay each channel's areas in its color, blue first
-    and red on top. A channel flat all over marks nothing."""
+    and red on top, and so does any that is `layered` for sure (each area has a shine of its
+    own). A channel flat all over marks nothing."""
     import numpy as np
     try:
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
         return None
-    generator = _generator_stencil(a)
+    generator = not layered and _generator_stencil(a)
     used = [c for c in range(len(colors)) if np.ptp(a[..., c]) >= 0.02]
     if not generator and _shares_surface(a[..., used]):
         lighter = max(max(colors[c][:3]) for c in used) > max(base[:3])
@@ -1128,9 +1143,8 @@ BAKED_TINT = 0.015
 
 
 def _dull_sheen(png: Path) -> bool:
-    """Whether a sheen's gradient image is close to gray. The viewer draws any sheen as a
-    full rainbow, right for the Railen's red and teal, but the Wikelo War's gradient only
-    turns its cream a shade cooler."""
+    """Whether a sheen's gradient image is close to gray: the Wikelo War's only turns its
+    cream a shade cooler."""
     import numpy as np
     from PIL import Image
     try:
@@ -1138,6 +1152,17 @@ def _dull_sheen(png: Path) -> bool:
     except (OSError, ValueError):
         return False
     return float((a.max(axis=2) - a.min(axis=2)).mean()) < SHEEN_COLOR
+
+
+def _sheen_colors(png: Path) -> dict:
+    """A sheen's gradient image, small enough to ride along in the material: which color the
+    paint takes at which angle (bottom right is seen head on, top left at a slant; middle
+    gray leaves the paint as it is). The viewer draws it (sheen in viewer.js)."""
+    import base64
+
+    from PIL import Image
+    img = Image.open(png).convert("RGB").resize((16, 16), Image.BOX)
+    return {"size": 16, "rgb": base64.b64encode(img.tobytes()).decode()}
 
 
 def _own_map(sm: dict | None) -> str | None:
@@ -2001,7 +2026,10 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
                 elif _param(sm, "StencilTintOverride", 0) > 0:
                     png, mr = stencil_palette(root / st, pbr.get("baseColorFactor") or [1, 1, 1, 1],
                                               _stencil_colors(sm, new, borrowed),
-                                              max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling), None
+                                              max(0.0, min(1.0, _param(sm, "StencilOpacity", 1.0))), tiling,
+                                              layered=bool(_stencil_shine(sm))), None
+                    if max(map(max, _stencil_shine(sm) or [[0.0]])) > METAL_SPEC:
+                        pbr["metallicFactor"] = 1.0      # a shine this strong is metal (the 600i)
                     pbr["baseColorFactor"] = [1.0, 1.0, 1.0, (pbr.get("baseColorFactor") or [1, 1, 1, 1])[3]]
                 else:
                     png, mr = stencil_tone(root / st, 1, tiling), None
@@ -2023,17 +2051,16 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
         # carry the strength alone and show no sheen in the game
         gradient = _texture(sm, "iridescence", "TexSlot10")
         irid = _param(sm, "IridescenceStrength", 0.0) if gradient else 0.0
-        if irid > 0 and root is not None and _dull_sheen(root / gradient):
+        if irid > 0 and (root is None or not (root / gradient).is_file() or _dull_sheen(root / gradient)):
             irid = 0.0
         exts = m.setdefault("extensions", {})
         if irid > 0:
-            exts["KHR_materials_iridescence"] = {"iridescenceFactor": min(1.0, irid), "iridescenceIor": 1.3,
-                                                 "iridescenceThicknessMinimum": 150.0,
-                                                 "iridescenceThicknessMaximum": 450.0}
-            _use_extension(doc, "KHR_materials_iridescence")
+            ex["sheen"] = {**_sheen_colors(root / gradient), "strength": irid, "reach": [
+                _param(sm, "IridescenceThicknessU", 1.0), _param(sm, "IridescenceThicknessV", 1.0)]}
             touched = True
-        elif "KHR_materials_iridescence" in exts:
-            del exts["KHR_materials_iridescence"]
+        else:
+            ex.pop("sheen", None)
+        exts.pop("KHR_materials_iridescence", None)
         if not exts:
             m.pop("extensions", None)
         changed += touched
