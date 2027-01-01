@@ -26,6 +26,10 @@ MAX_ROUNDS = 7
 NORMAL_ROUNDS = 6
 # At least this many neighbors are looked at around a spot.
 DISC_K = 64
+# A line goes on across a gap between two bits of it when the source has its color at this share
+# of the spots in between.
+GAP_STEPS = 0.2, 0.35, 0.5, 0.65, 0.8
+GAP_SHARE = 0.6
 # Each paint line is smoothed like a string over at least this length (mm), or the
 # smallest paint detail when that is bigger.
 LINE_MM = 0.5
@@ -46,6 +50,9 @@ MIN_ISLAND_MM2 = 0.25
 # or lost, and one up to 0.2 mm wide takes the color beside it, whatever the nozzle.
 MIN_LINE_MM = 0.15
 MIN_LINE_SHARE = 0.2
+# A line at least this many times as long as a printed line is wide stands out more, and may be
+# this much thinner.
+LONG_LINE, LONG_THIN = 20.0, 0.8
 LINE_LENGTHS = 4.0
 PRINT_WIDTHS = 1.25
 PRINT_LEAST_MM = 0.25
@@ -245,9 +252,10 @@ def _drop_islands(adj, area, labels, min_area: float, P=None, N=None, middle=Non
 
 
 def _next_on_stripes(V, F, N, edges, fe, length, lab, color_at, probed):
-    """Where the paint lines go on unseen: spots of another color inside edges that have
-    the same color at both ends, next to the lines found so far. A stripe thinner than the
-    triangles slips between their corners. `probed` lists the edges already looked at.
+    """Where the paint lines go on unseen: spots inside edges that have neither the color
+    at the one end nor at the other, next to the lines found so far. A stripe thinner than the
+    triangles slips between their corners, also where it runs between two other colors.
+    `probed` lists the edges already looked at.
     Returns (edges to split, how far along each, the edges looked at)."""
     a, b = edges[:, 0], edges[:, 1]
     cross = lab[a] != lab[b]
@@ -256,7 +264,7 @@ def _next_on_stripes(V, F, N, edges, fe, length, lab, color_at, probed):
     near = np.zeros(len(edges), bool)
     near[fe[on_line[F].any(axis=1)].ravel()] = True
     key = (a << 32) | b
-    rows = np.nonzero(near & ~cross & (length > MIN_LINE_MM))[0]
+    rows = np.nonzero(near & (length > MIN_LINE_MM))[0]
     rows = rows[~np.isin(key[rows], probed)]
     probed = np.concatenate([probed, key[rows]])
     if not len(rows):
@@ -266,8 +274,9 @@ def _next_on_stripes(V, F, N, edges, fe, length, lab, color_at, probed):
     step = np.arange(len(who)) - np.repeat(np.cumsum(parts - 1) - (parts - 1), parts - 1) + 1
     at = step / parts[who]
     i, j = a[rows[who]], b[rows[who]]
-    other = color_at(V[i] * (1 - at[:, None]) + V[j] * at[:, None],
-                     _unit(N[i] * (1 - at[:, None]) + N[j] * at[:, None])) != lab[i]
+    there = color_at(V[i] * (1 - at[:, None]) + V[j] * at[:, None],
+                     _unit(N[i] * (1 - at[:, None]) + N[j] * at[:, None]))
+    other = (there != lab[i]) & (there != lab[j])
     hit, first = np.unique(who[other], return_index=True)
     return rows[hit], at[other][first], probed
 
@@ -295,6 +304,26 @@ def _extent(V, thin, piece, count):
     some = np.isfinite(lo[:, 0])
     out[some] = np.linalg.norm(hi[some] - lo[some], axis=1)
     return out
+
+
+def _goes_on(V, N, lab, patch, color_at, far: float):
+    """Pairs of vertices where a line goes on from one patch of it to the next. A line thinner
+    than the triangles comes out as a row of beads, with no edge between them that stays on it.
+    V, N, lab, patch: the vertices on thin parts, far: how long a gap may be (mm)."""
+    from scipy.spatial import cKDTree
+    k = min(DISC_K, len(V))
+    if k < 2:
+        return np.zeros((0, 2), np.int64)
+    d, j = cKDTree(np.c_[V, 1e3 * lab]).query(np.c_[V, 1e3 * lab], k=k, distance_upper_bound=far, workers=-1)
+    j = np.minimum(j, len(V) - 1)
+    ok = np.isfinite(d) & (patch[j] != patch[:, None]) & (np.einsum("ij,ikj->ik", N, N[j]) > 0.5)
+    i = np.nonzero(ok.any(axis=1))[0]
+    j = j[i, ok[i].argmax(axis=1)]
+    there = np.zeros(len(i))
+    for t in GAP_STEPS:
+        there += color_at(V[i] * (1 - t) + V[j] * t, _unit(N[i] * (1 - t) + N[j] * t)) == lab[i]
+    on = there >= GAP_SHARE * len(GAP_STEPS)
+    return np.stack([i[on], j[on]], axis=1)
 
 
 def _measure_across(P, N, lab, limit, color_at, ways: int = 8, step: float = 0.1):
@@ -901,9 +930,12 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     B, NB = V[a] + t[:, None] * (V[b] - V[a]), _unit(N[a] + N[b])
     thin = _too_narrow(V, N, lab, B, NB, np.stack([lab[a], lab[b]], axis=1), reach)
     e = edges[thin[edges[:, 0]] & thin[edges[:, 1]] & (lab[edges[:, 0]] == lab[edges[:, 1]])]
-    count, patch = connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)),
-                                        directed=False)
     idx = np.nonzero(thin)[0]
+
+    def patches(e):
+        return connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
+    beads = patches(e)[1]
+    count, patch = patches(np.vstack([e, idx[_goes_on(V[idx], N[idx], lab[idx], beads[idx], color_at, line_mm)]]))
     joined = np.arange(count)
     if middle is not None:
         count, joined = _with_mirror_images(V[idx], N[idx], lab[idx], patch[idx], count, middle)
@@ -945,7 +977,7 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     stripe = (width <= 2 * reach) & (wider <= thinner * UNEVEN) & \
         (length >= LINE_LENGTHS * width) & (full >= LINE_LENGTHS * line_mm)
     part &= ~stripe & (length >= line_mm) & (width >= HALF * line_mm)
-    keep = (stripe & (width >= least)) | part
+    keep = (stripe & (width >= least * np.where(length >= LONG_LINE * line_mm, LONG_THIN, 1))) | part
     stripe |= part
     stripe[cut] = True
     ok = keep[piece[mid]] & np.isfinite(wide) & (~part[piece[mid]] | (wide >= HALF * line_mm))

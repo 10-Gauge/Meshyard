@@ -1813,6 +1813,43 @@ def test_a_patch_of_paint_keeps_its_corners():
     assert min(painted) > 0.75 and max(painted) < 1.35
 
 
+def _line_between(width, slope, ends=None):
+    """A thin line between two other colors on a square sheet, for a 0.4 mm nozzle: how wide it
+    is printed over each mm of its way. ends(x): how wide it is there instead."""
+    at, i = np.linspace(-12, 12, 54), np.arange(54 * 54).reshape(54, 54)
+    a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
+    sheet = trimesh.Trimesh(np.stack([np.repeat(at, 54), np.tile(at, 54), np.zeros(54 * 54)], 1),
+                            np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
+    long = np.hypot(1, slope)
+
+    def color_at(p, n):
+        off = p[:, 1] - 0.1 - slope * p[:, 0]
+        wide = width if ends is None else ends(p[:, 0])
+        return np.where(np.abs(off) < wide / 2 * long, 1, np.where(off > 0, 2, 0))
+    m, lab = paintcut.cut_paint_lines(sheet, color_at, 3, detail_mm=0.5, nozzle_mm=0.4, log=lambda *_: None)
+    return np.histogram(m.triangles_center[lab == 1, 0], np.arange(-10, 11.0), weights=m.area_faces[lab == 1])[0] / long
+
+
+def test_a_hairline_between_two_colors_is_whole():
+    """The orange line between the Alpha Wolf's red nose and its black belly is thinner than the
+    triangles. It was only seen where a vertex fell on it, and came out as a row of dashes."""
+    for width in (0.16, 0.2):
+        for slope in (0.1, 0.35):
+            assert _line_between(width, slope).min() > 0.2, (width, slope)
+
+
+def test_a_long_line_may_be_thinner():
+    """The one above it is 27 mm long and only just short of the limit."""
+    assert _line_between(0.135, 0.1).min() > 0.1
+    assert _line_between(0, 0.1, lambda x: np.where(np.abs(x) < 3, 0.135, 0)).max() < 0.05
+
+
+def test_the_wide_end_of_a_hairline_stays():
+    """A line too thin to print may not be so at its end."""
+    widths = _line_between(0, 0.1, lambda x: np.where(x < 6, 0.12, 0.5))
+    assert widths[:14].max() < 0.05 and widths[17:].min() > 0.4
+
+
 def test_a_dot_of_paint_keeps_its_size():
     """Straightening the paint lines pulled small rings together: a dot 1.6 mm across vanished
     while one of 1.3 mm stayed, and one of 3 mm lost a third."""
