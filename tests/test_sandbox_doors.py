@@ -52,3 +52,9 @@ def test_half_of_a_door_listed():
     lift = [clip("item_9__door_close", label="Lift \u2014 Door Close"),
             clip("item_9__door_open", ("SCItemDoor", "Open"), ("SCItemDoor", "Close"), label="Lift \u2014 Door Open")]
     assert door_rows(lift, {"item_9__door_close"}) == [("Lift", "item_9__door_open", "item_9__door_close")]
+
+
+def test_names_fit_the_panel():
+    names = ["Objects/ships/red/drak_Cutlass_Red_Bh_Door_A.cga", "Door RN RoomConnector Breachable OpenReverse Cutlass Ramp", "Door"]
+    rows = door_rows([c for n, name in enumerate(names) for c in item_door(n, name)], set())
+    assert [r[0] for r in rows] == ["Cutlass Ramp", "Door", "drak Cutlass Red Bh Door A"]

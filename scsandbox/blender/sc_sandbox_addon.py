@@ -204,12 +204,38 @@ def _mark_changed():
     return None
 
 
+def _sidebar_tabs():
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            for region in area.regions if area.type == "VIEW_3D" else ():
+                if region.type == "UI":
+                    yield region
+
+
+def _keep_tab(tabs):
+    """StarBreaker brings up its own sidebar tab shortly after a file opens: go back to the
+    one that was there, which for a spawn is usually ours with the animations and doors."""
+    later = iter((0.8, None))  # twice: it tries again for about a second
+
+    def back():
+        for region, tab in zip(_sidebar_tabs(), tabs):
+            try:
+                if tab != "UNSUPPORTED" and region.active_panel_category != tab:
+                    region.active_panel_category = tab
+                    region.tag_redraw()
+            except (AttributeError, TypeError):
+                pass  # a closed sidebar has no tabs
+        return next(later)
+    bpy.app.timers.register(back, first_interval=0.8)
+
+
 def open_package_scene(blend):
     """Open the ship's scene.blend as an unnamed file and bring what was in the sandbox into
     it. Returns the ship's collections, or None with the sandbox as it was."""
     # a new name each time: Blender won't write a file it has read from
     kept = os.path.join(bpy.app.tempdir, f"meshyard_sandbox_{time.time_ns()}.blend")
     scenes = [s.name for s in bpy.data.scenes if s.library is None]
+    tabs = [region.active_panel_category for region in _sidebar_tabs()]
     shown = [w.scene.name for w in bpy.context.window_manager.windows]
     fakes = {kind: [b.name for b in blocks if b.use_fake_user and b.library is None]
              for kind, blocks in _data_lists() if kind != "scenes"}
@@ -231,6 +257,8 @@ def open_package_scene(blend):
             s.name = "Exported scene"
             if s.world is not None:
                 s.world.name = "Exported world"
+            for c in [c for c in s.collection.children if c not in colls and not c.all_objects]:
+                bpy.data.collections.remove(c)
         if not colls:
             raise RuntimeError(f"No StarBreaker collection found in {blend}")
         with bpy.data.libraries.load(kept, link=False) as (_, dst):
@@ -257,6 +285,7 @@ def open_package_scene(blend):
             if world is not None and not world.users:
                 bpy.data.worlds.remove(world)
         bpy.app.timers.register(_mark_changed, first_interval=0.1)
+        _keep_tab(tabs)
         return colls
     except Exception:
         traceback.print_exc()
@@ -684,6 +713,12 @@ def door_rows(animations, listed):
                       if isinstance(v, str) and v.strip()), "")
         if " \u2014 " in label:  # the item, then the clip
             label = label.split(" \u2014 ", 1)[0]
+            if "/" in label:  # an item without a name is called by its model file
+                label = re.sub(r"\.\w+$", "", label.rsplit("/", 1)[-1]).replace("_", " ")
+            words = [w for w in label.split() if not re.fullmatch("RN|(No)?RoomConnector|Breachable|OpenReverse", w)] or [label]
+            if words[0] == "Door" and len(words) > 2:
+                del words[0]
+            label = " ".join(words)
         else:
             stem = clip["name"].replace("\\", "/").rsplit("/", 1)[-1].split("__", 1)[-1]
             label = re.sub(r"(?i)_(open|close|deploy|retract)(\.caf)?$", "", stem).replace("_", " ").capitalize()
@@ -859,12 +894,6 @@ class SC_PT_panel(bpy.types.Panel):
             box.label(text=f"Animations: {root.get('starbreaker_package_name', root.name)}", icon="ARMATURE_DATA")
             if not clips and not doors:
                 box.label(text="No clips in this export")
-            for clip, label in clips:
-                row = box.row(align=True)
-                row.label(text=label)
-                for mode, text in (("snap_first", "Start"), ("snap_last", "End"), ("play", "Play")):
-                    op = row.operator("sc_sandbox.pose", text=text)
-                    op.root, op.clip, op.mode = root.name, clip, mode
             if doors:
                 box.prop(st, "show_doors", text=f"Doors ({len(doors)})", emboss=False,
                          icon="TRIA_DOWN" if st.show_doors else "TRIA_RIGHT")
@@ -875,6 +904,12 @@ class SC_PT_panel(bpy.types.Panel):
                 for text, clip, mode in (("Close", closes or opens, "snap_last" if closes else "snap_first"),
                                          ("Open", opens or closes, "snap_last" if opens else "snap_first"),
                                          ("Play", opens or closes, "play")):
+                    op = row.operator("sc_sandbox.pose", text=text)
+                    op.root, op.clip, op.mode = root.name, clip, mode
+            for clip, label in clips:
+                row = box.row(align=True)
+                row.label(text=label)
+                for mode, text in (("snap_first", "Start"), ("snap_last", "End"), ("play", "Play")):
                     op = row.operator("sc_sandbox.pose", text=text)
                     op.root, op.clip, op.mode = root.name, clip, mode
         col.separator()
