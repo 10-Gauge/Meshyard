@@ -50,9 +50,10 @@ MIN_ISLAND_MM2 = 0.25
 # or lost, and one up to 0.2 mm wide takes the color beside it, whatever the nozzle.
 MIN_LINE_MM = 0.15
 MIN_LINE_SHARE = 0.2
-# A line that falls apart into bits may be this much thinner when at least this share of it is
-# printed anyway: better all of it than dashes.
-IN_PART, PART_THIN = 0.2, 0.8
+# A line that falls apart into bits may be a little thinner (this share of the limit) when this
+# much of it is printed anyway: better all of it than dashes. It has to be even, its wider spots
+# no more than this many times as wide as the thinner ones.
+IN_PART, PART_THIN, EVEN = 0.2, 0.9, 1.5
 # A line up to this many times as wide as a printed one is still taken as a whole where some of
 # it is too narrow.
 HARDLY_WIDER = 1.4
@@ -939,7 +940,7 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
         return connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
     least = max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm)
     count, patch = patches(e)
-    finish = np.zeros(n, bool)
+    settled = np.zeros(n, bool)
     on = idx[_goes_on(V[idx], N[idx], lab[idx], patch[idx], color_at, line_mm)]
     if len(on):
         # what is left out with the whole line may be worth printing on its own (a light bar
@@ -950,12 +951,13 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
         wide = _measure_across(V[some], N[some], lab[some], 2 * reach, color_at)[0]
         alone = (_usual_widths(wide, patch[some], count, 3 * reach)[:, 1] >= least) & \
             (_extent(V, thin, patch, count) >= LINE_LENGTHS * line_mm)
-        usual = _usual_widths(wide, line[some], whole, 3 * reach)[:, 1]
+        thinner, usual, wider = _usual_widths(wide, line[some], whole, 3 * reach).T
         share = np.bincount(line[some], alone[patch[some]], whole) / np.maximum(np.bincount(line[some], minlength=whole), 1)
-        nearly = (usual < least) & (usual >= PART_THIN * least) & (share >= IN_PART)
-        finish = nearly[line] & thin
-        on = on[((usual >= least) | nearly)[line[on[:, 0]]]]
+        stays = (usual >= least) | \
+            ((usual >= PART_THIN * least) & (wider <= EVEN * thinner) & (share >= IN_PART))
+        on = on[stays[line[on[:, 0]]]]
         count, patch = patches(np.vstack([e, on]))
+        settled[on.ravel()] = True
     joined = np.arange(count)
     if middle is not None:
         count, joined = _with_mirror_images(V[idx], N[idx], lab[idx], patch[idx], count, middle)
@@ -997,9 +999,11 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     stripe = (width <= 2 * HARDLY_WIDER * reach) & (wider <= thinner * UNEVEN) & \
         (length >= LINE_LENGTHS * width) & (full >= LINE_LENGTHS * line_mm)
     part &= ~stripe & (length >= line_mm) & (width >= HALF * line_mm)
-    slim = np.zeros(count, bool)
-    slim[piece[idx[finish[idx]]]] = True
-    keep = (stripe & (width >= least * np.where(slim, PART_THIN, 1))) | part
+    # (those put together above stay: measured again they may come out a hair thinner)
+    sure = np.zeros(count, bool)
+    sure[piece[settled]] = True
+    sure[cut] = False
+    keep = (stripe & ((width >= least) | sure)) | part
     stripe |= part
     stripe[cut] = True
     ok = keep[piece[mid]] & np.isfinite(wide) & (~part[piece[mid]] | (wide >= HALF * line_mm))

@@ -1848,8 +1848,9 @@ def test_a_bar_stays_when_hairlines_go_on_from_it():
 def test_a_line_printed_in_part_is_finished():
     """One just short of the limit on half of its way is printed all along, one that is short of
     it everywhere isn't."""
-    assert _line_between(0, 0.1, lambda x: np.where(x < -1, 0.17, 0.135)).min() > 0.1
+    assert _line_between(0, 0.1, lambda x: np.where(x < -1, 0.17, 0.145)).min() > 0.1
     assert _line_between(0.13, 0.1).max() < 0.05
+    assert _line_between(0, 0.1, lambda x: np.where(x < -4, 0.17, 0.125))[10:].max() < 0.05
 
 
 def test_a_line_hardly_wider_than_printed_keeps_its_end():
