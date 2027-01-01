@@ -187,12 +187,20 @@ def _absolute_paths(folder):
 
 def _mark_changed():
     # Runs a moment later: a file opened from a timer counts as unchanged, and Blender would
-    # close it without asking.
+    # close it without asking. Opening it also left an undo step with the bare ship, and going
+    # back to that would lose the sandbox, so only steps from now on are kept.
+    settings = bpy.context.preferences
+    steps, dirty = settings.edit.undo_steps, settings.is_dirty
     try:
+        settings.edit.undo_steps = 1
         with bpy.context.temp_override(**_view3d_override()):
-            bpy.ops.ed.undo_push(message="Spawn")
-    except RuntimeError:
-        pass
+            for _ in range(3):  # a limit of 1 still keeps two older steps
+                bpy.ops.ed.undo_push(message="Spawn")
+    except RuntimeError as e:
+        print("Meshyard:", e)
+    finally:
+        settings.edit.undo_steps = steps
+        settings.is_dirty = dirty
     return None
 
 
@@ -248,7 +256,7 @@ def open_package_scene(blend):
             bpy.data.scenes.remove(s)
             if world is not None and not world.users:
                 bpy.data.worlds.remove(world)
-        bpy.app.timers.register(_mark_changed, first_interval=0.5)
+        bpy.app.timers.register(_mark_changed, first_interval=0.1)
         return colls
     except Exception:
         traceback.print_exc()
