@@ -661,3 +661,25 @@ def test_hollow_prints_keep_their_cavity(tmp_path):
         assert hollow["volume_cm3"] == pytest.approx((out.volume + cavity.volume) / 1000, abs=0.02)
         assert np.abs((out.extents - cavity.extents) / 2 - wall).max() < 0.3
         assert hollow["volume_cm3"] < 0.45 * solid["volume_cm3"]
+
+
+@pytest.mark.parametrize("kind, wide, kept", [("rack", 0.3, False), ("rack", 0.5, True), ("gun", 0.3, True)])
+def test_a_small_missile_gets_no_panel_details(tmp_path, kind, wide, kept):
+    """Two halves of a tube with a seam around it, at 1:100: lines as wide as the nozzle crumpled it."""
+    halves = []
+    for z in (-1.0, 1.0):
+        m = trimesh.creation.cylinder(wide / 2 * 100 / 10, 9.95, sections=48)
+        m.apply_translation([0, 0, 5 * z])
+        m.metadata.update(item=("port", "Item", kind, np.eye(3)), kind=panellines.PAINTED)
+        halves.append((f"half{z}", m))
+    opts = printprep.PrintOptions(voxel_mm=0.2, nozzle_mm=0.4)
+    g = printprep.voxelize(halves, opts, extra_mm=0.0, log=QUIET["log"])
+    mesh = g.to_mesh(True, halves, QUIET["log"])
+    drawn = []
+    real = relief.details
+    relief.details, keep = (lambda *a, **k: drawn.append(real(*a, **k)) or drawn[-1]), real
+    try:
+        printprep.finish(mesh, None, halves, None, g, opts, panellines.Model(20.0), **QUIET)
+    finally:
+        relief.details = keep
+    assert (drawn[0] is not None) == kept

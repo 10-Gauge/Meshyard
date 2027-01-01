@@ -164,12 +164,14 @@ class Surface:
         area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) / 6
         return np.bincount(self.f.ravel(), np.repeat(area, 3), len(self.v))
 
-    def shows(self, p: np.ndarray) -> np.ndarray:
-        """What the model is made of where these spots of the surface show it."""
+    def shows(self, p: np.ndarray, what: np.ndarray | None = None, without=panellines.PAINTED) -> np.ndarray:
+        """What the model is made of where these spots of the surface show it, or another thing
+        known of each of its triangles. without: where there is none."""
+        what = self.kind if what is None else what
         reach = 1.5 * self.far
         source = self.source or finemesh.SurfaceDistance.around(self.tri, p, reach, 0.6 * self.far)
         face = np.full(len(p), -1) if source is None else source.query(p, reach)[1]
-        return np.where(face >= 0, self.kind[face], panellines.PAINTED)
+        return np.where(face >= 0, what[face], without)
 
     def close(self, p: np.ndarray, within: float) -> np.ndarray:
         """Which points lie within that distance of the surface."""
@@ -597,12 +599,14 @@ def _own_size(marks: Marks, width: float) -> np.ndarray:
 
 def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None, width: float, depth: float,
             skin: float, far: float, source=None, flat: float = 0.0, lines: tuple[float, float] | None = None,
-            kind: np.ndarray | None = None, model: panellines.Model | None = None):
+            kind: np.ndarray | None = None, model: panellines.Model | None = None,
+            plain: np.ndarray | None = None):
     """The panel details for a printed surface (v, f) of the source triangles tri: at least
     `width` mm wide and `depth` mm deep, up to `flat` where the surface lies flat. With lines,
     that goes for machinery (kind: what each source triangle is made of, model: the whole model
     they are from). Everywhere else only the main lines are left (panellines), as deep as
     `lines` says (on the sides, flat), and shapes that are large enough to print as they are.
+    Where the surface shows the triangles marked in `plain`, there are none at all then.
     None if there is nothing."""
     on = Surface(v, f, skin, far, tri, source, kind, model)
     drawn = sheets.marks(on, SIGMA * width) if sheets is not None and len(sheets) else None
@@ -613,6 +617,12 @@ def details(v: np.ndarray, f: np.ndarray, tri: np.ndarray, sheets: Relief | None
     if lines is None:
         out = Details(Marks.join(found), width, depth, flat)
         return out if out.busy is not None else None
+    if plain is not None and plain.any():
+        drawn, gaps = (m and m.pick(~on.shows(m.place, plain, False)) for m in (drawn, gaps))
+        drawn, gaps = (m if m else None for m in (drawn, gaps))
+        found = [m for m in (drawn, gaps) if m is not None]
+        if not found:
+            return None
     own = _own_size(drawn, width) if drawn is not None else np.zeros(0, bool)
     large = drawn.pick(own) if own.any() else None
     if large is not None:

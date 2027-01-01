@@ -62,6 +62,12 @@ NOSE_RIGHT = trimesh.transformations.rotation_matrix(-math.pi / 2, [0, 0, 1])
 PRINT_FORMATS = ("3mf", "stl", "obj", "ply")
 # Gaps in the hull up to about twice this (at print scale) are sealed before filling.
 SEAL_MM = 0.8
+# Not on missile racks: there the gaps are what tells one missile from the next. On them only
+# what is narrower than a nozzle is sealed, about twice this.
+RACK_SEAL_MM = 0.2
+# Parts of a rack slimmer than this many nozzles get no panel details: a line as wide as the
+# nozzle goes around a third of a small missile, and cutting several in crumples it.
+SLIM = 8.0
 # Blur (in voxels) applied to the occupancy grid before meshing; removes staircase
 # artefacts while keeping anything at least ~3 voxels across.
 SMOOTH_SIGMA_VOXELS = 1.0
@@ -2104,6 +2110,18 @@ def _ball(r: int) -> np.ndarray:
     return (x * x + y * y + z * z) <= r * r + 0.5
 
 
+def _on_a_rack(m: trimesh.Trimesh) -> bool:
+    """Whether this part is a missile rack or hangs on one."""
+    return (m.metadata.get("item") or (None,) * 3)[2] == "rack"
+
+
+def _slim(m: trimesh.Trimesh, mm: float) -> bool:
+    """Whether a part is less than that wide across its length, whichever way it points."""
+    v = np.asarray(m.vertices)
+    v = v - v.mean(axis=0)
+    return bool(np.sort(np.ptp(v @ np.linalg.eigh(v.T @ v)[1], axis=0))[1] < mm)
+
+
 def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print, middle=None) -> Grid:
     """The cells a model fills. middle: a spot on the plane where its left and right side
     meet and the way across; the cells lie alike on both sides then, and so does all that
@@ -2123,19 +2141,28 @@ def voxelize(parts, opts: PrintOptions, extra_mm: float, log=print, middle=None)
         ax = int(np.argmax(np.abs(across)))
         if abs(across[ax]) > 0.9999:    # less than half a cell to the next border or center
             g.origin[ax] -= -2 * (spot[ax] - g.origin[ax]) / pitch % 1 * pitch / 2
-    tri = np.concatenate([np.asarray(m.triangles) for _, m in parts])
 
-    def mark(pts, _):
-        idx = g.index(pts)
-        g.v[idx[:, 0], idx[:, 1], idx[:, 2]] = True
-    for _ in finemesh.surface_samples(tri, pitch * 0.5, use=mark):
-        pass
-    surface = g.v
+    def cells(some):
+        v = np.zeros(g.shape, bool)
+
+        def mark(pts, _):
+            idx = g.index(pts)
+            v[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+        if some:
+            for _ in finemesh.surface_samples(np.concatenate([np.asarray(m.triangles) for m in some]), pitch * 0.5, use=mark):
+                pass
+        return v
+    racks = [m for _, m in parts if _on_a_rack(m)]
+    surface = cells([m for _, m in parts if not _on_a_rack(m)])
     # Game hulls are open shells full of seams, intakes and gaps, so "fill what is
     # enclosed" alone leaves a one-voxel skin. Close gaps up to ~2 * SEAL_MM first,
     # then treat a voxel as inside if it is enclosed, or has hull on all six sides.
     closed = parallel.erode(parallel.dilate(surface, seal), seal)
     closed |= surface
+    if racks:
+        surface |= cells(racks)
+        little = min(seal, max(1, int(round(RACK_SEAL_MM / pitch))))
+        closed |= surface | parallel.erode(parallel.dilate(surface, little), little)
     g.v = parallel.fill_holes(closed) | _enclosed_six_ways(closed)
     g.v = parallel.fill_holes(g.v)
     _drop_specks(g.v, 27)
@@ -3614,7 +3641,8 @@ def finish(mesh: trimesh.Trimesh, labels, parts, sheets, g: Grid, opts: PrintOpt
             kind = [m.metadata.get("kind", panellines.PAINTED) for _, m in parts]
             kind = np.array([panellines.GRILLE if k == panellines.BARE and m.metadata.get("grille") else k
                              for k, (_, m) in zip(kind, parts)])[part]
-            drawn = relief.details(*old, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat, lines, kind, model)
+            plain = np.array([_on_a_rack(m) and _slim(m, SLIM * width) for _, m in parts])[part]
+            drawn = relief.details(*old, tri, sheets, width, depth, g.skin, g.skin + 2.5 * g.pitch, source, flat, lines, kind, model, plain)
         thick, held = g.base.at(v)
         data = np.stack([thick, held.astype(float)], axis=1)
         if back is not None:
