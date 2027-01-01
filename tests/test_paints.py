@@ -1086,3 +1086,74 @@ def test_a_part_with_its_own_palette_gets_no_ship_emblem(tmp_path):
     doc["materials"] = [hull, board, unnamed]
     _, n = paints.draw_emblems(doc, bin_, tmp_path / "emblem.png", [[1.0] * 3] * 3, {}, "roc")
     assert n == 2 and "emblem" not in board["extras"]
+
+
+def _slots(*names, active=()):
+    return [(n, {"index": 46 + i, "submaterial_name": n,
+                 "activation_state": {"state": "active" if 46 + i in active else "inactive" if n == "--" else "active"}})
+            for i, n in enumerate(names)]
+
+
+def test_two_slots_of_one_name_are_told_apart():
+    """The Asgard has two unused slots called "--": the Skullcrusher's skull goes in the
+    first, which the hull has faces for, the SteelTek switches on the second."""
+    base = _slots("Hull", "--", "--")
+    doc = {"materials": [{"name": "ship_ext_mtl_Hull_046", "extras": {"source_name": "Hull"}},
+                         {"name": "ship_ext_mtl_--_047", "extras": {"source_name": "--"}}]}
+    stock = dict(paints._by_slot(base))
+    assert paints._sub_key(doc["materials"][1], stock) == "--#47"
+
+    def grafted(liv):
+        return paints._graftable(doc, paints._activated(stock, paints._match_livery(base, liv)), "ship_ext_mtl_", stock)
+    skull = _slots("Hull", "livery_decal", "--")
+    assert paints._match_livery(base, skull)["--#47"] is skull[1][1]
+    assert grafted(skull) == ["--"]
+    # a paint that leaves a panel's slot empty doesn't take the panel away
+    assert "Trim" not in paints._match_livery([*base, *_slots("Trim")], [*base, *_slots("--")])
+    assert grafted(_slots("Hull", "--", "--", active=(48,))) == []
+    assert grafted(_slots("Hull", "--", "--", active=(47,))) == ["--"]
+
+
+def _painted_part(px, tint, root=None, own=None):
+    doc, bin_ = _png_doc(px)
+    doc["materials"] = [{"name": "ship_ext_mtl_Panel_03", "extras": {"source_name": "Panel", "palette_tint": 1},
+                         "pbrMetallicRoughness": {"baseColorFactor": [*tint, 1.0], "baseColorTexture": {"index": 0}}}]
+    if own is not None:
+        from PIL import Image
+        Image.fromarray(own).save(root / "own.png")
+        (root / "ship_ext_TEX3.materials.json").write_text(json.dumps({"submaterials": [{
+            "index": 3, "authored_attributes": [{"name": "Name", "value": "Panel"}],
+            "layer_manifest": [{"texture_slots": [{"role": "base_color", "export_path": "own.png"}]}]}]}))
+    return doc, *paints._plain_pictures(doc, bin_, root, ("ship_ext",))
+
+
+def _mean(doc, bin_):
+    import numpy as np
+    from PIL import Image
+    t = doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+    v = doc["bufferViews"][doc["images"][doc["textures"][t]["source"]]["bufferView"]]
+    at = v.get("byteOffset", 0)
+    return np.asarray(Image.open(io.BytesIO(bin_[at:at + v["byteLength"]])).convert("RGB"), float).reshape(-1, 3).mean(axis=0)
+
+
+def test_stock_paint_comes_out_of_a_parts_picture(tmp_path):
+    import numpy as np
+    tan = [0.738, 0.73, 0.651]
+    full = lambda *c: np.full((16, 16, 3), c, np.uint8)  # noqa: E731
+    doc, bin_, n = _painted_part(full(188, 186, 166), tan)      # the Asgard's side doors
+    assert n == 1 and _mean(doc, bin_).min() > 252
+    assert _painted_part(full(255, 255, 255), tan)[2] == 0      # its hull: nothing in there
+    assert _painted_part(full(184, 184, 184), tan)[2] == 0      # a gray of its own
+    own = full(200, 190, 180)
+    doc, bin_, n = _painted_part((own * np.array(tan)).round(), tan, tmp_path, own)
+    assert n == 1 and abs(_mean(doc, bin_) - [200, 190, 180]).max() < 1
+    assert _painted_part(own, tan, tmp_path, own)[2] == 0       # its own map as it is
+    gray = full(220, 220, 220)      # paint and wear: only the color comes out
+    doc, bin_, n = _painted_part((gray * np.array(tan) * 0.85).round(), tan, tmp_path, gray)
+    assert n == 1 and np.ptp(_mean(doc, bin_)) < 3
+
+
+def test_a_black_under_a_shine_of_its_own_color_is_that_color():
+    out = paints._finish_color([0.002, 0.008, 0.008], [0.021, 0.053, 0.053])      # Alliance Aid Green
+    assert out[1] > 0.055 and out[1] == out[2] > 2 * out[0]
+    assert paints._finish_color([0.008] * 3, [0.053] * 3) == [0.008] * 3          # plain gloss
