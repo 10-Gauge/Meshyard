@@ -50,9 +50,12 @@ MIN_ISLAND_MM2 = 0.25
 # or lost, and one up to 0.2 mm wide takes the color beside it, whatever the nozzle.
 MIN_LINE_MM = 0.15
 MIN_LINE_SHARE = 0.2
-# A line at least this many times as long as a printed line is wide stands out more, and may be
-# this much thinner.
-LONG_LINE, LONG_THIN = 20.0, 0.8
+# A line that falls apart into bits may be this much thinner when at least this share of it is
+# printed anyway: better all of it than dashes.
+IN_PART, PART_THIN = 0.2, 0.8
+# A line up to this many times as wide as a printed one is still taken as a whole where some of
+# it is too narrow.
+HARDLY_WIDER = 1.4
 LINE_LENGTHS = 4.0
 PRINT_WIDTHS = 1.25
 PRINT_LEAST_MM = 0.25
@@ -934,8 +937,25 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
 
     def patches(e):
         return connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
-    beads = patches(e)[1]
-    count, patch = patches(np.vstack([e, idx[_goes_on(V[idx], N[idx], lab[idx], beads[idx], color_at, line_mm)]]))
+    least = max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm)
+    count, patch = patches(e)
+    finish = np.zeros(n, bool)
+    on = idx[_goes_on(V[idx], N[idx], lab[idx], patch[idx], color_at, line_mm)]
+    if len(on):
+        # what is left out with the whole line may be worth printing on its own (a light bar
+        # with hairlines at its ends), so bits are only put together when the line stays
+        whole, line = patches(np.vstack([e, on]))
+        some = idx[np.isin(line[idx], line[on[:, 0]])]
+        some = some[_spread(V[some], patch[some], LINE_EDGE_MM)]
+        wide = _measure_across(V[some], N[some], lab[some], 2 * reach, color_at)[0]
+        alone = (_usual_widths(wide, patch[some], count, 3 * reach)[:, 1] >= least) & \
+            (_extent(V, thin, patch, count) >= LINE_LENGTHS * line_mm)
+        usual = _usual_widths(wide, line[some], whole, 3 * reach)[:, 1]
+        share = np.bincount(line[some], alone[patch[some]], whole) / np.maximum(np.bincount(line[some], minlength=whole), 1)
+        nearly = (usual < least) & (usual >= PART_THIN * least) & (share >= IN_PART)
+        finish = nearly[line] & thin
+        on = on[((usual >= least) | nearly)[line[on[:, 0]]]]
+        count, patch = patches(np.vstack([e, on]))
     joined = np.arange(count)
     if middle is not None:
         count, joined = _with_mirror_images(V[idx], N[idx], lab[idx], patch[idx], count, middle)
@@ -950,8 +970,8 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     # like it may be long enough
     mid = idx[((length >= LINE_LENGTHS * line_mm / ALIKE[0]) | (part & (length >= line_mm)))[piece[idx]]]
     mid = mid[_spread(V[mid], piece[mid], LINE_EDGE_MM)]
-    wide, center = _measure_across(V[mid], N[mid], lab[mid], 2 * reach, color_at)
-    least = max(MIN_LINE_MM, MIN_LINE_SHARE * detail_mm)
+    wide, center = _measure_across(V[mid], N[mid], lab[mid], 2 * HARDLY_WIDER * reach, color_at)
+    wide[part[piece[mid]] & (wide > 2 * reach)] = np.inf
     some = ~part[piece[mid]]
     ends = _hairline_ends(V, N, edges, lab, thin, patch, joined[patch], mid[some], wide[some], least, line_mm, middle)
     tips = np.bincount(piece[mid], ends[mid], count)
@@ -974,10 +994,12 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
     # a stripe is about as wide all along; ragged slivers (one hull layer peeking out from
     # under another) aren't stripes
     thinner, width, wider = widths.T
-    stripe = (width <= 2 * reach) & (wider <= thinner * UNEVEN) & \
+    stripe = (width <= 2 * HARDLY_WIDER * reach) & (wider <= thinner * UNEVEN) & \
         (length >= LINE_LENGTHS * width) & (full >= LINE_LENGTHS * line_mm)
     part &= ~stripe & (length >= line_mm) & (width >= HALF * line_mm)
-    keep = (stripe & (width >= least * np.where(length >= LONG_LINE * line_mm, LONG_THIN, 1))) | part
+    slim = np.zeros(count, bool)
+    slim[piece[idx[finish[idx]]]] = True
+    keep = (stripe & (width >= least * np.where(slim, PART_THIN, 1))) | part
     stripe |= part
     stripe[cut] = True
     ok = keep[piece[mid]] & np.isfinite(wide) & (~part[piece[mid]] | (wide >= HALF * line_mm))

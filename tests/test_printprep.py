@@ -1838,16 +1838,25 @@ def test_a_hairline_between_two_colors_is_whole():
             assert _line_between(width, slope).min() > 0.2, (width, slope)
 
 
-def test_a_long_line_may_be_thinner():
-    """The one above it is 27 mm long and only just short of the limit."""
-    assert _line_between(0.135, 0.1).min() > 0.1
-    assert _line_between(0, 0.1, lambda x: np.where(np.abs(x) < 3, 0.135, 0)).max() < 0.05
+def test_a_bar_stays_when_hairlines_go_on_from_it():
+    """A light bar on the Redeemer's turret was left out along with the hairlines at its ends."""
+    widths = _line_between(0, 0.1, lambda x: np.where(np.abs(x) < 2, 0.3, 0.1))
+    assert widths[9:11].min() > 0.3
+    assert max(widths[:6].max(), widths[14:].max()) < 0.05
 
 
-def test_the_wide_end_of_a_hairline_stays():
-    """A line too thin to print may not be so at its end."""
-    widths = _line_between(0, 0.1, lambda x: np.where(x < 6, 0.12, 0.5))
-    assert widths[:14].max() < 0.05 and widths[17:].min() > 0.4
+def test_a_line_printed_in_part_is_finished():
+    """One just short of the limit on half of its way is printed all along, one that is short of
+    it everywhere isn't."""
+    assert _line_between(0, 0.1, lambda x: np.where(x < -1, 0.17, 0.135)).min() > 0.1
+    assert _line_between(0.13, 0.1).max() < 0.05
+
+
+def test_a_line_hardly_wider_than_printed_keeps_its_end():
+    """The stripe beside the 315p's engine deck is 0.6 mm wide and runs out to a hair. It stopped
+    7 mm early."""
+    widths = _line_between(0, 0.1, lambda x: np.where(x < 2, 0.58, np.clip(0.58 - 0.07 * (x - 2), 0.16, 1)))
+    assert widths[1:16].min() > 0.3
 
 
 def test_a_dot_of_paint_keeps_its_size():
