@@ -55,8 +55,9 @@ class Obj(dict):
         self.matrix_world = Mat(xyz)
 
 
-def run(tmp_path, monkeypatch, kind, objects, clips, listed, wing_ends=None):
-    """clips: {name: ({object: z at the first frame}, {object: z at the last frame})}"""
+def run(tmp_path, monkeypatch, kind, objects, clips, listed, wing_ends=None, left_out=()):
+    """clips: {name: ({object: z at the first frame}, {object: z at the last frame})}.
+    left_out: clips whose tagged uses the add-on doesn't offer."""
     (tmp_path / "wing_ends.json").write_text(json.dumps({"clips": wing_ends}) if wing_ends is not None else "not json")
     root = Obj("package", 0, 0, kind="EMPTY")
     root["starbreaker_package_root"] = True
@@ -76,7 +77,7 @@ def run(tmp_path, monkeypatch, kind, objects, clips, listed, wing_ends=None):
 
     names = []
     for a in listed:
-        names += [f"fragment:{i}:{a['name']}" for i in range(len(a["fragments"]))]
+        names += [f"fragment:{i}:{a['name']}" for i in range(len(a["fragments"])) if a["name"] not in left_out]
     ops = types.SimpleNamespace(_load_package_from_root=lambda r: None, available_package_animation_names=lambda p: names,
                                 apply_animation_mode_to_package_root=play, _restore_bind_pose=restore)
     (tmp_path / "scene.json").write_text(json.dumps({"root_entity": {"animations": listed + [
@@ -241,6 +242,48 @@ def test_gear_down_opens_doors_the_export_left_shut(tmp_path, monkeypatch):
     # doors the export already has open stay as they are: going up moves them just as far
     clips["landing_gear_deploy"][0][door] = -4.5
     assert run(tmp_path, monkeypatch, "landed", objects, clips, listed)["objects"] == {}
+
+
+def _bays(speed=(1, -1)):
+    """The Ares: legs of one solid mesh that their clip can't move, and a clip of the same
+    action for the doors on the hull, the front ones open in the export, the wing's shut."""
+    hull = Obj("body", 0, 5)
+    hinges = {n: Obj(f"landinggear_{n}_hinge", -5, 0.1, hull) for n in ("front", "wing")}
+    hatches = {n: Obj(f"landinggear_{n}_hatch", -5, 1, hinges[n]) for n in hinges}
+    legs = [Obj(f"bird_landing_gear_{n}_skin", -7, 1, hull) for n in hinges]
+    doors = "animations/ships/bird_landinggear_door_open.caf"
+    shut = {"landinggear_front_hinge": -4.9, "landinggear_front_hatch": -4}
+    opened = {"landinggear_wing_hinge": -5.2, "landinggear_wing_hatch": -6.5}
+    clips = {"landing_gear_extend": ({}, {}), doors: (shut, opened) if speed[0] > 0 else (opened, shut)}
+    use = lambda tag, s: {"fragment": "Landing_Gear", "frag_tags": [tag], "animations": [{"name": "x", "speed": s}]}  # noqa: E731
+    listed = [action("landing_gear_extend", "Deploy", "Retract"),
+              {"name": doors, "fragments": [use("Deploy", speed[0]), use("Retract", speed[1]), use("Compress", 1)]}]
+    return [hull, *hinges.values(), *hatches.values(), *legs], clips, listed, doors, shut, opened
+
+
+@pytest.mark.parametrize("speed", [(1, -1), (-1, 1), (None, -1)])
+def test_the_gear_actions_door_clip_counts_when_the_legs_cant_move(tmp_path, monkeypatch, speed):
+    objects, clips, listed, doors, shut, opened = _bays(speed=tuple(s or 1 for s in speed))
+    if speed[0] is None:
+        del listed[1]["fragments"][0]["animations"][0]["speed"]
+    heights = lambda r: {n: m["posed"][2][3] for n, m in r["objects"].items()}  # noqa: E731
+    up = run(tmp_path, monkeypatch, "gear", objects, clips, listed, left_out={doors})
+    assert heights(up) == pytest.approx(shut) and [c["name"] for c in up["clips"]] == [doors]
+    # gear down, the doors the export has shut open on their hinges, right where the clip has them
+    down = run(tmp_path, monkeypatch, "landed", objects, clips, listed, left_out={doors})
+    assert heights(down) == pytest.approx(opened)
+
+
+def test_a_door_clip_whose_uses_disagree_is_left_alone(tmp_path, monkeypatch):
+    objects, clips, listed, doors, *_ = _bays(speed=(1, 1))
+    assert run(tmp_path, monkeypatch, "gear", objects, clips, listed, left_out={doors})["objects"] == {}
+
+
+def test_a_hinge_that_carries_more_than_a_door_stays(tmp_path, monkeypatch):
+    objects, clips, listed, doors, _, opened = _bays()
+    hinge = next(o for o in objects if o.name == "landinggear_wing_hinge")
+    down = run(tmp_path, monkeypatch, "landed", [*objects, Obj("lamp", -5, 0.1, hinge)], clips, listed, left_out={doors})
+    assert set(down["objects"]) == {"landinggear_wing_hatch"}
 
 
 def test_a_clip_with_the_same_file_name_for_the_hull_is_played_too(tmp_path, monkeypatch):

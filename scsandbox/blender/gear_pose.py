@@ -97,6 +97,9 @@ def quarter_turn(m, pivot, axis, turn):
 # a door of a bay that weapons drop from: "Bomb_Bay_Doors_Attach_Left" (Starlifter)
 BAY_DOOR = re.compile(r"(?i)(bomb|missile|torpedo|weapon)s?_?bays?_(?:\w+_)?doors?(?![a-z])")
 
+# what a door of a landing gear bay swings on, as a part of its own
+GEAR_HINGE = re.compile(r"(?i)^(?=.*hinge)(?=.*(landing_?gear|(^|_)lg_|(^|_)l_?gear))(?!.*(hardpoint_|helper_|anchor))")
+
 # the ship's own mount for a leg, not a part of it
 GEAR_MOUNT = re.compile(r"(?i)hardpoint_|helper_|anchor|door|_btn_")
 
@@ -212,6 +215,17 @@ try:
             if not a.get("name") or "landinggear" not in kinds:
                 continue
             gear_clips.add(a["name"])
+            # The add-on offers one clip for each use. Where the legs and the hull doors over
+            # them have a clip each for "Deploy", the doors' is left out: it plays by its bare
+            # name, and forward whatever its use says.
+            uses = [(i, tags & {"deploy", "retract"}) for i, fr in enumerate(frags) if kinds[i] == "landinggear"
+                    for tags in [{t.lower() for t in fr.get("frag_tags") or []}]]
+            uses = [(i, *tags) for i, tags in uses if len(tags) == 1]
+            if uses and not any(f"fragment:{i}:{a['name']}" in names for i, _ in uses):
+                ends = {(tag == "deploy") != any((x.get("speed") or 1) < 0 for x in frags[i].get("animations") or [])
+                        for i, tag in uses}
+                if len(ends) == 1:      # its uses agree on which end has the gear down
+                    gear_end[a["name"]] = "snap_last" if ends.pop() else "snap_first"
             if a["name"] not in names:
                 names.append(a["name"])
             for i, fr in enumerate(frags):
@@ -550,14 +564,26 @@ try:
     def gear_doors():
         """{part: its door} for everything in the landing gear's doors. A door starts at
         the highest pivot that carries nothing else."""
-        out, other = {}, set()
+        out, other, hinges = {}, set(), {}
         for o in objs:
             chain, door = o, False
             while chain is not None and not door:
                 door, chain = bool(GEAR_DOOR.search(chain.name)), chain.parent
             if door:
                 out[o.name] = o
-            elif o.type == "MESH":
+            elif o.type == "MESH" and GEAR_HINGE.search(o.name):
+                hinges[o.name] = o
+        # a hinge that carries a door, and nothing else, is part of it (the Ares's)
+        carries = {name: set() for name in hinges}      # hinge -> {is it a door?} for what hangs on it
+        for o in objs:
+            up = o.parent if o.type == "MESH" and o.name not in hinges else None
+            while up is not None:
+                if up.name in carries:
+                    carries[up.name].add(o.name in out)
+                up = up.parent
+        out |= {name: o for name, o in hinges.items() if carries[name] == {True}}
+        for o in objs:
+            if o.name not in out and o.type == "MESH":
                 while o is not None:
                     other.add(o.name)
                     o = o.parent

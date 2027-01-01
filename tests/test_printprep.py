@@ -1813,6 +1813,53 @@ def test_a_patch_of_paint_keeps_its_corners():
     assert min(painted) > 0.75 and max(painted) < 1.35
 
 
+def _line_between(width, slope, ends=None):
+    """A thin line between two other colors on a square sheet, for a 0.4 mm nozzle: how wide it
+    is printed over each mm of its way. ends(x): how wide it is there instead."""
+    at, i = np.linspace(-12, 12, 54), np.arange(54 * 54).reshape(54, 54)
+    a, b, c, d = (v.ravel() for v in (i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]))
+    sheet = trimesh.Trimesh(np.stack([np.repeat(at, 54), np.tile(at, 54), np.zeros(54 * 54)], 1),
+                            np.vstack([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]), process=False)
+    long = np.hypot(1, slope)
+
+    def color_at(p, n):
+        off = p[:, 1] - 0.1 - slope * p[:, 0]
+        wide = width if ends is None else ends(p[:, 0])
+        return np.where(np.abs(off) < wide / 2 * long, 1, np.where(off > 0, 2, 0))
+    m, lab = paintcut.cut_paint_lines(sheet, color_at, 3, detail_mm=0.5, nozzle_mm=0.4, log=lambda *_: None)
+    return np.histogram(m.triangles_center[lab == 1, 0], np.arange(-10, 11.0), weights=m.area_faces[lab == 1])[0] / long
+
+
+def test_a_hairline_between_two_colors_is_whole():
+    """The orange line between the Alpha Wolf's red nose and its black belly is thinner than the
+    triangles. It was only seen where a vertex fell on it, and came out as a row of dashes."""
+    for width in (0.16, 0.2):
+        for slope in (0.1, 0.35):
+            assert _line_between(width, slope).min() > 0.2, (width, slope)
+
+
+def test_a_bar_stays_when_hairlines_go_on_from_it():
+    """A light bar on the Redeemer's turret was left out along with the hairlines at its ends."""
+    widths = _line_between(0, 0.1, lambda x: np.where(np.abs(x) < 2, 0.3, 0.1))
+    assert widths[9:11].min() > 0.3
+    assert max(widths[:6].max(), widths[14:].max()) < 0.05
+
+
+def test_a_line_printed_in_part_is_finished():
+    """One just short of the limit on half of its way is printed all along, one that is short of
+    it everywhere isn't."""
+    assert _line_between(0, 0.1, lambda x: np.where(x < -1, 0.17, 0.145)).min() > 0.1
+    assert _line_between(0.13, 0.1).max() < 0.05
+    assert _line_between(0, 0.1, lambda x: np.where(x < -4, 0.17, 0.125))[10:].max() < 0.05
+
+
+def test_a_line_hardly_wider_than_printed_keeps_its_end():
+    """The stripe beside the 315p's engine deck is 0.6 mm wide and runs out to a hair. It stopped
+    7 mm early."""
+    widths = _line_between(0, 0.1, lambda x: np.where(x < 2, 0.58, np.clip(0.58 - 0.07 * (x - 2), 0.16, 1)))
+    assert widths[1:16].min() > 0.3
+
+
 def test_a_dot_of_paint_keeps_its_size():
     """Straightening the paint lines pulled small rings together: a dot 1.6 mm across vanished
     while one of 1.3 mm stayed, and one of 3 mm lost a third."""
