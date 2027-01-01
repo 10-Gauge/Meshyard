@@ -532,6 +532,9 @@ function blank(m) {
 }
 
 const GLOW = 4;   // matched to the 600i's intake strips in the game
+// decals and plating can carry a faint glow too (the 890 Jump's black grilles went gray with
+// it turned up), so only what is named like a light gets it; the name starts after the ship's
+const LAMP = /glow|light|lamp|emis|screen|holo|button|display|(^|_)(led|ui|hud)s?(_|$)/i;
 const RAW_METAL =/(^|[_/ ])(steel|chrome|aluminium|aluminum|copper|brass|titanium|bare_metal|raw_steel|metal_raw)/i;
 function tune(m) {
   if (!m.isMeshStandardMaterial || m.userData.tuned) return;
@@ -566,7 +569,7 @@ function tune(m) {
   }
   // glowing strips come through no brighter than paint (the teal in the 600i's intakes looked
   // dark blue), so turn them up; black emissive stays black
-  if (!isGlass(m)) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
+  if (!isGlass(m) && LAMP.test(m.name.replace(/^.*_mtl_/i, ""))) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
   m.needsUpdate = true;
 }
 
