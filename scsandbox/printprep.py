@@ -1740,6 +1740,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
               "post_bottoms": [r4(model([px, py, post_bottom_z])) for px, py, _, _ in posts],
               "incline": opts.tilt_deg, "tilt": opts.roll_deg,
               "balance": None if spec.balance is None else round(spec.balance, 1),
+              "tippy": spec.tippy, "in_way": round(spec.in_way, 1),
               "peg_r": round(spec.peg_r * mm, 4), "post_r": round(spec.post_r * mm, 4),
               "depth": round(spec.peg_depth * mm, 4),
               "down": r4(to_model @ np.array([0, 0, -1.0]) / mm),
@@ -2676,6 +2677,8 @@ class StandSpec:
     posts: list = field(default_factory=list)   # more posts: (x, y, top_z, mouth_z) each
     balance: float | None = None  # mm the model's balance point sits inside the base edge
                                   # (negative: outside, it would tip over)
+    tippy: bool = False           # inside, but so close to the edge that a nudge tips it over
+    in_way: float = 0.0           # mm of hull hanging lower than a post's end, in its path
     middle: tuple | None = None   # what the base is centered on (None: the posts)
     feet: bool = False            # a figure's: it stands on the base itself, without a post
     pins: int = 0                 # and has this many pins up into its feet (the posts, then)
@@ -2707,11 +2710,23 @@ def _base_room(opts: PrintOptions) -> tuple[float, float]:
     return opts.bed_w_mm - 2 * split.BED_MARGIN - 1.0, opts.bed_d_mm - 2 * split.BED_MARGIN - 1.0 - tower
 
 
+def _ships_level(opts: PrintOptions, shape) -> list[np.ndarray]:
+    """How high the ship's own level lies over each column of the grid, in cells: a slope when
+    the ship is inclined or tilted, and nothing when it isn't. Past 60 degrees what is
+    underneath isn't the belly."""
+    a, b = math.radians(opts.tilt_deg), math.radians(opts.roll_deg)
+    up = np.array([-math.sin(a) * math.cos(b), -math.sin(b), math.cos(a) * math.cos(b)])   # as _orient_and_scale turns it
+    if not (a or b) or up[2] < 0.5:
+        return []
+    i, j = np.ogrid[:shape[0], :shape[1]]
+    return [-(up[0] * i + up[1] * j) / up[2]]
+
+
 def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, float]] | None = None,
                soles: float | None = None) -> StandSpec:
-    """Pick where the post meets the model: under the center of mass (moved by the
-    stand_forward_mm / stand_side_mm offsets), where the model is thick enough to take the
-    peg socket and the underside is broad, not the edge of a thin fin or antenna.
+    """Pick where the post meets the model: under the center of mass, where the model is thick
+    enough to take the peg socket and the underside is broad, not the edge of a thin fin or
+    antenna. stand_forward_mm and stand_side_mm move it from there, as far as they say.
     at: a spot picked already for each post, which stays there (within SPOT_PLAY_MM).
     A figure stands on the base with its feet instead (_plan_figure). soles: how low they are."""
     from scipy import ndimage
@@ -2734,25 +2749,29 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         raise ValueError("Nothing to put on a stand")
     # Evaluate a window of columns around the center of mass (cheap and stable).
     rad = int(math.ceil(max(g.shape[:2]) * 0.25))
-    # model axes after posing (NOSE_RIGHT): +x is the nose, -y the right side
-    cx = int(np.clip(com[0] + opts.stand_forward_mm / g.pitch, 0, g.shape[0] - 1))
-    cy = int(np.clip(com[1] - opts.stand_side_mm / g.pitch, 0, g.shape[1] - 1))
+    cx, cy = int(com[0]), int(com[1])
     # how far the underside rises within the post's footprint: small on a broad belly,
-    # large under a thin fin or keel (the post would only touch its edge)
+    # large under a thin fin or keel (the post would only touch its edge), and whether
+    # anything hangs lower inside the post's path (a fin beside a flat belly: the post drops
+    # straight down through it)
     rp = max(1, int(round(post_r / g.pitch)))
-    lowf = np.where(any_z, low, g.shape[2]).astype(np.int32)
-    rise = parallel.disk_filter(np.maximum, lowf, rp, g.shape[2]) - lowf
-    # and whether anything hangs lower inside the post's path (a fin beside a flat belly:
-    # the post drops straight down through it)
     rc = rp + max(1, int(round(1.0 / g.pitch)))
-    drop = lowf - parallel.disk_filter(np.minimum, lowf, rc, g.shape[2])
     need = int(math.ceil((peg_depth + 1.0) / g.pitch))
+
+    def uneven(level) -> tuple[np.ndarray, np.ndarray]:
+        none = float(g.shape[2] + np.ptp(level))
+        lowf = np.where(any_z, low - level, none).astype(np.float32)
+        return ((lowf - parallel.disk_filter(np.minimum, lowf, rc, none)) * g.pitch,
+                (parallel.disk_filter(np.maximum, lowf, rp, none) - lowf) * g.pitch)
+    # Measured from the ship's own level as well: inclined 10 degrees, one side of the post's
+    # footprint on a flat belly is over 1 mm lower, so no spot on the belly was good enough any
+    # more and the post went 70 mm off to some slope that the pose had turned level.
+    sides = [uneven(level) for level in ([np.zeros(any_z.shape)] + _ships_level(opts, any_z.shape))]
 
     def trouble(i: int, j: int) -> float:
         """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging
         lower than its end, there or anywhere else in its path."""
-        down, up = drop[i, j] * g.pitch, rise[i, j] * g.pitch
-        return min(down + up, 25.0) if up > post_r or down > 1.0 else 0.0
+        return min(min(down[i, j] + up[i, j], 25.0) if up[i, j] > post_r or down[i, j] > 1.0 else 0.0 for down, up in sides)
 
     def pick(cx: int, cy: int, rad: int) -> tuple[int, int]:
         best, best_score = None, -1e18
@@ -2798,6 +2817,25 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
             return pick(*(np.clip(((np.array(at) - g.origin[:2]) / g.pitch).astype(int), 0, np.array(g.shape[:2]) - 1).tolist()), rad)
         return best
 
+    def moved(i: int, j: int) -> tuple[int, int]:
+        """A picked column moved as the user asks. The post goes right there, also where the
+        app wouldn't put it: looking for a better place again took it back to where it was."""
+        if not (opts.stand_forward_mm or opts.stand_side_mm):
+            return i, j
+        # model axes after posing (NOSE_RIGHT): +x is the nose, -y the right side
+        want = np.array([i + opts.stand_forward_mm / g.pitch, j - opts.stand_side_mm / g.pitch])
+        for a, b in cols[np.argsort(((cols - want) ** 2).sum(axis=1), kind="stable")]:
+            col = g.v[a, b, low[a, b]:]
+            run[a, b] = gap = np.argmin(col) if not col.all() else len(col)
+            if gap * g.pitch >= LEAST_PEG_MM + 1.0:
+                break
+        else:
+            return i, j
+        off = math.hypot(a - want[0], b - want[1]) * g.pitch
+        if off > SPOT_PLAY_MM:
+            log(f"  no hull thick enough for the stand's pin where the peg was moved to: it goes {off:.0f} mm from there")
+        return int(a), int(b)
+
     def mouth(i: int, j: int) -> tuple[float, float]:
         # On a sloped underside (an incline or tilt) the socket's far edge is higher than
         # its near edge: measure the depth from the highest point of the mouth, and open
@@ -2816,12 +2854,12 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     if at is not None:
         cells = [nearest(spot) for spot in at]
     elif opts.stand_posts >= 2 and length > 8 * post_r:
-        # fore and aft of the balance point (as moved), each its own pick
+        # fore and aft of the balance point, each its own pick
         most = (room[0] if opts.stand_shape == "rect" else min(room)) / 2 - post_r - 12.0
         half = int(round(min(0.22 * length, max(most, 2 * post_r)) / g.pitch))
-        cells = [pick(int(np.clip(cx + k * half, 0, g.shape[0] - 1)), cy, max(2, rad // 2)) for k in (-1, 1)]
+        cells = [moved(*pick(int(np.clip(cx + k * half, 0, g.shape[0] - 1)), cy, max(2, rad // 2))) for k in (-1, 1)]
     else:
-        cells = [pick(cx, cy, rad)]
+        cells = [moved(*pick(cx, cy, rad))]
     fit = min(run[i, j] for i, j in cells) * g.pitch
     if fit < peg_depth + 1.0:
         peg_depth = max(LEAST_PEG_MM, fit - 1.0)
@@ -2850,11 +2888,67 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         spec.base_r = max(spec.base_r, spread / 2 + post_r + 10.0)
         if opts.stand_base_w_mm > 0:
             spec.base_r = max(opts.stand_base_w_mm / 2, spread / 2 + post_r + 2.0)
-    _balance(spec, g, com, log)
+    spec.in_way = max(min(float(down[i, j]) for down, _ in sides) for i, j in cells)
+    if spec.in_way <= 1.0:
+        spec.in_way = 0.0
+    _steady(spec, g, com, opts, room)
+    _balance(spec, g, com, log, opts.stand_height_mm)
     return spec
 
 
-def _balance(spec: StandSpec, g: Grid, com: np.ndarray, log=print) -> None:
+TIPPY = 0.15              # closer than this to the edge gets a warning
+STAND_STEADY = 0.25       # of the height of its balance point: how far that is inside the base's edge. It
+                          # takes a lean of 14 degrees to tip over then
+
+
+def _steady(spec: StandSpec, g: Grid, com: np.ndarray, opts: PrintOptions, room: tuple[float, float]) -> None:
+    """Make the base reach far enough under the balance point, on the side where it doesn't.
+    Sizes the user gave stay, and so does the room on the plate."""
+    cm = g.origin + (com + 0.5) * g.pitch
+    need = STAND_STEADY * _above_table(spec, cm[2], opts.stand_height_mm)
+    posts = np.array([p[:2] for p in all_posts(spec)])
+    x0, x1, y0, y1 = _base_box(spec)
+    if spec.shape != "rect":
+        middle = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+        off = float(np.hypot(*(cm[:2] - middle)))
+        if opts.stand_base_w_mm > 0 or off + need <= spec.base_r:
+            return
+        r = min((off + need + spec.base_r) / 2, min(room) / 2)      # around the old base and what it needs
+        if r > spec.base_r:
+            spec.middle = tuple((middle + (cm[:2] - middle) / off * (r - spec.base_r)).tolist())
+            spec.base_r = r
+        return
+
+    def reach(a: float, b: float, at: float, low: float, high: float, most: float) -> tuple[float, float]:
+        """The side from a to b, made longer: it always covers low to high, where the posts are."""
+        lo, hi = min(a, at - need), max(b, at + need)
+        over = hi - lo - max(most, b - a)
+        if over > 0:        # no room for all of it: what the other side can spare goes first
+            if at - lo > hi - at:
+                lo += over
+            else:
+                hi -= over
+            if lo > low:
+                lo, hi = low, hi - (lo - low)
+            elif hi < high:
+                lo, hi = lo + (high - hi), high
+        return lo, hi
+    edge = spec.post_r + 2.0
+    if opts.stand_base_w_mm <= 0:
+        x0, x1 = reach(x0, x1, cm[0], posts[:, 0].min() - edge, posts[:, 0].max() + edge, room[0])
+    if opts.stand_base_d_mm <= 0:       # the posts stay behind the bevel
+        y0, y1 = reach(y0, y1, cm[1], posts[:, 1].min() - edge - spec.text_band, posts[:, 1].max() + edge, room[1])
+    if (x0, x1, y0, y1) != _base_box(spec):
+        spec.base_w, spec.base_d = float(x1 - x0), float(y1 - y0)
+        spec.middle = (float(x0 + x1) / 2, float(y0 + y1 + spec.text_band) / 2)
+
+
+def _above_table(spec: StandSpec, z: float, height_mm: float) -> float:
+    """How high a point of the model is once it is on the stand."""
+    return float(z - spec.top_z + height_mm + spec.base_t)
+
+
+def _balance(spec: StandSpec, g: Grid, com: np.ndarray, log=print, height_mm: float | None = None) -> None:
     """Will it stand? The model's balance point against the base's edge."""
     cm = g.origin[:2] + (com[:2] + 0.5) * g.pitch
     x0, x1, y0, y1 = _base_box(spec)
@@ -2866,6 +2960,12 @@ def _balance(spec: StandSpec, g: Grid, com: np.ndarray, log=print) -> None:
     if spec.balance < 0:
         log(f"  the model's balance point is {-spec.balance:.0f} mm outside the base: it would tip over; "
             + ("make the base bigger" if spec.feet else "make the base bigger or move the peg"))
+    elif height_mm is not None:
+        up = _above_table(spec, g.origin[2] + (com[2] + 0.5) * g.pitch, height_mm)
+        spec.tippy = spec.balance < TIPPY * up
+        if spec.tippy:
+            log(f"  the model's balance point is only {spec.balance:.0f} mm inside the edge of the base: a nudge "
+                "tips it over; make the base bigger or move the peg")
 
 
 def _soles(g: Grid, parts) -> float:
