@@ -8,6 +8,7 @@ was a black groove. They are taken from the full model and put in their places.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,8 @@ import numpy as np
 from . import loadout, models, tools
 
 LIGHT = "export_entity_preview_light"     # the viewer's export without the interior
+# What an intact ship doesn't show (the 600i's 14 damage parts were the largest of what it lacks).
+UNSEEN = re.compile(r"(?i)(^|[_\s])dmg|damage|destroy|broken|debris|proxy|collision|\$physics|(?<!wind)(?<!wind_)shield|thruster_flame|helper")
 
 
 def _paths(doc: dict) -> dict[tuple, int]:
@@ -45,7 +48,7 @@ def missing(doc: dict, full: dict) -> list[tuple[int, int]]:
         j = there.get(path)
         # (a part with bones is shaped by them, its bare mesh would be in the wrong place)
         if j is not None and path[-1][0] and not _drawn(doc, doc["nodes"][i]) and _drawn(full, full["nodes"][j]) \
-                and "skin" not in full["nodes"][j]:
+                and "skin" not in full["nodes"][j] and not any(UNSEEN.search(name) for name, _ in path[1:]):
             out.append((i, j))
     return sorted(out)
 

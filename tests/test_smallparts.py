@@ -88,3 +88,14 @@ def test_only_ships_and_vehicles_are_exported_a_second_time(tmp_path, monkeypatc
     for record, category in (("Gun", "scitem"), ("Ship", "spaceships")):
         models.glb_for(inst, {}, {"record": record, "kind": "entity", "category": category, "subcategory": "", "id": 1}, "preview", lambda *_: None)
     assert runs == [("Gun", "1"), ("Ship", "1"), ("Ship", "0")]
+
+
+def test_damage_parts_and_helpers_stay_out():
+    """The 600i has damage parts on the full level of detail only."""
+    names = ["glow_underpanel_front_a_01", "windshield_trim", "dmg_turbine_cover_01", "Nose_3D_dmg", "Front_2D_dmg", "hull_proxy", "Shield_bubble"]
+    nodes = [{"name": "ship_damage_test", "children": list(range(1, len(names) + 1))}, *({"name": n} for n in names)]
+    nodes.append({"name": "screw"})
+    nodes[4]["children"] = [len(nodes) - 1]         # on a damage part
+    doc = {"scenes": [{"nodes": [0]}], "nodes": nodes}
+    full = {"scenes": [{"nodes": [0]}], "nodes": [{**n, "mesh": 0} for n in nodes], "meshes": [{"primitives": [{}]}]}
+    assert [nodes[i]["name"] for i, _ in smallparts.missing(doc, full)] == ["ship_damage_test", *names[:2]]
