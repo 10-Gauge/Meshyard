@@ -105,3 +105,24 @@ def test_how_thick_is_up_to_the_settings(least, much):
     assert bool(g.thickened) == bool(much)
     # where the surface went from is known, for the details that were found on it
     assert (g.old is None) == (not much) and g.grown < least / 2 + 0.01
+
+
+def rack(apart, kind="rack"):
+    """Three missiles side by side under a hull, each with four fins, on one rack."""
+    out = [box([30, 12, 4], (0, 0, 4))]
+    for y in (-apart, 0, apart):
+        body = trimesh.creation.cylinder(0.63, 16, sections=24, transform=trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+        body.apply_translation((0, y, 0))
+        out += [body, box([2, 2.3, 0.18], (-6, y, 0)), box([2, 0.18, 2.3], (-6, y, 0))]
+    out += [box([1.5, 2 * apart, 1.4], (0, 0, 1.3))]
+    for m in out[1:]:
+        m.metadata["item"] = ("port", "Rack", kind, np.eye(3))
+    return out
+
+
+def test_missiles_on_a_rack_stay_apart():
+    """Gaps in a hull are sealed, and the gaps between missiles were too."""
+    m, _ = printed(*rack(2.0))
+    assert len(through(m, 1, 4, 0)) == 6, "three bodies with two gaps"
+    m, _ = printed(*rack(2.0, kind="gun"))
+    assert len(through(m, 1, 4, 0)) == 2, "anything else is sealed as before"
