@@ -718,7 +718,8 @@ function tightGeometryBounds(geo) {
 function tightBox(root) {
   const boxes = [];
   root.traverse((o) => {
-    if (!o.isMesh || !o.geometry || !o.visible) return;
+    // (small parts sit on the hull, and a turned one's box can reach past it)
+    if (!o.isMesh || !o.geometry || !o.visible || o.userData.small_part) return;
     const t = tightGeometryBounds(o.geometry);
     boxes.push(t ? t.clone().applyMatrix4(o.matrixWorld) : new THREE.Box3().setFromObject(o));
   });
