@@ -1657,10 +1657,11 @@ def _shown_stand(parts, opts: PrintOptions) -> tuple[StandSpec, Grid]:
 def stand_spots(glb: Path, opts: PrintOptions) -> list[list[float]]:
     """Where the viewer shows the stand's posts on its model, in that model's coordinates."""
     parts = _cached_parts(Path(glb), opts.exclude_nodes, opts.mount_kinds)
-    _, move = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg, not opts.figure)
+    scale, move = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg, not opts.figure)
     if opts.scale > 0:
         lo, hi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(hi - lo)))
+    opts = _scale_on_plate(opts, scale)
     spec, _ = _shown_stand(apply_overrides(parts, opts, lambda *_: None), opts)
     tops = np.array([[x, y, z] for x, y, z, _ in all_posts(spec)])
     if not len(tops):
@@ -1693,12 +1694,13 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     probe = np.array([c, c + [0.01, 0, 0], c + [0, 0.01, 0], c + [0, 0, 0.01]])
     marker = trimesh.Trimesh(vertices=probe.copy(), faces=[[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], process=False)
     parts.append(("__peg_probe__", marker))
-    _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg,
-                              not opts.figure)
+    scale, _ = _orient_and_scale(parts, opts.size_mm, opts.tilt_deg, opts.scale, opts.roll_deg,
+                                 not opts.figure)
     moved = np.asarray(parts.pop()[1].vertices, float)
     if opts.scale > 0:
         plo, phi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(phi - plo)))
+    opts = _scale_on_plate(opts, scale)
     parts = apply_overrides(parts, opts, log)
     spec, g = _shown_stand(parts, opts)
     if opts.figure:
@@ -1828,6 +1830,14 @@ def _scale_text(scale: float) -> str:
     """scale is mm per game meter."""
     ratio = 1000 / scale
     return f"1:{ratio:.0f}" if ratio >= 1 else f"{1 / ratio:.2f}:1"
+
+
+def _scale_on_plate(opts: PrintOptions, scale: float) -> PrintOptions:
+    """With the scale wanted on the plate, it goes on the second line, after any text already
+    there. The viewer's stand and the export both get it here, so they read the same."""
+    if not (opts.stand_scale and opts.stand != "none" and opts.stand_shape == "rect"):
+        return opts
+    return replace(opts, stand_text2="   ".join(t for t in (opts.stand_text2.strip(), _scale_text(scale)) if t))
 
 
 # --- voxel routine ------------------------------------------------------------
@@ -3803,10 +3813,7 @@ def prepare(glb: Path, out: Path, opts: PrintOptions, log=print, along: progress
         lo, hi = _bounds(parts)
         opts = replace(opts, size_mm=float(np.max(hi - lo)))
         log(f"  1:{round(opts.scale, 1):g} makes the longest side {opts.size_mm:.0f} mm")
-    if opts.stand_scale and opts.stand != "none" and opts.stand_shape == "rect":
-        # the scale goes on the plate's second line, after any text already there
-        line2 = "   ".join(t for t in (opts.stand_text2.strip(), _scale_text(scale)) if t)
-        opts = replace(opts, stand_text2=line2)
+    opts = _scale_on_plate(opts, scale)
     parts = apply_overrides(parts, opts, log)
     if in_pieces:
         split.take_engines(parts, opts)

@@ -440,7 +440,7 @@ function updateMinMm() {
 }
 for (const id of ["p-nozzle", "p-minn", "p-stand", "p-standshape", "p-format", "p-colors"]) $(id).addEventListener("input", updateMinMm);
 // settings that move the peg: show where it goes now
-for (const id of ["p-stand", "p-standfwd", "p-standside", "p-size", "p-tilt", "p-roll", "p-standh", "p-standshape", "p-standtext", "p-standtext2",
+for (const id of ["p-stand", "p-standfwd", "p-standside", "p-size", "p-tilt", "p-roll", "p-standh", "p-standshape", "p-standtext", "p-standtext2", "p-standscale", "p-logo",
                   "p-posts", "p-basew", "p-based", "p-pieces", "p-items", "p-thin", "p-fit", "p-colbase", "p-collogo", "p-coltext", "p-coltext2", "p-colpost"])
   $(id).addEventListener("input", () => refreshPeg(600));
 $("p-standview").addEventListener("change", () => viewer.setStandView($("p-standview").checked));
