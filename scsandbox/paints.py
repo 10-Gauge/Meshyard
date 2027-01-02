@@ -1075,6 +1075,8 @@ def stencil_camo(mask_png: Path, base: list[float], colors: list[list[float]], o
     if _shares_surface(w):
         # a camo: each spot is one color, with sharp edges; the image alone is small and blurs into clouds up close
         w = _crisp_share(w, max(1, min(4, 2048 // max(w.shape[:2]))))
+    else:
+        w = _cut(w)
     w = w / np.maximum(w.sum(axis=2, keepdims=True), 1.0) * opacity
     col = w @ np.asarray([colors[c][:3] for c in used]) + (1 - w.sum(axis=2, keepdims=True)) * np.asarray(base[:3])
     return _pattern_png(col, tiling)
@@ -1106,6 +1108,8 @@ def stencil_palette(mask_png: Path, base: list[float], colors: list[list[float]]
         return stencil_camo(mask_png, base, camo_colors(colors) if lighter else colors, opacity, tiling)
     if generator:
         a = _crisp(a, 4)
+    else:
+        a = _cut(a)
     col = np.ones(a.shape[:2] + (3,)) * np.asarray(base[:3])
     if generator:
         blue, green = (a[..., 2] * opacity)[..., None], a[..., 1:2] * a[..., 2:3]
@@ -1143,6 +1147,22 @@ def _crisp(a, scale: int):
     return out
 
 
+def _cut(a):
+    """A stencil as the game's shader reads it: each channel is all there from half up and
+    not at all below. Many are drawn as soft slopes around that line (the Prowler Ocellus'
+    stripes), which as they are would wash a pattern out to a haze. Small ones are
+    enlarged first, so that the edges come out smooth."""
+    import numpy as np
+    from PIL import Image
+    h, w = a.shape[:2]
+    scale = max(1, min(4, 2048 // max(h, w)))
+    out = np.empty((h * scale, w * scale, a.shape[2]))
+    for c in range(a.shape[2]):
+        ch = Image.fromarray(a[..., c].astype(np.float32)).resize((w * scale, h * scale), Image.BICUBIC)
+        out[..., c] = np.clip((np.asarray(ch, float) - 0.46) / 0.04, 0, 1)
+    return out
+
+
 def _crisp_share(w, scale: int):
     """Channel weights enlarged `scale` times, each spot given to its strongest channel
     (a narrow blend is left along the edges)."""
@@ -1177,6 +1197,7 @@ def stencil_flecks(mask_png: Path, base: list[float], colors: list[list[float]],
         a = _stencil_pixels(mask_png)
     except (OSError, ValueError):
         return None, None
+    a = _cut(a)
     col = np.ones(a.shape[:2] + (3,)) * np.asarray(base[:3])
     metal = np.zeros(a.shape[:2])
     for c, rgb in enumerate(colors[:2]):
