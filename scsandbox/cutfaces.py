@@ -87,6 +87,7 @@ def rim(mesh: trimesh.Trimesh, paint: np.ndarray, n: np.ndarray, at: float) -> t
     new, points = np.concatenate(new), np.concatenate(points)
     if not _same_face(points, new, f[cut], a, b):
         return mesh, paint                          # one color is better than a hole
+    new, points = _edges_of_its_own(new, points, f[~cut])
 
     # each triangle takes the color at its own part of the edge, or at the nearest one
     long = np.linalg.norm(flat[b] - flat[a], axis=1)
@@ -169,6 +170,24 @@ def _spaced(p: np.ndarray) -> np.ndarray:
     which = np.repeat(np.arange(len(p)), steps)
     t = (np.arange(len(which)) - np.repeat(np.cumsum(steps) - steps, steps)) / steps[which]
     return p[which] + to[which] * t[:, None]
+
+
+def _edges_of_its_own(new: np.ndarray, points: np.ndarray, rest: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """New triangles and their points, without inner edges that two other faces of the mesh
+    (rest) already share, as beside a sliver at the face's edge. With four faces on one edge
+    the piece would touch itself there. Such an edge gets a corner in its middle."""
+    def keys(f):
+        a, b = f.ravel(), f[:, [1, 2, 0]].ravel()
+        return np.minimum(a, b) * size + np.maximum(a, b)
+    size = len(points)
+    mine, count = np.unique(keys(new), return_counts=True)
+    for key in np.intersect1d(mine[count == 2], keys(rest)):
+        a, b = key // size, key % size
+        both = ((new == a) | (new == b)).sum(axis=1) == 2
+        m = len(points)
+        points = np.vstack([points, (points[a] + points[b]) / 2])
+        new = np.vstack([new[~both], np.where(new[both] == a, m, new[both]), np.where(new[both] == b, m, new[both])])
+    return new, points
 
 
 def _same_face(points: np.ndarray, new: np.ndarray, old: np.ndarray, a: np.ndarray, b: np.ndarray) -> bool:

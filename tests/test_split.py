@@ -816,6 +816,20 @@ def test_a_cut_face_of_any_outline_gets_its_rim(seed):
     assert abs(new.area_faces[down].sum() - m.area_faces[foot].sum()) < 1e-3
 
 
+@pytest.mark.parametrize("out", [1e-7, 1e-5, 1e-3])
+def test_a_sliver_beside_a_cut_face_does_not_make_it_touch_itself(out):
+    """A painted triangle next to the foot, as thin as can be: its long edge is taken."""
+    v = np.array([[0, 0, 0], [4.5, 0, 0], [5, -out, 0], [5.5, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0], [5, 5, 0],
+                  [0, 0, 5], [10, 0, 5], [10, 10, 5], [0, 10, 5]])
+    foot = [[(i + 1) % 7, i, 7] for i in range(7)]
+    rest = [[1, 2, 3], [0, 1, 8], [1, 3, 8], [3, 9, 8], [3, 4, 9], [4, 5, 9], [5, 10, 9], [5, 6, 10], [6, 11, 10], [6, 0, 11],
+            [0, 8, 11], [8, 9, 10], [8, 10, 11]]
+    m = trimesh.Trimesh(v, rest + foot, process=False)
+    assert m.is_watertight
+    new, paint = cutfaces.rim(m, np.array([1] * len(rest) + [0] * 7), np.array([0, 0, 1.0]), 0.0)
+    assert new.is_watertight and abs(new.volume - m.volume) < 1e-6 and len(paint) == len(new.faces) and (paint == 1).sum() > len(rest)
+
+
 def test_the_rim_is_as_wide_as_the_walls():
     from manifold3d import CrossSection
     outline = CrossSection.square([30, 12], True) + CrossSection.circle(9, 40).translate([20, 0]) - CrossSection.circle(2, 24) \
