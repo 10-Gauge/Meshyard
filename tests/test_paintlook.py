@@ -115,3 +115,21 @@ def test_only_the_viewers_models_take_the_look():
     tags = paints.models.FILE_TAG
     viewer = [v for v in tags if any(t in f"SHIP.{tags[v]}.glb" for t in paints.LOOKS)]
     assert sorted(viewer) == ["full", "preview"]
+
+
+def test_a_black_paint_under_a_faint_pure_shine_shows_it_as_color():
+    black, orange = [0.0, 0.0, 0.0], [0.044, 0.0075, 0.004]       # the Prowler Luminary's trim
+    seen = paintlook.seen_shine(black, orange)
+    assert seen == pytest.approx([4 * v for v in orange], rel=0.2)
+    for color, shine in ((black, [0.04] * 3), (black, [0.4, 0.003, 0.01]), ([0.2, 0.2, 0.2], orange), (black, black)):
+        assert paintlook.seen_shine(color, shine) == color       # gray, strong, a color of its own, none
+
+
+def test_a_sheen_turns_the_color_a_shine_stands_in_for():
+    pal = {**PAL, "spec": {**PAL["spec"], "primary": [0.044, 0.0075, 0.004]}}
+    for p, yes in ((pal, True), (PAL, False)):
+        doc = scene(panel())
+        paintlook.Painter(doc, b"", None, None).add(0, panel(), p)
+        m = doc["materials"][0]
+        assert m["extras"].get(paintlook.SHINE_PAINT, False) is yes
+        assert (m["pbrMetallicRoughness"]["baseColorFactor"][0] > 0.1) is yes

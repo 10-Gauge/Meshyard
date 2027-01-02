@@ -615,13 +615,17 @@ function sheen(m, { size, rgb, strength, reach, deep }) {
 function shineSheen(m, map, strength, reach) {
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, { sheenColors: { value: map }, sheenStrength: { value: strength },
-      sheenReach: { value: new THREE.Vector2(reach[0], reach[1]) } });
-    shader.fragmentShader = `uniform sampler2D sheenColors;\nuniform float sheenStrength;\nuniform vec2 sheenReach;\n${shader.fragmentShader}`
+      sheenReach: { value: new THREE.Vector2(reach[0], reach[1]) },
+      // a black paint whose shine stands in for its color (seen_shine): both turn
+      sheenPaint: { value: m.userData.shine_paint ? 1 : 0 } });
+    shader.fragmentShader = `uniform sampler2D sheenColors;\nuniform float sheenStrength;\nuniform vec2 sheenReach;\nuniform float sheenPaint;\n${shader.fragmentShader}`
       .replace("#include <lights_physical_fragment>", `#include <lights_physical_fragment>
         float facing = saturate(dot(normal, normalize(vViewPosition)));
         vec2 at = (1.0 - 0.7071 * sqrt(1.0 - facing * facing)) * sheenReach;
         vec3 turn = pow(texture2D(sheenColors, clamp(at, 0.03, 0.97)).rgb, vec3(2.2));
-        material.specularColor *= max(vec3(0.0), 1.0 + 3.0 * sheenStrength * (turn - 0.25));`);
+        turn = max(vec3(0.0), 1.0 + 3.0 * sheenStrength * (turn - 0.25));
+        material.specularColor *= turn;
+        material.diffuseColor *= mix(vec3(1.0), turn, sheenPaint);`);
   };
   m.customProgramCacheKey = () => "shine-sheen";
 }

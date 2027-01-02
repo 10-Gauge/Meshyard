@@ -31,6 +31,10 @@ SMOOTHEST = 251 / 255
 SHOWN = wearpaint.SHOWN
 # a stencil is drawn no bigger than this: at full size a big ship would run out of memory
 STENCIL_PX = 2048
+# how light a black paint under a pure, faint shine shows, and how many times its shine at most
+# that takes (by eye, against pictures of the Prowler Luminary)
+PURE_LIGHT, PURE_MOST = 0.05, 4.0
+SHINE_PAINT = "shine_paint"     # extras: its color is part of its shine, so a sheen turns both
 LOOK = "game_look"      # extras: the material is lit as in the game
 
 
@@ -120,6 +124,24 @@ def surface(sm: dict | None, pal: dict | None) -> dict | None:
     return {"color": color, "shine": shine, "smooth": max(0.0, gloss), "file": _file(layer),
             "tiling": _number(layer.get("uv_tiling", attrs.get("UVTiling")), 1.0) * _number(params.get("LayerTiling"), 1.0),
             "coat": round(_number(params.get("ShadingModel"), 0)) in COATED, "channel": ch}
+
+
+def seen_shine(color: list[float], shine: list[float]) -> list[float]:
+    """The color of a paint that is black, or nearly, under a faint shine of a pure color.
+    Such a paint is its shine: under the many lights of the game's hangars the Luminary's
+    trim is orange red from every side. The viewer's studio only has a few, and left it
+    black wherever none of them was mirrored, so part of the shine counts as color."""
+    light = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]  # noqa: E731
+    top = max(shine)
+    if top <= 0.0 or light(shine) <= 0.0:
+        return color
+    step = lambda v, lo, hi: max(0.0, min(1.0, (v - lo) / (hi - lo)))  # noqa: E731
+    pure = step((top - min(shine)) / top, 0.8, 0.9)
+    dark = 1.0 - step(light(color), 0.02, 0.04)
+    missing = max(0.0, PURE_LIGHT - light(color)) / light(shine)
+    faint = 1.0 - step(top, 0.06, 0.12)          # a strong one shows by itself
+    k = pure * dark * faint * min(PURE_MOST, missing)
+    return [c + k * s for c, s in zip(color, shine)]
 
 
 def stencil_colors(sm: dict, pal: dict) -> list[list[float]]:
@@ -269,6 +291,14 @@ class Painter:
         spec_maps = sm["shader_family"] != "HardSurface" or "USE_SPECULAR_MAPS" in on
         color, shine = self._picture(slots.get("TexSlot1")), self._picture(slots.get("TexSlot6")) if spec_maps else None
         rough = self._picture(layer.get("roughness_export_path"))
+        # the layer's own picture can darken it a lot, so what counts is the two together
+        seen = self._toned(look["color"], color)
+        lit = seen_shine(seen, self._toned(look["shine"], shine))
+        by_shine = lit != seen
+        if by_shine:
+            tone = self._toned([1.0] * 3, color)
+            lit = [v / max(t, 1e-3) for v, t in zip(lit, tone)]
+            look["color"] = [v / max(1.0, *lit) for v in lit]
         uvs = self._mapped.get(mi, set())
         pbr = m.setdefault("pbrMetallicRoughness", {})
         alpha = (pbr.get("baseColorFactor") or [1.0] * 4)[3]
@@ -310,6 +340,8 @@ class Painter:
             self._use("KHR_materials_clearcoat")
         ex = m.setdefault("extras", {})
         ex[LOOK] = True
+        if by_shine:
+            ex[SHINE_PAINT] = True
         if not worn:
             seen = pic["mean"] if pic else self._toned(look["color"], color)
             ex[SHOWN] = [round(min(1.0, c + s), 5) for c, s in zip(seen, self._toned(look["shine"], shine))]
