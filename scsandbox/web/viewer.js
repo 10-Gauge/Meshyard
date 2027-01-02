@@ -3,8 +3,9 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { record } from "./mp4.js";
 
-export function createViewer(el, { onMessage } = {}) {
+export function createViewer(el, { onMessage, onPicture, onSaved } = {}) {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   // past 2x a 4K screen pays four times the pixels for no visible gain
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -43,7 +44,7 @@ export function createViewer(el, { onMessage } = {}) {
   scene.add(grid);
   // the cutaway cuts only the model's own materials, so the grid and floor stay whole
   renderer.localClippingEnabled = true;
-  let current = null, gridSize = 10, gridDivs = 10, home = null, loadSeq = 0, loading = false;
+  let current = null, shown = {}, face = 1, gridSize = 10, gridDivs = 10, home = null, loadSeq = 0, loading = false;
   camera.position.set(7, 4.5, 8.5);  // until a model frames the view
   controls.target.set(0, 0.5, 0);
 
@@ -56,13 +57,13 @@ export function createViewer(el, { onMessage } = {}) {
   new ResizeObserver(() => { resize(); redraw(); }).observe(el);
   // Draw only when something changed (the camera moving, a model arriving): a still
   // view costs nothing, and the app stays responsive while it sits there.
-  let dirty = true;
+  let dirty = true, filming = false;
   const redraw = () => { dirty = true; };
   controls.addEventListener("change", redraw);
   (function loop() {
     requestAnimationFrame(loop);
     if (controls.update()) dirty = true;  // still easing after a drag
-    if (!dirty) return;
+    if (!dirty || filming) return;
     dirty = false;
     renderer.render(scene, camera);
   })();
@@ -88,7 +89,7 @@ export function createViewer(el, { onMessage } = {}) {
     loadSeq++;
     if (current) { scene.remove(current); current = null; }
     loading = false; pendingPeg = null; peg = null;
-    modelSize = null; applyCut();
+    modelSize = null; drawSizes(); applyCut();
     renderer.shadowMap.needsUpdate = true;  // or the model's shadow stays behind
     redraw();
   }
@@ -100,7 +101,53 @@ export function createViewer(el, { onMessage } = {}) {
     redraw();
   }
 
-  function show(url, tries = 3) {
+  // A loaded file made ready to draw: {root, box}, or null when there is nothing to see in it.
+  function prepare(gltf) {
+    let root = gltf.scene;
+    // Ships carry their in-game light fixtures (77 on a Gladius, 5000+ on an Idris). three.js
+    // compiles every light into every material's shader, which stalls or fails and leaves only
+    // the grid on screen, so drop them and rely on the viewer's own lighting.
+    const lights = [];
+    let meshes = 0;
+    // COLOR_0 holds the game's tint/wear masks, not paint; drawn as color it turns ships purple.
+    // Game meshes are full of one-sided panels (the Alpha Wolf's nozzle petals face inward):
+    // seen from behind they vanish, so draw both sides.
+    root.traverse((o) => {
+      if (o.isLight) lights.push(o);
+      if (o.isMesh) meshes++;
+      // light flare cards ("aegs_gladius_wingfinleft_decalglow"): in the game they're soft
+      // glows around the lamps; here they're opaque slivers, some floating off the hull
+      if (o.isMesh && (FLARE.test(o.name) || [].concat(o.material).every(blank))) o.visible = false;
+      for (const m of o.isMesh ? [].concat(o.material) : []) {
+        if (m.vertexColors) { m.vertexColors = false; m.needsUpdate = true; }
+        if (m.side !== THREE.DoubleSide) { m.side = THREE.DoubleSide; m.needsUpdate = true; }
+        // see-through two-sided parts are otherwise drawn twice (back faces, then front)
+        if (m.transparent) m.forceSinglePass = true;
+        tune(m);
+        // a map on the second uv set of a part that has none fails to compile
+        const g = o.geometry;
+        if (!g.attributes.uv1 && g.attributes.uv && ["aoMap", "lightMap", "map", "normalMap", "emissiveMap"].some((k) => m[k] && m[k].channel === 1))
+          g.setAttribute("uv1", g.attributes.uv);
+      }
+    });
+    for (const l of lights) l.removeFromParent();
+    root.updateMatrixWorld(true);
+    bakeSkins(root);
+    // measured part by part, before the parts are merged, so stray bits can be left out
+    const box = tightBox(root);
+    if (box.isEmpty()) return null;
+    tintGlass(root);
+    // A ship is thousands of separate parts (26,000 on a Carrack), one draw call each:
+    // big ships crawled. Parts that share a material become one mesh.
+    if (meshes > MERGE_MIN_MESHES) root = mergeByMaterial(root);
+    root.traverse((o) => { if (o.isMesh) { o.castShadow = ![].concat(o.material).some((m) => m.userData.emblem); o.receiveShadow = true; } });
+    return { root, box };
+  }
+
+  // about: what it is, for its picture in the list and the names of saved pictures:
+  // {record, paint, name, channel, picture, vehicle}; picture: take one for the list;
+  // vehicle: its nose points away from where a figure faces, so look from the other side
+  function show(url, about = null, tries = 3) {
     const seq = ++loadSeq;
     loading = true; pendingPeg = null;
     message("Loading model…");
@@ -108,44 +155,13 @@ export function createViewer(el, { onMessage } = {}) {
       if (seq !== loadSeq) return;  // a newer request replaced this one
       loading = false;
       if (current) scene.remove(current);
-      current = gltf.scene;
-      // Ships carry their in-game light fixtures (77 on a Gladius, 5000+ on an Idris). three.js
-      // compiles every light into every material's shader, which stalls or fails and leaves only
-      // the grid on screen, so drop them and rely on the viewer's own lighting.
-      const lights = [];
-      let meshes = 0;
-      // COLOR_0 holds the game's tint/wear masks, not paint; drawn as color it turns ships purple.
-      // Game meshes are full of one-sided panels (the Alpha Wolf's nozzle petals face inward):
-      // seen from behind they vanish, so draw both sides.
-      current.traverse((o) => {
-        if (o.isLight) lights.push(o);
-        if (o.isMesh) meshes++;
-        // light flare cards ("aegs_gladius_wingfinleft_decalglow"): in the game they're soft
-        // glows around the lamps; here they're opaque slivers, some floating off the hull
-        if (o.isMesh && (FLARE.test(o.name) || [].concat(o.material).every(blank))) o.visible = false;
-        for (const m of o.isMesh ? [].concat(o.material) : []) {
-          if (m.vertexColors) { m.vertexColors = false; m.needsUpdate = true; }
-          if (m.side !== THREE.DoubleSide) { m.side = THREE.DoubleSide; m.needsUpdate = true; }
-          // see-through two-sided parts are otherwise drawn twice (back faces, then front)
-          if (m.transparent) m.forceSinglePass = true;
-          tune(m);
-          // a map on the second uv set of a part that has none fails to compile
-          const g = o.geometry;
-          if (!g.attributes.uv1 && g.attributes.uv && ["aoMap", "lightMap", "map", "normalMap", "emissiveMap"].some((k) => m[k] && m[k].channel === 1))
-            g.setAttribute("uv1", g.attributes.uv);
-        }
-      });
-      for (const l of lights) l.removeFromParent();
-      current.updateMatrixWorld(true);
-      bakeSkins(current);
-      // measured part by part, before the parts are merged, so stray bits can be left out
-      const box = tightBox(current);
-      if (box.isEmpty()) { message("The exported model has no visible geometry."); return; }
-      tintGlass(current);
-      // A ship is thousands of separate parts (26,000 on a Carrack), one draw call each:
-      // big ships crawled. Parts that share a material become one mesh.
-      if (meshes > MERGE_MIN_MESHES) current = mergeByMaterial(current);
-      current.traverse((o) => { if (o.isMesh) { o.castShadow = ![].concat(o.material).some((m) => m.userData.emblem); o.receiveShadow = true; } });
+      current = null;
+      const ready = prepare(gltf);
+      if (!ready) { message("The exported model has no visible geometry."); return; }
+      const box = ready.box;
+      current = ready.root;
+      shown = about || {};
+      face = shown.vehicle ? -1 : 1;
       scene.add(current);
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
       floorY = box.min.y;
@@ -157,12 +173,12 @@ export function createViewer(el, { onMessage } = {}) {
       lastPeg = null;
       const step = Math.pow(10, Math.floor(Math.log10(r)));
       setGrid(Math.ceil(r * 1.5 / step) * step, Math.ceil(r * 1.5 / step));
-      camera.position.set(r * 1.1, r * 0.7, r * 1.3);
+      camera.position.set(r * 1.1, r * 0.7, r * 1.3 * face);
       controls.target.set(0, size.y / 2, 0);
       home = { pos: camera.position.clone(), target: controls.target.clone() };
       camera.near = r / 1000; camera.far = r * 100; camera.updateProjectionMatrix();
       // sun and its shadow box sized to the model (it sits on the floor at y = 0)
-      sun.position.set(r * 0.6, r * 1.6, r * 0.9);
+      sun.position.set(r * 0.6, r * 1.6, r * 0.9 * face);
       sun.target.position.set(0, size.y / 2, 0);
       Object.assign(sun.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: r * 0.1, far: r * 4 });
       sun.shadow.camera.updateProjectionMatrix();
@@ -172,7 +188,9 @@ export function createViewer(el, { onMessage } = {}) {
       renderer.shadowMap.needsUpdate = true;
       applyCut();
       redraw();
-      message(`${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} m`, true);
+      sayResult();
+      if (shown.picture && shown.record) listPicture();
+      if (sizing.on) drawSizes(true);
       if (pendingPeg) { const p = pendingPeg; pendingPeg = null; setPeg(p); }
     }, (p) => { if (seq === loadSeq && p.total) message(`Downloading model… ${Math.round(100 * p.loaded / p.total)}%`); },
     (err) => {
@@ -182,7 +200,7 @@ export function createViewer(el, { onMessage } = {}) {
         setTimeout(() => {
           if (seq !== loadSeq) return;
           const p = pendingPeg;
-          show(url, tries - 1);
+          show(url, about, tries - 1);
           pendingPeg = p;
         }, 500);
         return;
@@ -262,18 +280,281 @@ export function createViewer(el, { onMessage } = {}) {
   cutAt.oninput = () => setCut({ at: cutAt.value / 100 });
   const cutText = document.createElement("span");
   const cutFlip = button("Flip", "Show the other half", () => setCut({ flip: !cut.flip }));
-  bar.append(cutOpen, ...cutAxes, cutAt, cutText, cutFlip);
+  const sizeOpen = button("Size", "See how big it is, next to a person or another ship", () => setSizing({ on: !sizing.on }));
+  const sizePerson = button("Person", "Stand a 1.8 m person next to it", () => setSizing({ person: !sizing.person }));
+  const sizeGo = button("Go to person", "Look at it from where the person stands", lookFromPerson);
+  const sizeFind = Object.assign(document.createElement("input"), { type: "search", placeholder: "Next to another ship…", autocomplete: "off" });
+  sizeFind.setAttribute("aria-label", "Put another ship next to it");
+  const sizeList = Object.assign(document.createElement("div"), { className: "sizelist", hidden: true });
+  const filmOpen = button("Picture", "Save a picture or a turntable video", () => { film.on = !film.on; drawCutBar(); });
+  const filmSave = button("Save picture", "A 4K picture of the view as it is now", savePicture);
+  const filmTurn = button("Turntable video", "A smooth video of the model turning once around", () => saveTurntable());
+  const filmBack = document.createElement("select");
+  filmBack.title = "What's behind the model";
+  for (const [k, t] of [["clear", "No background"], ["dark", "Dark"], ["white", "White"], ["green", "Green screen"]])
+    filmBack.append(Object.assign(document.createElement("option"), { value: k, textContent: t }));
+  filmBack.setAttribute("aria-label", "Background");
+  const tabs = document.createElement("div"), sizeRow = document.createElement("div"), filmRow = document.createElement("div"),
+    cutRow = document.createElement("div");
+  tabs.append(cutOpen, sizeOpen, filmOpen);
+  cutRow.append(...cutAxes, cutAt, cutText, cutFlip);
+  sizeRow.append(sizePerson, sizeGo, sizeFind, sizeList);
+  filmRow.append(filmSave, filmTurn, filmBack);
+  bar.append(tabs, cutRow, sizeRow, filmRow);
   el.append(bar);
   function drawCutBar() {
     bar.hidden = !modelSize || standView;
     const on = cutting();
-    for (const b of [...cutAxes, cutAt, cutText, cutFlip]) b.hidden = !on;
+    cutRow.hidden = !on; sizeRow.hidden = !sizing.on; filmRow.hidden = !film.on;
+    sizeOpen.setAttribute("aria-pressed", sizing.on);
+    filmOpen.setAttribute("aria-pressed", film.on);
+    sizePerson.setAttribute("aria-pressed", sizing.person);
+    sizeGo.hidden = !sizing.person;
     cutOpen.setAttribute("aria-pressed", on);
     cutFlip.setAttribute("aria-pressed", cut.flip);
     for (const b of cutAxes) b.setAttribute("aria-pressed", b.dataset.axis === cut.axis);
     if (!on) return;
     cutAt.value = cut.at * 100;
     cutText.textContent = `${(cutSpan()[2] * cut.at).toFixed(1)} m`;
+  }
+
+  // ---------- size ----------
+  // The model next to a person and another ship, with its measures drawn along the floor.
+  const sizing = { on: false, person: true, other: null };
+  const film = { on: false };
+  let sizes = null;
+  const LINE = 0x4cc2ff;
+  function sayResult() {
+    if (!modelSize) return;
+    const say = (v) => `${v.x.toFixed(1)} × ${v.y.toFixed(1)} × ${v.z.toFixed(1)} m`;
+    const o = sizing.on && sizing.other;
+    message((o ? `${shown.name || "This one"}: ` : "") + say(modelSize) + (o && o.size ? `\n${o.name}: ${say(o.size)}` : ""), true);
+  }
+  function setSizing(change) {
+    Object.assign(sizing, change);
+    drawSizes("on" in change || "other" in change);
+    sayResult();
+    drawCutBar();
+  }
+  function measure(from, to, label, height) {
+    const g = new THREE.Group(), dir = to.clone().sub(from), mid = from.clone().add(to).multiplyScalar(0.5);
+    const across = new THREE.Vector3(0, 1, 0).cross(dir).normalize().multiplyScalar(height * 0.6);
+    if (across.lengthSq() < 1e-9) across.set(height * 0.6, 0, 0);
+    const pts = [from, to, from.clone().add(across), from.clone().sub(across), to.clone().add(across), to.clone().sub(across)];
+    g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: LINE })));
+    const t = tag(label);
+    t.position.copy(mid).add(new THREE.Vector3(0, height * 0.9, 0));
+    g.add(t);
+    return g;
+  }
+  function drawSizes(reframe = false) {
+    if (sizes) { sizes.removeFromParent(); sizes = null; }
+    if (!sizing.on || !modelSize || standView) {
+      if (reframe && home) { frameOn([0, modelSize ? modelSize.y / 2 : 0, 0], null); }
+      renderer.shadowMap.needsUpdate = true;
+      redraw();
+      return;
+    }
+    sizes = new THREE.Group();
+    const s = modelSize, r = Math.max(s.x, s.y, s.z), h = r * 0.035, off = r * 0.06, v = (x, y, z) => new THREE.Vector3(x, y, z);
+    sizes.add(measure(v(s.x / 2 + off, 0.01, -s.z / 2), v(s.x / 2 + off, 0.01, s.z / 2), `${s.z.toFixed(1)} m`, h),
+      measure(v(-s.x / 2, 0.01, face * (s.z / 2 + off)), v(s.x / 2, 0.01, face * (s.z / 2 + off)), `${s.x.toFixed(1)} m`, h),
+      measure(v(s.x / 2 + off, 0, -face * (s.z / 2 + off)), v(s.x / 2 + off, s.y, -face * (s.z / 2 + off)), `${s.y.toFixed(1)} m`, h));
+    if (sizing.person) {
+      const p = person();
+      p.position.copy(personAt());
+      sizes.add(p);
+      if (r > 12) { const t = tag("1.8 m"); t.position.copy(p.position).add(v(0, 1.8 + h * 0.6, 0)); sizes.add(t); }
+    }
+    let width = s.x / 2, left = -s.x / 2 - off;
+    const o = sizing.other;
+    if (o && o.root) {
+      o.root.position.set(o.rest.x - left0(), o.rest.y, o.rest.z);
+      sizes.add(o.root);
+      const t = tag(`${o.name}, ${o.size.z.toFixed(1)} m`);
+      t.position.set(-left0(), o.size.y + h * 1.5, 0);
+      sizes.add(t);
+      left = -left0() - o.size.x / 2;
+      width = Math.max(width, -left);
+    }
+    scene.add(sizes);
+    if (reframe) frameOn([(s.x / 2 + off + left) / 2, s.y / 2, 0], o && o.root ? o.size : null, s.x / 2 + off - left);
+    renderer.shadowMap.needsUpdate = true;
+    redraw();
+  }
+  // how far to the side the other ship stands, middle to middle
+  const left0 = () => modelSize.x / 2 + sizing.other.size.x / 2 + Math.max(2, 0.08 * Math.max(modelSize.x, sizing.other.size.x));
+  const personAt = () => new THREE.Vector3(modelSize.x * 0.28, 0, face * (modelSize.z / 2 + Math.min(3, 0.12 * modelSize.z) + 0.4));
+  function frameOn(at, other, wide = 0) {
+    const s = modelSize || new THREE.Vector3(1, 1, 1);
+    const r = Math.max(s.x, s.y, s.z, wide, other ? other.z : 0);
+    controls.target.set(...at);
+    camera.position.set(r * (wide ? 0.55 : 1.1), r * 0.7, r * 1.3 * face).add(wide ? new THREE.Vector3(at[0], 0, 0) : new THREE.Vector3());
+    camera.near = r / 1000; camera.far = r * 100; camera.updateProjectionMatrix();
+    Object.assign(sun.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: r * 0.1, far: r * 4 });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.position.set(r * 0.6 + at[0], r * 1.6, r * 0.9 * face); sun.target.position.set(at[0], s.y / 2, 0);
+    const step = Math.pow(10, Math.floor(Math.log10(r)));
+    setGrid(Math.ceil(r * 1.5 / step) * step * (other ? 2 : 1), Math.ceil(r * 1.5 / step) * (other ? 2 : 1));
+    floor.scale.set(r * 4, r * 4, 1);
+    home = { pos: camera.position.clone(), target: controls.target.clone() };
+  }
+  // from behind the person's shoulder, up at the model
+  function lookFromPerson() {
+    if (!modelSize) return;
+    const p = personAt(), back = Math.max(4, Math.min(11, modelSize.z * 0.3));
+    controls.target.set(p.x * 0.7, Math.max(1.3, Math.min(modelSize.y * 0.3, 3.2)), p.z - face);
+    camera.position.set(p.x + back * 0.3, 2, p.z + back * face);
+    camera.near = 0.05; camera.updateProjectionMatrix();
+    redraw();
+  }
+
+  const api = async (path, body) => {
+    const r = await fetch(path, body === undefined ? undefined : { method: "POST", body: body instanceof Blob ? body : JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.statusText);
+    return d;
+  };
+  let findSeq = 0;
+  sizeFind.oninput = async () => {
+    const seq = ++findSeq, q = sizeFind.value.trim();
+    if (!q) { sizeList.hidden = true; if (sizing.other) setSizing({ other: null }); return; }
+    await new Promise((r) => setTimeout(r, 180));
+    if (seq !== findSeq) return;
+    try {
+      const d = await api(`/api/browse?${new URLSearchParams({ channel: shown.channel || "", q, limit: 40 })}`);
+      if (seq !== findSeq) return;
+      const rows = d.items.filter((i) => i.group === "ships" || i.group === "ground").slice(0, 8);
+      sizeList.replaceChildren(...rows.map((i) => button(i.name + (i.tag ? ` (${i.tag})` : ""), i.maker, () => addOther(i))));
+      sizeList.hidden = !rows.length;
+    } catch { sizeList.hidden = true; }
+  };
+  async function addOther(item) {
+    sizeList.hidden = true;
+    sizeFind.value = item.name;
+    const seq = ++findSeq, late = () => seq !== findSeq || !modelSize;
+    try {
+      message(`Getting ${item.name}…`, true);
+      const { job } = await api("/api/model", { channel: shown.channel, id: item.id, variant: "preview" });
+      let j;
+      do { await new Promise((r) => setTimeout(r, 500)); j = await api(`/api/jobs/${job}`); } while (j.state === "running" && !late());
+      if (late()) return;
+      if (j.state !== "done") throw new Error(j.error);
+      const gltf = await new GLTFLoader().loadAsync(j.result.url);
+      if (late()) return;
+      const got = prepare(gltf);
+      if (!got) throw new Error("it has no visible geometry");
+      const size = got.box.getSize(new THREE.Vector3()), c = got.box.getCenter(new THREE.Vector3());
+      const rest = got.root.position.clone().sub(new THREE.Vector3(c.x, got.box.min.y, c.z));
+      setSizing({ on: true, other: { root: got.root, size, rest, name: item.name } });
+    } catch (e) { if (!late()) message(`Couldn't put ${item.name} next to it: ${e.message}`, true); }
+  }
+
+  // ---------- pictures ----------
+  const BACKS = { dark: 0x17191d, white: 0xffffff, green: 0x00b140 };
+  // Draw the scene w by h pixels, whatever the window's size, and hand the canvas to take().
+  function drawAt(w, h, cam, take, { back = "clear", bare = false } = {}) {
+    const was = { ratio: renderer.getPixelRatio(), back: scene.background };
+    grid.visible = false;
+    if (bare && sizes) sizes.visible = false;
+    renderer.setPixelRatio(1);
+    renderer.setSize(w, h, false);
+    scene.background = back in BACKS ? new THREE.Color(BACKS[back]) : null;
+    try {
+      renderer.render(scene, cam);
+      return take(renderer.domElement);
+    } finally {
+      scene.background = was.back;
+      grid.visible = true;
+      if (sizes) sizes.visible = true;
+      renderer.setPixelRatio(was.ratio);
+      resize();
+      renderer.render(scene, camera);
+    }
+  }
+  // A camera that looks at the model from dir and fills the picture with it.
+  function fitted(dir, aspect, margin = 1.06) {
+    const cam = new THREE.PerspectiveCamera(30, aspect, 0.1, 1000), s = modelSize, d = dir.clone().normalize();
+    const mid = new THREE.Vector3(0, s.y / 2, 0), right = new THREE.Vector3(0, 1, 0).cross(d).normalize(), up = d.clone().cross(right);
+    const t = Math.tan(THREE.MathUtils.degToRad(15));
+    let far = 0;
+    for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) {
+      const c = new THREE.Vector3(x * s.x / 2, y * s.y / 2, z * s.z / 2);
+      far = Math.max(far, c.dot(d) + Math.max(Math.abs(c.dot(up)) / t, Math.abs(c.dot(right)) / (t * aspect)) * margin);
+    }
+    cam.position.copy(mid).addScaledVector(d, far);
+    cam.near = far / 100; cam.far = far * 10;
+    cam.lookAt(mid);
+    cam.updateProjectionMatrix();
+    return cam;
+  }
+  // the small picture the list and the paint strip show from now on
+  async function listPicture() {
+    const about = shown;
+    try {
+      const data = drawAt(448 * 3, 280 * 3, fitted(new THREE.Vector3(0.95, 0.5, 1.15 * face), 1.6, 0.8), (c) => {
+        // drawn three times as large and shrunk, or fine panel lines turn into specks
+        const small = Object.assign(document.createElement("canvas"), { width: 448, height: 280 }), g = small.getContext("2d");
+        g.imageSmoothingQuality = "high";
+        g.drawImage(c, 0, 0, 448, 280);
+        return small.toDataURL("image/webp", 0.86);
+      }, { bare: true });
+      const { url } = await api("/api/picture", { record: about.record, paint: about.paint || "", data });
+      if (onPicture) onPicture({ record: about.record, paint: about.paint || "", url });
+    } catch { /* the list does without */ }
+  }
+  const fileName = (more = "") => [shown.name || "model", shown.paintName, more].filter(Boolean).join(" ");
+  async function savePicture() {
+    if (!modelSize) return;
+    const aspect = el.clientWidth / Math.max(el.clientHeight, 1), w = aspect >= 1 ? 3840 : Math.round(3840 * aspect), h = Math.round(w / aspect);
+    const cam = camera.clone();
+    try {
+      const blob = await drawAt(w, h, cam, (c) => new Promise((r) => c.toBlob(r, "image/png")), { back: filmBack.value });
+      const { path, url } = await api(`/api/capture?${new URLSearchParams({ name: fileName(), ending: "png" })}`, blob);
+      saved("Picture saved", path, url);
+    } catch (e) { message("Couldn't save the picture: " + e.message, true); }
+  }
+  const saved = (title, path, url) => { message(`${title}: ${path}`, true); if (onSaved) onSaved({ title, path, url }); };
+  async function saveTurntable(seconds = 10, h = 1080) {
+    if (filming) { filming = false; return; }
+    if (!modelSize) return;
+    const w = h * 16 / 9, fps = 30, frames = Math.round(seconds * fps), aspect = w / h;
+    // once around at the height the view has now, always far enough away to fit
+    const look = camera.position.clone().sub(controls.target).normalize();
+    const pitch = Math.min(Math.max(Math.asin(look.y), -0.2), 1.2), start = Math.atan2(look.x, look.z);
+    const dir = (a) => new THREE.Vector3(Math.sin(a) * Math.cos(pitch), Math.sin(pitch), Math.cos(a) * Math.cos(pitch));
+    let far = 0;
+    for (let a = 0; a < 24; a++) far = Math.max(far, fitted(dir(a * Math.PI / 12), aspect, 0.9).position.distanceTo(new THREE.Vector3(0, modelSize.y / 2, 0)));
+    const cam = fitted(dir(start), aspect), mid = new THREE.Vector3(0, modelSize.y / 2, 0);
+    filming = true;
+    filmTurn.textContent = "Stop";
+    const was = renderer.getPixelRatio();
+    grid.visible = false;
+    if (sizes) sizes.visible = false;
+    try {
+      renderer.setPixelRatio(1);
+      renderer.setSize(w, h, false);
+      scene.background = new THREE.Color(BACKS[filmBack.value] ?? BACKS.dark);   // a video has no see-through
+      const blob = await record(renderer.domElement, { fps, frames,
+        draw(i) {
+          cam.position.copy(mid).addScaledVector(dir(start + 2 * Math.PI * i / frames), far);
+          cam.lookAt(mid);
+          renderer.render(scene, cam);
+        },
+        step(share) { message(`Making the video… ${Math.round(100 * share)}%`, true); return filming && !!modelSize; } });
+      if (!blob) { sayResult(); return; }
+      const { path, url } = await api(`/api/capture?${new URLSearchParams({ name: fileName("turntable"), ending: "mp4" })}`, blob);
+      saved("Video saved", path, url);
+    } catch (e) { message("Couldn't make the video: " + e.message, true); }
+    finally {
+      filming = false;
+      filmTurn.textContent = "Turntable video";
+      scene.background = null;
+      grid.visible = true;
+      if (sizes) sizes.visible = true;
+      renderer.setPixelRatio(was);
+      resize(); redraw();
+    }
   }
 
   // Where the print's stand peg will go (from /api/print/peg): the socket drawn in
@@ -285,6 +566,7 @@ export function createViewer(el, { onMessage } = {}) {
   function setStandView(on) {
     const was = standView;
     standView = !!on;
+    drawSizes();
     applyCut();
     if (!loading) setPeg(lastPeg);
     if (was && !standView) resetView();
@@ -444,21 +726,74 @@ export function createViewer(el, { onMessage } = {}) {
 
   renderer.domElement.addEventListener("dblclick", resetView);
   drawCutBar();
-  return { show, clear, resetView, setTheme, message, setPeg, setStandView, setCut, get loaded() { return !!current; } };
+  return { show, clear, resetView, setTheme, message, setPeg, setStandView, setCut, setSizing, savePicture, saveTurntable, get loaded() { return !!current; } };
 }
 
 // A flat text label (stand view: which side is the front), height in model units.
 // shared by the browser page and the desktop app's pane, which have style sheets of their own
 const CUTBAR_STYLE = `
-.cutbar { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px;
-  padding: 4px; border-radius: 8px; background: #1c1f24e6; border: 1px solid #3a3f47; color: #e6e6e6; font-size: 13px; white-space: nowrap; }
-.cutbar[hidden], .cutbar [hidden] { display: none; }
+.cutbar { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px;
+  color: #e6e6e6; font-size: 13px; white-space: nowrap; max-width: calc(100% - 20px); }
+.cutbar > div { position: relative; display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 8px; background: #1c1f24e6; border: 1px solid #3a3f47; }
+.cutbar[hidden], .cutbar [hidden] { display: none !important; }
 .cutbar button { all: unset; box-sizing: border-box; padding: 5px 10px; border-radius: 5px; cursor: pointer; }
 .cutbar button:hover { background: #ffffff14; }
 .cutbar button:focus-visible { outline: 2px solid #4cc2ff; }
 .cutbar button[aria-pressed="true"] { background: #ffffff24; color: #fff; }
-.cutbar input { width: clamp(70px, 18vw, 180px); margin: 0 6px; accent-color: #4cc2ff; }
-.cutbar span { min-width: 48px; font-variant-numeric: tabular-nums; }`;
+.cutbar input[type="range"] { width: clamp(70px, 18vw, 180px); margin: 0 6px; accent-color: #4cc2ff; }
+.cutbar input[type="search"], .cutbar select { background: #2a2e35; color: inherit; border: 1px solid #4a4f58; border-radius: 5px; padding: 4px 8px; font: inherit; width: 170px; }
+.cutbar select { width: auto; }
+.cutbar span { min-width: 48px; font-variant-numeric: tabular-nums; }
+.cutbar .sizelist { position: absolute; right: 0; top: calc(100% + 4px); display: flex; flex-direction: column; align-items: stretch; z-index: 5;
+  width: 260px; padding: 4px; border-radius: 8px; background: #1c1f24; border: 1px solid #3a3f47; }
+.cutbar .sizelist button { overflow: hidden; text-overflow: ellipsis; }`;
+
+// A name or measure that always faces the viewer.
+const TAG = 0.036;
+function tag(text) {
+  const c = document.createElement("canvas"), g = c.getContext("2d"), px = 64;
+  g.font = `600 ${px}px "Segoe UI", sans-serif`;
+  c.width = Math.ceil(g.measureText(text).width) + px * 0.8; c.height = px * 1.5;
+  g.font = `600 ${px}px "Segoe UI", sans-serif`;
+  g.fillStyle = "#1c1f24d9";
+  g.beginPath(); g.roundRect(0, 0, c.width, c.height, px * 0.3); g.fill();
+  g.fillStyle = "#ffffff"; g.textBaseline = "middle"; g.textAlign = "center";
+  g.fillText(text, c.width / 2, c.height / 2 + px * 0.05);
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map, depthTest: false, toneMapped: false, sizeAttenuation: false }));
+  s.scale.set(TAG * c.width / c.height, TAG, 1);   // the same size on screen near and far
+  s.renderOrder = 20;
+  return s;
+}
+
+// A plain 1.8 m figure standing at ease, its feet at the origin.
+function person() {
+  const g = new THREE.Group(), skin = new THREE.MeshStandardMaterial({ color: 0xe8a33d, roughness: 0.7 });
+  const part = (geo, x, y, z = 0, tilt = 0) => {
+    const m = new THREE.Mesh(geo, skin);
+    m.position.set(x, y, z); m.rotation.z = tilt; m.castShadow = true;
+    g.add(m);
+  };
+  const head = new THREE.SphereGeometry(0.105, 24, 18);
+  head.scale(0.88, 1.16, 1);
+  part(head, 0, 1.678);
+  part(new THREE.CylinderGeometry(0.052, 0.06, 0.1, 16), 0, 1.53);
+  const chest = new THREE.CapsuleGeometry(0.15, 0.3, 8, 20), hips = new THREE.CapsuleGeometry(0.13, 0.1, 8, 20);
+  chest.scale(1.25, 1, 0.78); hips.scale(1.22, 1, 0.85);
+  part(chest, 0, 1.2); part(hips, 0, 0.94);
+  for (const k of [-1, 1]) {
+    part(new THREE.CapsuleGeometry(0.048, 0.24, 6, 14), k * 0.235, 1.27, 0, k * 0.12);
+    part(new THREE.CapsuleGeometry(0.038, 0.26, 6, 14), k * 0.27, 0.98, 0.02, k * 0.05);
+    part(new THREE.CapsuleGeometry(0.042, 0.06, 6, 12), k * 0.28, 0.8, 0.03);
+    part(new THREE.CapsuleGeometry(0.075, 0.32, 6, 16), k * 0.095, 0.69);
+    part(new THREE.CapsuleGeometry(0.052, 0.34, 6, 16), k * 0.1, 0.27);
+    const foot = new THREE.CapsuleGeometry(0.045, 0.16, 6, 12);
+    foot.rotateX(Math.PI / 2);
+    part(foot, k * 0.105, 0.045, 0.05);
+  }
+  return g;
+}
 
 function textLabel(text, height) {
   const c = document.createElement("canvas");

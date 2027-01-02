@@ -23,7 +23,8 @@ const viewer = createViewer($("viewer"), {
     if (corner && /×/.test(text)) refreshPeg();  // a model just finished loading
   },
 });
-const showModel = (url) => viewer.show(url);
+// about: what it is, for its picture in the list and the names of saved pictures (show in viewer.js)
+const showModel = (url, about) => viewer.show(url, about);
 
 // ---------- peg preview ----------
 // Where the stand's peg will go with the current print settings, drawn in the viewer,
@@ -292,7 +293,10 @@ async function loadModel(variant, spawn = false) {
     const fins = !!finsOn() && variant !== "animated";
     const { job } = await api("/api/model", { channel: state.channel, id: a.id, variant, spawn, gear, weapons, vtol, flight, fins,
       paint: variant === "animated" ? "" : paintId() });
-    trackJob(job, (r) => { if (!spawn && state.selected === a) showModel(r.url); },
+    const plain = gear === "down" && !weapons && !vtol && !flight && !fins && variant !== "animated";
+    const about = { record: a.record, paint: paintId(), name: a.name, channel: state.channel, picture: plain,
+      vehicle: a.category === "spaceships" || a.category === "groundvehicles" };
+    trackJob(job, (r) => { if (!spawn && state.selected === a) showModel(r.url, about); },
       (err) => { if (!spawn && state.selected === a) viewerMsg("Export failed: " + err.split("\n").slice(-3).join(" ")); });
   } catch (e) { viewerMsg(e.message); }
 }

@@ -35,12 +35,15 @@
       msg.className = corner ? "corner" : "";
       if (host) host.postMessage({ type: "message", text, corner });
     },
+    onPicture: (p) => host && host.postMessage({ type: "picture", ...p }),
+    onSaved: (s) => host && host.postMessage({ type: "saved", ...s }),
   });
   window.viewer = {
-    show: (url) => v.show(url),
+    show: (url, about) => v.show(url, about),
     clear: (text) => { v.clear(); v.message(text || ""); },
     message: (text, corner) => v.message(text, !!corner),
     reset: () => v.resetView(),
+    turntable: (seconds, height) => v.saveTurntable(seconds, height),
     peg: (p) => v.setPeg(p),
     standView: (on) => v.setStandView(on),
     theme: (dark) => { document.documentElement.classList.toggle("light", !dark); v.setTheme(dark); },
