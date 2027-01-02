@@ -1067,7 +1067,12 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
     can't turn. (None as the second: there's room for one only.)"""
     U, W = np.meshgrid(*view.lines[:2], indexing="ij")
     best = None
-    for r in (q for q in (*PIN_RADII, FILAMENT_R) if 0.5 * pin.r <= q <= pin.r):
+    radii = [q for q in (*PIN_RADII, FILAMENT_R) if 0.5 * pin.r <= q <= pin.r]
+    if radii[-1] > FILAMENT_R:          # on a small seat, two bits of filament instead of one thick pin
+        radii.append(FILAMENT_R)
+    for r in radii:
+        if best and r < 0.5 * pin.r:
+            break
         at = np.argwhere(room >= r + PIN_GAP + max(PIN_WALL, holes[-1]))
         if pin.boss or len(at) < 2:
             continue

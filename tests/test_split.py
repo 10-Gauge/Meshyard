@@ -351,7 +351,7 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0, fixed_arm=False):
+def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0, fixed_arm=False, arm_size=(2, 1, 2)):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
     carries a small thruster, and an engine in the tail that reaches across the middle.
     fixed_arm: the arms are part of the hull."""
@@ -359,7 +359,7 @@ def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0, fixed_a
     s.add_geometry(_colored(trimesh.creation.box([4, 3, 20]), (200, 30, 30), "red"), node_name="body")
     for x, side in ((1, "left"), (-1, "right")):
         s.graph.update(frame_to=f"Thruster_Main_Base_{side}", frame_from="body")
-        arm, pod = trimesh.creation.box([2, 1, 2]), trimesh.creation.box([2, 2, 6])
+        arm, pod = trimesh.creation.box(arm_size), trimesh.creation.box([2, 2, 6])
         arm.apply_translation([(1.1 if sunk else 2.8) * x, 0, -5])
         pod.apply_translation([(1.15 if sunk else 4.5) * x, 0, -5])
         nozzle = trimesh.creation.cylinder(radius=0.7, height=1)
@@ -964,3 +964,15 @@ def test_a_crevice_under_an_engine_stays_shut_around_both_pins():
     assert (gap & groove).sum() > 0.3 * groove.sum()
     for pin in (a, b):
         assert not gap[np.hypot(x - pin.at[0], y - pin.at[1]) < pin.bore(split.FILAMENT_GAP) + 0.5].any()
+
+
+def test_an_engine_on_a_small_seat_gets_two_thin_pins(tmp_path):
+    """No two printed pins fit beside each other there, and round a single one it could turn.
+    It isn't cut off deep in the hull for them either."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", arm_size=(2, 1.3, 1.3)), engines=True, pieces="one")
+    pieces = _cut(plan, g, parts)
+    assert len(plan.joints) == 2
+    for j, piece in zip(plan.joints, pieces):
+        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 4 * j.pins[0].r
+        assert min(p.down for p in j.pins) >= 3 and j.offset > max(m.bounds[1][1] for n, m in parts if n.startswith("body"))
+        assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.05

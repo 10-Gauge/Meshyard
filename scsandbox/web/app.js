@@ -361,6 +361,7 @@ function applyPrintDefaults(p) {
   $("p-standshape").value = p.stand_shape || "round";
   $("p-thicken").checked = p.thicken !== false;
   $("p-pieces").value = p.pieces || "one";
+  $("p-engines").checked = localStorageGet("printEngines") ? localStorageGet("printEngines") === "1" : !!p.engines;
   $("p-fit").checked = localStorageGet("printFit") ? localStorageGet("printFit") === "1" : !!p.fit_printer;
   $("p-pose").value = localStorageGet("printPose") || p.print_pose || "flat";
   $("p-printer").value = localStorageGet("printer") || p.printer || "other";
@@ -385,6 +386,7 @@ function updatePrinter() {
     $("p-bed" + k).disabled = !!size;
   });
 }
+$("p-engines").addEventListener("change", () => localStorageSet("printEngines", $("p-engines").checked ? "1" : "0"));
 for (const id of ["p-printer", "p-fit", "p-pose", "p-bedw", "p-bedd", "p-bedh"]) $(id).addEventListener("change", () => {
   updatePrinter();
   localStorageSet("printer", $("p-printer").value);
@@ -396,7 +398,7 @@ $("b-items").onclick = async () => {
   const a = state.selected;
   const box = $("p-items");
   box.hidden = false;
-  box.textContent = "Looking for turrets, guns, racks and gear…";
+  box.textContent = "Looking for turrets, guns, racks, gear and engines…";
   try {
     const { job } = await api("/api/print/analyze", { channel: state.channel, ...target(a), options: printOptions() });
     trackJob(job, (r) => { if (state.selected === a) renderItems(r.items || []); }, (err) => { box.textContent = err; });
@@ -441,7 +443,7 @@ function updateMinMm() {
 for (const id of ["p-nozzle", "p-minn", "p-stand", "p-standshape", "p-format", "p-colors"]) $(id).addEventListener("input", updateMinMm);
 // settings that move the peg: show where it goes now
 for (const id of ["p-stand", "p-standfwd", "p-standside", "p-size", "p-tilt", "p-roll", "p-standh", "p-standshape", "p-standtext", "p-standtext2", "p-standscale", "p-logo",
-                  "p-posts", "p-basew", "p-based", "p-pieces", "p-items", "p-thin", "p-fit", "p-colbase", "p-collogo", "p-coltext", "p-coltext2", "p-colpost"])
+                  "p-posts", "p-basew", "p-based", "p-pieces", "p-engines", "p-items", "p-thin", "p-fit", "p-colbase", "p-collogo", "p-coltext", "p-coltext2", "p-colpost"])
   $(id).addEventListener("input", () => refreshPeg(600));
 $("p-standview").addEventListener("change", () => viewer.setStandView($("p-standview").checked));
 
@@ -460,6 +462,7 @@ function printOptions() {
   }
   o.part_overrides = overrides;
   o.pieces = $("p-pieces").value;
+  o.engines = $("p-engines").checked;
   o.fit_printer = $("p-fit").checked;
   o.print_pose = $("p-pose").value;
   o.printer = $("p-printer").value;
