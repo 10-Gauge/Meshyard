@@ -1928,6 +1928,21 @@ def test_a_line_hardly_wider_than_printed_keeps_its_end():
     assert widths[1:16].min() > 0.3
 
 
+def test_which_rows_of_bits_are_one_line():
+    """Measured on prints of the Redeemer, the 315p and the Alpha Wolf: the thinner, usual and wider
+    widths, how much is printed anyway, how long it is, and the width on the thinner side."""
+    rows = {
+        "over the orange light": (0.081, 0.172, 0.413, 0.0, 4.5, 0.172),
+        "over the other light": (0.123, 0.273, 0.403, 0.68, 4.5, 0.172),
+        "scrap on the turret": (0.105, 0.277, 0.714, 0.57, 4.2, 0.277),
+        "stroke under the tail": (0.134, 0.167, 0.223, 0.71, 3.7, 0.105),
+        "light bar with hairlines": (0.102, 0.126, 0.192, 0.3, 18.5, 0.126),
+        "line along the nose": (0.118, 0.139, 0.165, 0.28, 26.8, 0.133),
+        "outline on the fin": (0.101, 0.206, 0.363, 0.61, 47.4, 0.206)}
+    stays = paintcut._is_one_line(*np.array(list(rows.values())).T, least=0.15, line_mm=0.5)
+    assert [name for name, yes in zip(rows, stays) if yes] == ["line along the nose", "outline on the fin"]
+
+
 def test_a_dot_of_paint_keeps_its_size():
     """Straightening the paint lines pulled small rings together: a dot 1.6 mm across vanished
     while one of 1.3 mm stayed, and one of 3 mm lost a third."""

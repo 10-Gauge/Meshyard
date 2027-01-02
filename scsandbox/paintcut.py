@@ -54,6 +54,9 @@ MIN_LINE_SHARE = 0.2
 # much of it is printed anyway: better all of it than dashes. It has to be even, its wider spots
 # no more than this many times as wide as the thinner ones.
 IN_PART, PART_THIN, EVEN = 0.2, 0.9, 1.5
+# A short row of bits (less than this many printed widths long) that is more uneven than this is
+# no line, and neither is one that is thinner than this share of the limit on the other side.
+SHORT_ROW, ROW_EVEN, OTHER_SIDE = 20.0, 3.0, 0.8
 # A line up to this many times as wide as a printed one is still taken as a whole where some of
 # it is too narrow.
 HARDLY_WIDER = 1.4
@@ -328,6 +331,14 @@ def _goes_on(V, N, lab, patch, color_at, far: float):
         there += color_at(V[i] * (1 - t) + V[j] * t, _unit(N[i] * (1 - t) + N[j] * t)) == lab[i]
     on = there >= GAP_SHARE * len(GAP_STEPS)
     return np.stack([i[on], j[on]], axis=1)
+
+
+def _is_one_line(thinner, usual, wider, share, size, other, least: float, line_mm: float):
+    """Which rows of bits are printed as one line. thinner, usual, wider: how wide each is, see
+    _usual_widths, share: how much of it is printed anyway, size: how long it is, other: how
+    wide it is on the side of the ship where it is thinner, least: how wide a line has to be."""
+    stays = (usual >= least) | ((usual >= PART_THIN * least) & (wider <= EVEN * thinner) & (share >= IN_PART))
+    return stays & ((wider <= ROW_EVEN * thinner) | (size >= SHORT_ROW * line_mm)) & (other >= OTHER_SIDE * least)
 
 
 def _measure_across(P, N, lab, limit, color_at, ways: int = 8, step: float = 0.1):
@@ -953,8 +964,12 @@ def _whole_lines(V, N, edges, lab, color_at, detail_mm: float, line_mm: float, m
             (_extent(V, thin, patch, count) >= LINE_LENGTHS * line_mm)
         thinner, usual, wider = _usual_widths(wide, line[some], whole, 3 * reach).T
         share = np.bincount(line[some], alone[patch[some]], whole) / np.maximum(np.bincount(line[some], minlength=whole), 1)
-        stays = (usual >= least) | \
-            ((usual >= PART_THIN * least) & (wider <= EVEN * thinner) & (share >= IN_PART))
+        other = usual
+        if middle is not None:
+            pairs, pair = _with_mirror_images(V[idx], N[idx], lab[idx], line[idx], whole, middle)
+            side = 2 * pair[line[some]] + ((V[some] - middle[0]) @ middle[1] > 0)
+            other = _usual_widths(wide, side, 2 * pairs, 3 * reach)[:, 1].reshape(-1, 2).min(axis=1)[pair]
+        stays = _is_one_line(thinner, usual, wider, share, _extent(V, thin, line, whole), other, least, line_mm)
         on = on[stays[line[on[:, 0]]]]
         count, patch = patches(np.vstack([e, on]))
         settled[on.ravel()] = True
