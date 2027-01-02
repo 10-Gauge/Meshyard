@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import (bambu, blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
-               printlog, printprep, progress, rig, sandbox, split, tools)
+               printlog, printprep, progress, rig, sandbox, shipfacts, split, tools)
 
 WEB = Path(__file__).parent / "web"
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -603,10 +603,11 @@ def make_handler(app: App):
                 if p == "/api/assets":
                     inst = app.install(q.get("channel"))
                     con = app.con(inst)
-                    total, rows = catalog.search(con, q.get("q", ""), q.get("category", ""), q.get("kind", ""),
+                    copies = q.get("copies", "1") != "0"  # 0: without the game's mission copies of ships
+                    total, rows = catalog.search(con, q.get("q", ""), q.get("category", ""), q.get("kind", ""), copies=copies,
                                                  limit=min(int(q.get("limit", 60)), 200),
                                                  offset=int(q.get("offset", 0)))
-                    return self.json({"total": total, "items": rows, "categories": catalog.categories(con)})
+                    return self.json({"total": total, "items": rows, "categories": catalog.categories(con, copies)})
                 m = re.fullmatch(r"/api/assets/(\d+)", p)
                 if m:
                     inst = app.install(q.get("channel"))
@@ -619,6 +620,13 @@ def make_handler(app: App):
                     if not a:
                         return self.json({"error": "not found"}, 404)
                     return self.json({"items": paints.ship_paints(inst, app.settings, a, log=lambda *_: None)})
+                m = re.fullmatch(r"/api/assets/(\d+)/facts", p)
+                if m:  # role, crew, speed and components, from the game data
+                    inst = app.install(q.get("channel"))
+                    a = catalog.get(app.con(inst), int(m.group(1)))
+                    if not a:
+                        return self.json({"error": "not found"}, 404)
+                    return self.json(shipfacts.facts(inst, a) if a.get("kind") == "entity" else {})
                 m = re.fullmatch(r"/api/assets/(\d+)/loadout", p)
                 if m:  # the weapon slots and what fits each
                     inst = app.install(q.get("channel"))

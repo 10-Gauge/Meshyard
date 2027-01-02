@@ -43,7 +43,7 @@ public sealed partial class BrowsePanel : UserControl
         try
         {
             var d = await s.Api.GetAsync("api/assets", ("channel", s.Channel), ("q", _query), ("category", _category),
-                ("kind", RawGeo.IsChecked == true ? "" : "entity"), ("offset", offset), ("limit", 100));
+                ("kind", RawGeo.IsChecked == true ? "" : "entity"), ("copies", RawGeo.IsChecked == true ? 1 : 0), ("offset", offset), ("limit", 100));
             var total = d.Long("total");
             if (offset == 0)
             {

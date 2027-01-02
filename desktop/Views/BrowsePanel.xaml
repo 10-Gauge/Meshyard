@@ -20,9 +20,9 @@
 
         <Grid Grid.Row="2" Margin="4,0,8,0">
             <TextBlock x:Name="CountText" Style="{StaticResource Secondary}" VerticalAlignment="Center" />
-            <CheckBox x:Name="RawGeo" Content="Raw geometry files" HorizontalAlignment="Right" MinWidth="0"
+            <CheckBox x:Name="RawGeo" Content="Show everything" HorizontalAlignment="Right" MinWidth="0"
                       Checked="RawGeo_Changed" Unchecked="RawGeo_Changed"
-                      ToolTipService.ToolTip="Also list the game's raw mesh files, not just named entities" />
+                      ToolTipService.ToolTip="Also list raw mesh files and the copies of ships the game makes for its missions" />
         </Grid>
 
         <ListView x:Name="Results" Grid.Row="3" SelectionMode="Single" SelectionChanged="Results_SelectionChanged" SingleSelectionFollowsFocus="False"

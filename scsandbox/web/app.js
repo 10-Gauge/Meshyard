@@ -184,7 +184,7 @@ async function search(reset) {
   let d;
   try {
     d = await api("/api/assets?" + qs({ channel: state.channel, q: state.q, category: state.category,
-      kind: $("rawgeo").checked ? "" : "entity", offset: state.offset, limit: 100 }));
+      kind: $("rawgeo").checked ? "" : "entity", copies: $("rawgeo").checked ? 1 : 0, offset: state.offset, limit: 100 }));
   } catch (e) {
     const inst = (state.installs || []).find((i) => i.channel === state.channel);
     const idx = inst && inst.index;

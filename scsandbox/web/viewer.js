@@ -41,6 +41,8 @@ export function createViewer(el, { onMessage } = {}) {
   let gridColors = [0x888888, 0x555555];
   let grid = new THREE.GridHelper(10, 10, ...gridColors);
   scene.add(grid);
+  // the cutaway cuts only the model's own materials, so the grid and floor stay whole
+  renderer.localClippingEnabled = true;
   let current = null, gridSize = 10, gridDivs = 10, home = null, loadSeq = 0, loading = false;
   camera.position.set(7, 4.5, 8.5);  // until a model frames the view
   controls.target.set(0, 0.5, 0);
@@ -86,6 +88,7 @@ export function createViewer(el, { onMessage } = {}) {
     loadSeq++;
     if (current) { scene.remove(current); current = null; }
     loading = false; pendingPeg = null; peg = null;
+    modelSize = null; applyCut();
     renderer.shadowMap.needsUpdate = true;  // or the model's shadow stays behind
     redraw();
   }
@@ -147,6 +150,7 @@ export function createViewer(el, { onMessage } = {}) {
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
       floorY = box.min.y;
       peg = null;
+      modelSize = size;
       const r = Math.max(size.x, size.y, size.z) || 1;
       current.position.sub(new THREE.Vector3(center.x, box.min.y, center.z));
       restPos = current.position.clone();
@@ -166,6 +170,7 @@ export function createViewer(el, { onMessage } = {}) {
       floor.scale.set(r * 3, r * 3, 1);
       floor.visible = true;
       renderer.shadowMap.needsUpdate = true;
+      applyCut();
       redraw();
       message(`${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} m`, true);
       if (pendingPeg) { const p = pendingPeg; pendingPeg = null; setPeg(p); }
@@ -187,6 +192,90 @@ export function createViewer(el, { onMessage } = {}) {
     });
   }
 
+  // The cutaway: the model sliced open along one direction, to look inside. at is how far
+  // along the model the cut is (0 to 1), flip shows the other half.
+  let modelSize = null;
+  const cut = { on: false, axis: "side", at: 0.5, flip: false };
+  const cutPlane = new THREE.Plane();
+  // it shines from the eye into the open half, which the hull keeps dark otherwise
+  const cutLight = new THREE.DirectionalLight(0xffffff, 1.6);
+  cutLight.visible = false;
+  camera.add(cutLight, cutLight.target);
+  cutLight.target.position.set(0, 0, -1);
+  scene.add(camera);
+  // direction through the model, where the model starts on it and how long it is
+  const cutSpan = () => cut.axis === "front" ? [new THREE.Vector3(0, 0, 1), -modelSize.z / 2, modelSize.z]
+    : cut.axis === "top" ? [new THREE.Vector3(0, 1, 0), 0, modelSize.y]
+    : [new THREE.Vector3(1, 0, 0), -modelSize.x / 2, modelSize.x];
+  const cutting = () => cut.on && !!modelSize && !standView;
+  function applyCut() {
+    const on = cutting(), planes = on ? [cutPlane] : null;
+    if (on) {
+      const [dir, start, length] = cutSpan(), where = start + length * cut.at;
+      if (cut.flip) cutPlane.set(dir, -where); else cutPlane.set(dir.negate(), where);
+    }
+    cutLight.visible = on;
+    if (current) current.traverse((o) => {
+      for (const m of o.isMesh ? [].concat(o.material) : []) {
+        if (!m.clippingPlanes === !planes) continue;
+        m.clippingPlanes = planes;
+        m.clipShadows = on;   // or the half that's gone still shades the inside
+        m.needsUpdate = true;
+      }
+    });
+    renderer.shadowMap.needsUpdate = true;
+    drawCutBar();
+    redraw();
+  }
+  function setCut(change) {
+    const turned = ("on" in change && change.on) || "axis" in change || "flip" in change;
+    Object.assign(cut, change);
+    if ("axis" in change) cut.at = 0.5;
+    applyCut();
+    if (cutting() && turned) {   // look into the cut
+      const r = Math.max(modelSize.x, modelSize.y, modelSize.z), side = cut.flip ? -1 : 1;
+      const from = { side: [1.45 * side, 0.3, 0.25], front: [0.35, 0.3, 1.45 * side], top: [0.3, 1.45 * side, 0.6] }[cut.axis];
+      controls.target.set(0, modelSize.y / 2, 0);
+      camera.position.set(...from).multiplyScalar(r).add(controls.target);
+      controls.update();
+    } else if ("on" in change && !change.on) resetView();
+  }
+
+  const bar = document.createElement("div");
+  bar.className = "cutbar";
+  if (!document.getElementById("cutbar-style"))
+    document.head.append(Object.assign(document.createElement("style"), { id: "cutbar-style", textContent: CUTBAR_STYLE }));
+  const button = (text, tip, act) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = text; b.title = tip; b.onclick = act;
+    return b;
+  };
+  const cutOpen = button("Cutaway", "Slice the model open and look inside", () => setCut({ on: !cut.on }));
+  const cutAxes = Object.entries({ side: ["Side", "Cut from the left to the right"], front: ["Front", "Cut from the nose to the tail"],
+    top: ["Top", "Cut from the roof down, deck by deck"] }).map(([k, [text, tip]]) => {
+    const b = button(text, tip, () => setCut({ axis: k }));
+    b.dataset.axis = k;
+    return b;
+  });
+  const cutAt = Object.assign(document.createElement("input"), { type: "range", min: 2, max: 98, step: 0.5, title: "Where to cut" });
+  cutAt.setAttribute("aria-label", "Where to cut");
+  cutAt.oninput = () => setCut({ at: cutAt.value / 100 });
+  const cutText = document.createElement("span");
+  const cutFlip = button("Flip", "Show the other half", () => setCut({ flip: !cut.flip }));
+  bar.append(cutOpen, ...cutAxes, cutAt, cutText, cutFlip);
+  el.append(bar);
+  function drawCutBar() {
+    bar.hidden = !modelSize || standView;
+    const on = cutting();
+    for (const b of [...cutAxes, cutAt, cutText, cutFlip]) b.hidden = !on;
+    cutOpen.setAttribute("aria-pressed", on);
+    cutFlip.setAttribute("aria-pressed", cut.flip);
+    for (const b of cutAxes) b.setAttribute("aria-pressed", b.dataset.axis === cut.axis);
+    if (!on) return;
+    cutAt.value = cut.at * 100;
+    cutText.textContent = `${(cutSpan()[2] * cut.at).toFixed(1)} m`;
+  }
+
   // Where the print's stand peg will go (from /api/print/peg): the socket drawn in
   // orange through the hull, the post down to the floor in see-through blue. In the
   // stand view the whole stand is drawn as the export builds it (base, post, at the
@@ -196,6 +285,7 @@ export function createViewer(el, { onMessage } = {}) {
   function setStandView(on) {
     const was = standView;
     standView = !!on;
+    applyCut();
     if (!loading) setPeg(lastPeg);
     if (was && !standView) resetView();
   }
@@ -352,10 +442,24 @@ export function createViewer(el, { onMessage } = {}) {
     setGrid(gridSize, gridDivs);
   }
 
-  renderer.domElement.addEventListener("dblclick", resetView);  return { show, clear, resetView, setTheme, message, setPeg, setStandView, get loaded() { return !!current; } };
+  renderer.domElement.addEventListener("dblclick", resetView);
+  drawCutBar();
+  return { show, clear, resetView, setTheme, message, setPeg, setStandView, setCut, get loaded() { return !!current; } };
 }
 
 // A flat text label (stand view: which side is the front), height in model units.
+// shared by the browser page and the desktop app's pane, which have style sheets of their own
+const CUTBAR_STYLE = `
+.cutbar { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px;
+  padding: 4px; border-radius: 8px; background: #1c1f24e6; border: 1px solid #3a3f47; color: #e6e6e6; font-size: 13px; white-space: nowrap; }
+.cutbar[hidden], .cutbar [hidden] { display: none; }
+.cutbar button { all: unset; box-sizing: border-box; padding: 5px 10px; border-radius: 5px; cursor: pointer; }
+.cutbar button:hover { background: #ffffff14; }
+.cutbar button:focus-visible { outline: 2px solid #4cc2ff; }
+.cutbar button[aria-pressed="true"] { background: #ffffff24; color: #fff; }
+.cutbar input { width: clamp(70px, 18vw, 180px); margin: 0 6px; accent-color: #4cc2ff; }
+.cutbar span { min-width: 48px; font-variant-numeric: tabular-nums; }`;
+
 function textLabel(text, height) {
   const c = document.createElement("canvas");
   c.width = 512; c.height = 128;

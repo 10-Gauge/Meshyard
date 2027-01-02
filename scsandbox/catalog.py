@@ -308,9 +308,34 @@ def connect(install: Install) -> sqlite3.Connection:
     return con
 
 
+VEHICLES = ("spaceships", "groundvehicles")
+# Words in a record name that mark a copy the game makes of a ship for its missions,
+# events and tests: AEGS_Gladius_PU_AI_CRIM, DRAK_Caterpillar_Boarded_001.
+_COPY = re.compile(r"_(AI|PU|EA|Unmanned|Boarded|Hijacked|Derelict|Wreck|Template|TEMP|Test|Tutorial|Display|Mission"
+                   r"|NoInterior|Indestructible|Override|Swarm|Drug|Prison)(?=_|$)", re.I)
+
+
+def vehicle_copies(con: sqlite3.Connection) -> set[int]:
+    """Vehicles that only repeat another one under the same name. A ship the game has in
+    mission versions alone keeps one of them, so no name goes missing."""
+    named: dict[tuple, list] = {}
+    for r in con.execute("SELECT id, record, name, category FROM assets WHERE kind = 'entity' AND category IN (?, ?)", VEHICLES):
+        named.setdefault((r[3], r[2].strip().lower()), []).append((r[0], r[1]))
+    out: set[int] = set()
+    for same in named.values():
+        copies = [x for x in same if _COPY.search(x[1])]
+        if len(copies) == len(same):
+            copies.remove(min(copies, key=lambda x: (len(x[1]), x[1])))
+        out.update(x[0] for x in copies)
+    return out
+
+
 def search(con: sqlite3.Connection, q: str = "", category: str = "", kind: str = "",
-           limit: int = 60, offset: int = 0) -> tuple[int, list[dict]]:
+           limit: int = 60, offset: int = 0, copies: bool = True) -> tuple[int, list[dict]]:
+    """copies: also list the game's mission copies of vehicles (see vehicle_copies)."""
     where, args = [], []
+    if not copies and (hide := vehicle_copies(con)):
+        where.append(f"id NOT IN ({','.join(map(str, sorted(hide)))})")
     for term in q.split():
         where.append("(name LIKE ? OR record LIKE ? OR manufacturer LIKE ? OR subcategory LIKE ?)")
         args += [f"%{term}%"] * 4
@@ -335,6 +360,8 @@ def get(con: sqlite3.Connection, asset_id: int) -> dict | None:
     return dict(r) if r else None
 
 
-def categories(con: sqlite3.Connection) -> list[dict]:
+def categories(con: sqlite3.Connection, copies: bool = True) -> list[dict]:
+    hide = set() if copies else vehicle_copies(con)
+    clause = f"WHERE id NOT IN ({','.join(map(str, sorted(hide)))}) " if hide else ""
     return [dict(r) for r in con.execute(
-        "SELECT category, COUNT(*) AS n FROM assets GROUP BY category ORDER BY category")]
+        f"SELECT category, COUNT(*) AS n FROM assets {clause}GROUP BY category ORDER BY category")]
