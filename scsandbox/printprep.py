@@ -702,6 +702,9 @@ class SurfacePaint:
         that differs from everything around it, so that windows show on any hull; points
         are where the seen colors are, to tell what lies around the glass."""
         weight = np.bincount(seen, weights=area, minlength=len(self.colors))
+        every = np.where(self.glass, 0.0, weight)
+        gone = self._dots(every)
+        weight = np.where(gone, 0.0, weight)
         hull = np.where(self.glass, 0.0, weight)
         glass = colors > 1 and hull.sum() > 0 and weight[self.glass].sum() >= GLASS_MIN_MM2
         if not glass:
@@ -750,13 +753,24 @@ class SurfacePaint:
             centers, lab = self._with_glass(centers, lab, weight, around, slot)
         centers, lab, slot = self._colors_first(centers, lab, hull, slot if glass else None, colors)
         k = len(centers)
-        centers, self.odd = self._untinted(centers, lab, hull)
+        centers, self.odd = self._untinted(centers, lab, every)
         order = np.argsort(-np.bincount(lab, weights=weight, minlength=k))   # most area first
         rank = np.empty(k, int)
         rank[order] = np.arange(k)
         self.slot = rank[lab]
         self.hexes = ["#%02X%02X%02X" % tuple(int(round(v)) for v in centers[j]) for j in order]
         self.glass_filament = int(rank[slot]) if glass else None
+
+    def _dots(self, weight) -> np.ndarray:
+        """Which source colors there is next to nothing of, with all that look about like them:
+        the 600i's red lamps, 1 mm2 in all, had the sixth filament and none of them was printed."""
+        L, used = _lab(self.colors), np.flatnonzero(weight > 0)
+        alike = np.linalg.norm(L[used, None] - L[None, used], axis=2) < OTHER_DE
+        gone = np.zeros(len(L), bool)
+        gone[used] = alike @ weight[used] < min(BLENDED_MIN_MM2, DOT_SHARE * weight.sum())
+        for ids in self.pattern_colors:
+            gone[ids] = False
+        return gone
 
     def _reduce(self, weight: np.ndarray, colors: int):
         """(filament colors, filament of each source color, how many) by k-means."""
@@ -1230,6 +1244,7 @@ TINT_DE = 10.0           # a color in a filament this far off in hue or depth (a
 SHADE_L = 25.0           # ...to one of its own kind that isn't lighter or darker than it by more than this
 OTHER_DE = 20.0          # this far off it is another color, not another shade: small parts blend in instead
 BLENDED_MIN_MM2 = 2.0    # ...and with this much of it all together that is worth telling
+DOT_SHARE = 1e-4         # ...less than this share of the model gets no filament at all
 BLEND_REACH = 4.0        # ...as far as this many times the size of a triangle around them
 COLOR_STARTS = 24        # tries at picking the filament colors, the closest one is kept
 GLASS_OWN_SHARE = 0.1    # tinted glass sets the glass color from this share of all the glass up

@@ -2071,6 +2071,20 @@ def test_a_thin_blue_accent_gets_a_filament_and_the_windows_do_not_take_it():
         assert (slot[gray] != slot[(50, 50, 50)]) and (colors == 3 or slot[gray] != slot[(172, 172, 172)])
 
 
+def test_a_few_red_lamps_do_not_take_a_filament():
+    """The 600i has 1 mm2 of red lamps in all: at six colors they had a filament and nothing was printed in it."""
+    shares = {(172, 172, 172): 31473, (50, 50, 50): 25600, (110, 110, 110): 813, (231, 231, 231): 639, (50, 126, 183): 300,
+              (223, 223, 223): 245, (75, 75, 75): 104, (79, 79, 79): 99, (143, 141, 136): 66, (185, 113, 83): 4, (252, 22, 22): 1.1}
+    paint = printprep.SurfacePaint.__new__(printprep.SurfacePaint)
+    paint.colors, paint.pattern_colors, paint.glass = np.array(list(shares), float), [], np.zeros(len(shares), bool)
+    red = list(shares).index((252, 22, 22))
+    for size, own in ((1.1, False), (40.0, True)):
+        area = np.array([*list(shares.values())[:-1], size], float)
+        paint.choose_filaments(np.arange(len(shares)), area, 6)
+        assert (np.abs(paint.colors[red] - [int(paint.hexes[paint.slot[red]][i:i + 2], 16) for i in (1, 3, 5)]).max() < 5) == own
+        assert paint.odd[red] != own            # without one they take the color around them
+
+
 def test_a_little_brown_does_not_take_the_filament_of_light_gray():
     """The red 300i at four colors, one of them for the windows: some brown had a filament, while
     its light gray missiles were printed in one dark gray with everything black."""
