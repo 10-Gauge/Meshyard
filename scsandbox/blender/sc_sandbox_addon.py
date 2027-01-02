@@ -177,6 +177,8 @@ def can_open_package(blend):
     bringing the sandbox into that one takes seconds, as long as the sandbox is the smaller."""
     if bpy.data.filepath:  # a file of the user's own, which has to stay the open one
         return False
+    if any(o.get("starbreaker_package_root") for o in bpy.data.objects):
+        return False  # bringing a ship over that way takes minutes: link_package_scene() doesn't
     if bpy.context.mode != "OBJECT" or any(i.is_dirty and i.type == "IMAGE" for i in bpy.data.images):
         return False  # painted pictures that aren't saved would be lost
     with bpy.data.libraries.load(blend, link=True) as (src, _):
