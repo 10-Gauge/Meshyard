@@ -885,9 +885,60 @@ def test_the_tint_says_what_color_a_shiny_paint_is():
     assert look("000000", "656565") == [0.0] * 3             # paints named black
     assert look("2F2F2F", "3F4A56")[2] > 0.1                 # Hornet Silver Bluesilver's patches
     emerald = look("000000", "1C4E34")                       # Constellation Emerald: dark green, not black
-    assert emerald[1] > 0.01 > emerald[0]
-    orange = look("212121", "532F03")                        # Zeus: black under an orange shine
-    assert max(orange) < 0.04
+    assert 0.1 > emerald[1] > 0.06 > 4 * emerald[0]
+    for spec in ("532F03", "462600", "5F360A"):              # the Best in Show 2955 ships: golden brown in
+        brown = look("212121", spec)                         # the game, near black here (Zeus, Polaris, Asgard)
+        assert 0.08 < brown[0] < 0.2 and brown[0] > 2 * brown[1] > 2 * brown[2]
+
+
+def test_a_pure_color_in_the_shine_alone_is_the_paint():
+    trim = paints._finish_color([0.0] * 3, [0.044, 0.007, 0.004])        # Prowler Luminary: red, was black
+    assert trim[0] > 0.1 and trim[0] > 5 * trim[1]
+    teal = paints._finish_color([0.003, 0.019, 0.041], [0.002, 0.022, 0.030])    # its hull
+    assert teal[2] > 0.08 and teal[2] > 1.5 * teal[1] > 5 * teal[0]
+    red = paints._finish_color([0.031, 0.002, 0.002], [0.07, 0.001, 0.001])      # Aurora SE: still dark
+    assert 0.1 < red[0] < 0.17
+    gray = [0.032] * 3
+    assert paints._finish_color(gray, [0.017, 0.031, 0.042]) == gray     # a Hornet's gray under a bluish gloss
+
+
+def test_a_paint_with_a_second_color_keeps_its_own_and_shines_in_the_other():
+    """The Stingray Marina: blue with a gold shine. Mixed it was only a lighter blue."""
+    blue, gold = [0.033, 0.1, 0.165], [0.216, 0.112, 0.023]
+    assert paints._finish_color(blue, gold) == blue and not paints._metal_paint(blue, gold)
+    doc, m = {}, {"pbrMetallicRoughness": {"roughnessFactor": 0.9}}
+    paints._set_gloss(doc, m, blue, gold)
+    shine = m["extensions"]["KHR_materials_specular"]["specularColorFactor"]
+    assert shine[0] > 1.5 * shine[1] > 5 * shine[2] and m["pbrMetallicRoughness"]["roughnessFactor"] < 0.5
+    assert doc["extensionsUsed"] == ["KHR_materials_specular"]
+    plain = {"pbrMetallicRoughness": {}}
+    paints._set_gloss({}, plain, blue, [0.044] * 3)
+    assert "extensions" not in plain
+
+
+def test_a_black_layer_without_a_picture_stays_black():
+    """The Cyclone's carbon fiber: a light gray tint over a layer that is black by itself."""
+    def sm(own, **more):
+        return {"layer_manifest": [{"authored_attributes": [{"name": "TintColor", "value": "0.7,0.7,0.7"}],
+                                    "layer_snapshot": {"diffuse": own, "metallic": 0.0}, **more}]}
+    assert max(paints._layer_tint(sm([0.017] * 3))) < 0.02
+    assert paints._layer_tint(sm([1.0] * 3)) == [0.7] * 3
+    assert paints._layer_tint(sm([0.017] * 3, diffuse_export_path="panel.png")) == [0.7] * 3
+
+
+def test_a_decal_the_game_hides_is_left_out():
+    """The Cyclone's sponsor logos have no opacity: only the racing models show them."""
+    decal = {"decoded_feature_flags": {"has_decal": True}, "authored_attributes": [{"name": "Shader", "value": "Illum"}]}
+    assert paints._unseen_decal(decal)
+    decal["authored_attributes"].append({"name": "Opacity", "value": "1"})
+    assert not paints._unseen_decal(decal)
+    assert not paints._unseen_decal({"authored_attributes": [{"name": "Shader", "value": "Illum"}]})
+
+
+def test_a_stencil_with_a_color_of_its_own_is_paint():
+    """The Stingray Marina's copper stripes, whose shine alone is green."""
+    sm = {"public_params": {"StencilTintOverride": 0, "StencilDiffuseColor": "0.39,0.13,0.068", "StencilSpecularColor": "0.53,1,0.43"}}
+    assert paints._stencil_specs(sm) is None and paints._stencil_paints(sm)[0][0] == 0.39
 
 
 def test_a_faint_stencil_shows_under_an_iridescent_finish():
