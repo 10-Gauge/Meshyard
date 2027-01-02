@@ -896,3 +896,17 @@ def test_a_pin_hole_keeps_a_skin_over_its_end():
     split._settle(g, best, split._Mirror(np.array([0, 1.0, 0]), 0.0))
     assert one.at[2] == 15 and one.up == 6 and abs(one.down - 5.5) <= 0.5
     assert abs(best[3].down - 3.5) <= 0.5 and best[3].cones[1] <= 1.4
+
+
+@pytest.mark.parametrize("start", [0, 1, 2, 3])
+def test_an_item_reaches_its_cut_whatever_cell_the_coarse_look_starts_at(start):
+    from types import SimpleNamespace
+    p = 0.25
+    g = SimpleNamespace(pitch=p, origin=np.zeros(3), v=np.ones((20, 20, 40), bool))
+    box = (slice(0, 20), slice(0, 20), slice(start, 40))
+    mask = np.zeros((20, 20, 40 - start), bool)
+    low = start + 2 * int(np.ceil((5.1 / p - 1 - start) / 2))     # the first block of two with its middle over the cut
+    mask[4:16, 4:16, low - start:] = True
+    split._down_to(g, box, mask, np.zeros_like(mask), np.array([0, 0, 1.0]), 5.1, 2)
+    first = np.argmax(mask[10, 10]) + start
+    assert 0 <= (first + 0.5) * p - 5.1 < p and mask[10, 10, first - start:].all() and not mask[2, 2].any()

@@ -930,6 +930,22 @@ def _room_for(g, pin: Pin) -> tuple[float, float]:
     return out[0], out[1]
 
 
+def _down_to(g, box, mask: np.ndarray, gap: np.ndarray, axis, offset: float, cells: int) -> None:
+    """Fill an item's mask up to its cut, over at most this many cells."""
+    p = g.pitch
+    corner = g.origin + np.array([s.start for s in box]) * p
+    from scipy import ndimage
+    at = np.argwhere(mask & ~ndimage.binary_erosion(mask))
+    h = (corner + (at + 0.5) * p) @ axis - offset
+    at = at[(h > 0) & (h < (cells + 1) * p)]
+    for t in np.arange(0.5, cells + 0.6, 0.5):
+        i = np.floor(at + 0.5 - axis * t + 1e-6).astype(int)
+        ok = ((i >= 0) & (i < np.array(mask.shape))).all(axis=1) & ((corner + (i + 0.5) * p) @ axis >= offset)
+        i = i[ok]
+        i = i[g.v[box][i[:, 0], i[:, 1], i[:, 2]] & ~gap[i[:, 0], i[:, 1], i[:, 2]]]
+        mask[i[:, 0], i[:, 1], i[:, 2]] = True
+
+
 def _joint_at(g, parts, site: _Site, best, opts) -> Joint:
     """The item taken off at a cut that _search found."""
     cost, axis, offset, pin, turns, down, second = best
@@ -938,6 +954,9 @@ def _joint_at(g, parts, site: _Site, best, opts) -> Joint:
     near = _look_around(g, mine, parts, box, fine) if fine != site.q else site.near
     mask, gap, left, raised = [_as_fine(v, fine, g.v[box])
                                for v in _take_off(near, axis, offset, pin, pin_wall(opts), item["kind"] == "engine")]
+    if fine > 1:                # the lowest coarse cells can end a little above the cut
+        _down_to(g, box, mask, gap, axis, offset, fine)
+        left &= ~mask
     if raised.any() and axis @ down < -0.7:             # its cut face isn't its flat side then
         down = _best_side(mask | raised, np.eye(3), flat=False)
     return Joint(item, axis, offset, pin, box, mask, gap, left, down, {id(m) for _, m in mine}, turns, cost, second=second,
@@ -960,6 +979,8 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
     rates = [_rate_cuts(t, s, v.look(site.shell), step) for (t, s), v, site in zip(sides, views, sites)]
     cost = np.max([0.7 * c["lost"] + c["through"] + 0.5 * c["touch"] + 0.3 * c["close"] + 0.8 * c["stuck"] - 0.25 * c["flat"]
                    for c in rates], axis=0) - bonus
+    if two:             # a slice of a large engine left on the hull is plain to see
+        cost = cost + 0.8 * np.max([c["lost"] for c in rates], axis=0)
     c = {k: np.max([x[k] for x in rates], axis=0) for k in ("lost", "touch", "stuck")}
     t, s = (np.logical_and.reduce(v) for v in zip(*sides))      # what is there on both
     spot = None
@@ -991,14 +1012,15 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
     first = min((w[0] for w in ways), default=0.0)
     radii = tuple(r for r in (*PIN_RADII, FILAMENT_R) if like is None or r <= like[1] + 1e-6)
     # a peg goes deeper where that costs little: a short one hardly holds
-    tries = [(1.6, ()), (1.2, ())]
+    # nor does a large engine on a thin plate
+    tries = [*([(3.0, ())] if two else []), (1.6, ()), (1.2, ())]
     if pegs:
         strong = tuple(r for r in pegs if r > 0.7) or pegs
         thin = (THIN_PEG,) if THIN_PEG >= wall else ()
         tries = [(3.0, strong), (1.6, strong), (1.6, pegs), *([(1.6, thin)] if thin else []), (1.2, pegs), *tries]
     for least, some in tries:
         for rank, k, room, middle in sorted(ways, key=lambda w: w[:2]):
-            if some and least > 1.2 and rank > first + 0.1:
+            if (some and least > 1.2 or least > 2) and rank > first + 0.1:
                 break
             if k not in rooms:
                 for mine, all_ in sides:
@@ -1037,6 +1059,7 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
     """The pin, or two well apart instead of it where the seat has room, so that a large item
     can't turn. (None as the second: there's room for one only.)"""
     U, W = np.meshgrid(*view.lines[:2], indexing="ij")
+    best = None
     for r in (q for q in (*PIN_RADII, FILAMENT_R) if 0.5 * pin.r <= q <= pin.r):
         at = np.argwhere(room >= r + PIN_GAP + max(PIN_WALL, holes[-1]))
         if pin.boss or len(at) < 2:
@@ -1052,8 +1075,12 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
                 if end:
                     ends.append(end)
                     break
-        if len(ends) == 2 and np.linalg.norm(ends[0].at - ends[1].at) >= 4 * ends[0].r:
-            return tuple(sorted(ends, key=travel, reverse=True))
+        if len(ends) == 2:
+            apart = float(np.linalg.norm(ends[0].at - ends[1].at))
+            if apart >= 4 * r and (best is None or apart * r ** 0.5 > best[0]):
+                best = apart * r ** 0.5, sorted(ends, key=travel, reverse=True)
+    if best:
+        return best[1][0], best[1][1]
     return pin, None
 
 
