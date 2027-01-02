@@ -261,8 +261,8 @@ def test_fleck_stencils_color_the_marked_areas_and_make_them_metal(tmp_path):
     col, mr = paints.stencil_flecks(tmp_path / "m.png", [0.03, 0.03, 0.03, 1], colors, opacity)
     c = np.asarray(Image.open(io.BytesIO(col)))
     m = np.asarray(Image.open(io.BytesIO(mr)))
-    assert c[0, 0, 0] > 200 and c[3, 0, 0] < 60          # pink flecks over dark paint
-    assert m[0, 0, 2] == 255 and m[3, 0, 2] == 0         # metal only where marked
+    assert c[0, 0, 0] > 200 and c[-1, 0, 0] < 60          # pink flecks over dark paint
+    assert m[0, 0, 2] == 255 and m[-1, 0, 2] == 0         # metal only where marked
 
 
 def _stencil_png(path, blue, green):
@@ -307,8 +307,25 @@ def test_other_tint_override_stencils_lay_each_channel_in_its_paint(tmp_path):
     _stencil_png(tmp_path / "s.png", [(0, 1)], [(1, 0), (1, 1)])
     cols = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     img = np.asarray(Image.open(io.BytesIO(paints.stencil_palette(tmp_path / "s.png", [0.5, 0.5, 0.5], cols, 1.0))))
+    img = img[2::4, 2::4]                                # enlarged four times
     assert list(img[0, 1]) == [0, 0, 255] and list(img[1, 0]) == [0, 255, 0]
     assert list(img[3, 0]) == [188, 188, 188]
+
+
+def test_a_stencil_drawn_as_soft_slopes_paints_clear_stripes(tmp_path):
+    import io
+
+    import numpy as np
+    from PIL import Image
+    # a slope across the whole width, as in the Prowler Ocellus' stripes: cut at half
+    mask = np.zeros((8, 256, 4), np.uint8)
+    mask[..., 3] = 255
+    mask[..., 0] = np.arange(256)
+    Image.fromarray(mask, "RGBA").save(tmp_path / "s.png")
+    cols = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    img = np.asarray(Image.open(io.BytesIO(paints.stencil_palette(tmp_path / "s.png", [0.5, 0.5, 0.5], cols, 1.0))))
+    row = img[16]
+    assert list(row[110 * 4]) == [188, 188, 188] and list(row[130 * 4]) == [255, 0, 0]
 
 
 def test_panel_tint_scales_its_palette_color():
@@ -483,6 +500,25 @@ def _metal(**snap):
     return {"layer_manifest": [{"layer_snapshot": {"diffuse": [0, 0, 0], "specular": [0.25] * 3, **snap},
                                 "authored_attributes": [{"name": "PaletteTint", "value": "0"},
                                                         {"name": "TintColor", "value": "0.012,0.007,0.006"}]}]}
+
+
+def test_chrome_toned_down_by_its_own_material_is_dark_steel():
+    """The lattice around the Prowler's cockpit was white."""
+    sm = _metal(specular=[1.0] * 3, metallic=1.0)
+    sm["layer_manifest"][0]["authored_attributes"][1]["value"] = "0.305,0.305,0.305"
+    assert paints._tinted_chrome(sm) is None        # (a tint alone says nothing)
+    sm["authored_attributes"] = [{"name": "Specular", "value": "1,1,1"}]
+    assert paints._tinted_chrome(sm) is None
+    sm["authored_attributes"][0]["value"] = "0.305,0.305,0.305"
+    assert paints._tinted_chrome(sm) == pytest.approx([0.305] * 3)
+
+
+def test_a_faint_pure_shine_on_metal_is_the_paint():
+    """The Luminary's teal panels were almost black."""
+    teal = paints._metal_color([0.0027, 0.0194, 0.0409], [0.0021, 0.0222, 0.0296])
+    assert 0.05 < teal[1] < teal[2] < 0.25 and teal[0] < 0.02
+    for color, spec in (([0.0] * 3, [0.3, 0.02, 0.005]), ([0.02] * 3, [0.04] * 3), ([0.11, 0.04, 0.04], [0.33, 0.024, 0.0056])):
+        assert paints._metal_color(color, spec) == pytest.approx(spec)
 
 
 def test_bare_metal_shows_its_spec_not_its_dark_tint_or_grease_texture():

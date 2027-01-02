@@ -11,7 +11,7 @@ export function createViewer(el, { onMessage } = {}) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   // film-style tone mapping: bright panels roll off instead of clipping to white
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.85;
+  renderer.toneMappingExposure = EXPOSURE;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   // nothing in the scene moves: work the shadows out once per model, not every frame
@@ -25,7 +25,7 @@ export function createViewer(el, { onMessage } = {}) {
   const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100000);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.5));
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.2));
   const sun = new THREE.DirectionalLight(0xfff4e8, 2.4);
   sun.position.set(3, 5, 4);
   sun.shadow.mapSize.set(2048, 2048);
@@ -164,6 +164,7 @@ export function createViewer(el, { onMessage } = {}) {
       const box = tightBox(current);
       if (box.isEmpty()) { message("The exported model has no visible geometry."); return; }
       tintGlass(current);
+      renderer.toneMappingExposure = EXPOSURE * adapt(current);
       // A ship is thousands of separate parts (26,000 on a Carrack), one draw call each:
       // big ships crawled. Parts that share a material become one mesh.
       if (meshes > MERGE_MIN_MESHES) current = mergeByMaterial(current);
@@ -588,7 +589,9 @@ function tune(m) {
   const shader = attr("Shader"), surface = attr("SurfaceType");
   const layers = (ud.layers || []).map((l) => l.path || "").join(" ");
   const painted = /paint|plastic|rubber|fabric|leather|tile/i.test(m.name + " " + layers);
-  if (shader === "DisplayScreen") {
+  if (ud.game_look) {
+    // lit as in the game already: paint, shine and smoothness apart (paintlook.py)
+  } else if (shader === "DisplayScreen") {
     // screens show what the game draws at run time; the export only has their pixel
     // grid (a bright blue pattern), so show them switched off
     m.map = null; m.emissiveMap = null;
@@ -634,6 +637,7 @@ function sheen(m, { size, rgb, strength, reach, deep }) {
   const map = new THREE.DataTexture(px, size, size);
   map.magFilter = map.minFilter = THREE.LinearFilter;
   map.needsUpdate = true;
+  if (m.userData.game_look) return shineSheen(m, map, strength, reach);
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, { sheenColors: { value: map }, sheenStrength: { value: strength },
       sheenDepth: { value: deep ? 0.73 : 0.4545 },
@@ -643,11 +647,29 @@ function sheen(m, { size, rgb, strength, reach, deep }) {
         float headOn = saturate(dot(normal, normalize(vViewPosition)));
         vec3 glow = pow(texture2D(sheenColors, clamp(headOn * sheenReach, 0.03, 0.97)).rgb, vec3(2.2));
         vec3 turned = pow(glow / 0.2176, vec3(sheenDepth));
+        vec3 own = diffuseColor.rgb / max(max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b)), 1e-4);
         diffuseColor.rgb *= max(vec3(0.0), mix(vec3(1.0), turned, sheenStrength));
-        diffuseColor.rgb += 0.06 * sheenStrength * (glow - min(glow.r, min(glow.g, glow.b)));
+        diffuseColor.rgb += 0.06 * sheenStrength * own * (glow - min(glow.r, min(glow.g, glow.b)));
         #include <lights_physical_fragment>`);
   };
   m.customProgramCacheKey = () => "sheen";
+}
+
+// The same where the paint and its shine are apart (paintlook.py): the game turns only the
+// shine, up to three times as strong in the gradient's own color. The gradient's far corner
+// is the surface seen head on, and it runs to the near one toward the edges.
+function shineSheen(m, map, strength, reach) {
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { sheenColors: { value: map }, sheenStrength: { value: strength },
+      sheenReach: { value: new THREE.Vector2(reach[0], reach[1]) } });
+    shader.fragmentShader = `uniform sampler2D sheenColors;\nuniform float sheenStrength;\nuniform vec2 sheenReach;\n${shader.fragmentShader}`
+      .replace("#include <lights_physical_fragment>", `#include <lights_physical_fragment>
+        float facing = saturate(dot(normal, normalize(vViewPosition)));
+        vec2 at = (1.0 - 0.7071 * sqrt(1.0 - facing * facing)) * sheenReach;
+        vec3 turn = pow(texture2D(sheenColors, clamp(at, 0.03, 0.97)).rgb, vec3(2.2));
+        material.specularColor *= max(vec3(0.0), 1.0 + 3.0 * sheenStrength * (turn - 0.25));`);
+  };
+  m.customProgramCacheKey = () => "shine-sheen";
 }
 
 // Windows that would look like the hull around them (the Alpha Wolf's are black on black,
@@ -662,6 +684,9 @@ const GLASS_NAME = /glass|windshield|windscreen|(^|[_ ])windows?([_ ]|$)/i;   //
 const NOT_GLASS = /frit|frame|trim|seal|rubber|decal|glassfib|fib(er|re)glass|around|paint/i;
 // what can't be seen from outside says nothing about the hull (HIDDEN_SURFACE in printprep.py)
 const INSIDE = /internal|interior|(^|[_\s])dmg|damage|_int_|\/int_|cockpit_int/i;
+// ships with a separate material file for the outside (the 600i): the rooms behind the glass are
+// in the other one, and their floors and furniture turned its black nose window blue
+const OUTSIDE = /_exterior_mtl_/i;
 const NOT_WINDOW = /mirror|(^|[^d])screen|holo|(^|_)hud(_|$)|monitor|rtt_/i;
 function isGlass(m) {
   const family = (m.userData.semantic && m.userData.semantic.shader_family) || "";
@@ -687,6 +712,8 @@ function tintGlass(root) {
     else if (!small && !o.material.transparent && !INSIDE.test(`${o.name} ${o.material.name}`)) rest.push(o);
   });
   if (!panes.length) return;
+  if (panes.some((o) => OUTSIDE.test(o.material.name)))
+    for (const list of [panes, rest]) list.splice(0, list.length, ...list.filter((o) => OUTSIDE.test(o.material.name)));
   const cell = (v) => `${Math.floor(v.x / GLASS_AROUND)},${Math.floor(v.y / GLASS_AROUND)},${Math.floor(v.z / GLASS_AROUND)}`;
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), mid = new THREE.Vector3();
   // every so many triangles of a mesh is plenty: visit(corner a, middle, area)
@@ -746,14 +773,37 @@ function tintGlass(root) {
   }
 }
 
+// The game's camera opens up for dark things as an eye does, which is why a black ship with a
+// teal shine looks teal there and not black. How much brighter to show a model: nothing for
+// one of everyday colors, up to ADAPT_MOST for the darkest paints.
+const EXPOSURE = 0.85;
+const ADAPT_FROM = 0.12;      // paint reflecting less light than this on average (0-1) is brought up
+const ADAPT_POWER = 0.4;      // how far the camera goes along: 1 would show every model equally bright
+const ADAPT_MOST = 1.9;
+function adapt(root) {
+  let light = 0, total = 0;
+  root.traverse((o) => {
+    const shown = o.isMesh && o.visible && !Array.isArray(o.material) && o.material.userData.game_look && o.material.userData.shown_color;
+    const box = shown && !INSIDE.test(`${o.name} ${o.material.name}`) && tightGeometryBounds(o.geometry);
+    if (!box) return;
+    // the size of its box stands in for a part's surface: cheap, and only the average counts
+    const s = box.getSize(new THREE.Vector3()).multiplyScalar(o.matrixWorld.getMaxScaleOnAxis());
+    const area = s.x * s.y + s.y * s.z + s.z * s.x;
+    light += area * (0.2126 * shown[0] + 0.7152 * shown[1] + 0.0722 * shown[2]);
+    total += area;
+  });
+  if (!total) return 1;
+  return Math.min(ADAPT_MOST, Math.max(1, Math.pow(ADAPT_FROM / Math.max(light / total, 1e-3), ADAPT_POWER)));
+}
+
 // A photo studio for reflections: a dim room with a big soft light overhead and two
 // strip lights at the sides, blurred into an environment map once at startup.
 function studio() {
   const room = new THREE.Scene();
   const box = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10),
-    new THREE.MeshBasicMaterial({ color: 0x3a3d42, side: THREE.BackSide }));
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 0.405, 0.415), side: THREE.BackSide }));
   room.add(box);
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshBasicMaterial({ color: 0x1c1d20 }));
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.15, 0.15, 0.155) }));
   floor.rotation.x = -Math.PI / 2; floor.position.y = -4.99;
   room.add(floor);
   const panel = (w, h, color, pos, look) => {

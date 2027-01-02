@@ -52,15 +52,16 @@ def _slot(sm: dict, slot: str) -> str | None:
                  if t.get("slot") == slot and t.get("export_path")), None)
 
 
-def _pixels(root: Path, rel: str | None):
+def _pixels(root: Path, rel: str | None, most: int = 256, size: tuple[int, int] | None = None):
     import numpy as np
     from PIL import Image
     if not rel:
         return None
     try:
         with Image.open(root / rel) as img:
-            img.thumbnail((256, 256))
-            return np.asarray(img.convert("RGB"), float) / 255.0
+            img.thumbnail((most, most))
+            img = img.convert("RGB")
+            return np.asarray(img.resize(size) if size else img, float) / 255.0
     except (OSError, ValueError):
         return None
 
@@ -212,6 +213,37 @@ def layered_look(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | N
     return color, shine, picture
 
 
+def atlas_layers(doc: dict, bin_: bytes, material: int, sm: dict, root: Path | None):
+    """(paint, shine) of a panel with two layers whose pictures are an atlas: the two colors
+    at every spot of the picture (h x w x 3, linear). None for panels of one look."""
+    import numpy as np
+    params, attrs = sm.get("public_params") or {}, _attrs(sm)
+    second, shine2 = _rgb(params.get("BlendLayer2DiffuseColor")), _rgb(params.get("BlendLayer2SpecularColor"))
+    first = _rgb(attrs.get("Diffuse"))
+    two, lit = _slot(sm, "TexSlot9"), _slot(sm, "TexSlot10")
+    if root is None or not layered(sm) or first is None or second is None or not two or not lit:
+        return None
+    at = spots(doc, bin_, material)
+    small = [_pixels(root, rel) for rel in (two, lit)]
+    if at is None or any(a is None for a in small) or max(float(picked(a, at).std(axis=0).max()) for a in small) <= ATLAS:
+        return None
+    w = blend(sm, root, vertex_alpha(doc, bin_, material))
+    size = None
+
+    def picture(rel: str | None):
+        nonlocal size
+        a = _pixels(root, rel, 1024, size)
+        if a is None:
+            return 1.0
+        size = size or (a.shape[1], a.shape[0])
+        return np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+
+    top = np.array(second) * picture(two), np.array(shine2 or [0.04] * 3) * picture(lit)
+    under = np.array(first) * picture(_slot(sm, "TexSlot1")), \
+        np.array(_rgb(attrs.get("Specular")) or [0.04] * 3) * picture(_slot(sm, "TexSlot4"))
+    return tuple((1 - w) * u + w * t for u, t in zip(under, top))
+
+
 def differs(a: list[float], b: list[float]) -> bool:
     return max(abs(x - y) for x, y in zip(_srgb(a), _srgb(b))) >= CLEAR
 
@@ -248,7 +280,7 @@ def spots(doc: dict, bin_: bytes, material: int, count: int = SPOTS):
     return np.einsum("nc,ncd->nd", at, np.concatenate(corners)[np.minimum(pick, len(total) - 1)])
 
 
-def _shown(a, at):
+def picked(a, at):
     """A picture's pixels at these spots, as the picture stores them."""
     import numpy as np
     h, w = a.shape[:2]
@@ -262,7 +294,7 @@ def average_seen(root: Path, rel: str, at) -> list[float]:
     a = _pixels(root, rel)
     if a is None or at is None:
         return _mean(root, rel)
-    c = _shown(a, at)
+    c = picked(a, at)
     return [float(v) for v in np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).mean(axis=0)]
 
 
@@ -271,4 +303,4 @@ def varied(doc: dict, bin_: bytes, material: int, sm: dict, root: Path) -> float
     an atlas holds many small pictures, a plain panel's is one even gray."""
     a = _pixels(root, _slot(sm, "TexSlot9") or _slot(sm, "TexSlot1"))
     at = spots(doc, bin_, material) if a is not None else None
-    return float(_shown(a, at).std(axis=0).max()) if at is not None else 0.0
+    return float(picked(a, at).std(axis=0).max()) if at is not None else 0.0
