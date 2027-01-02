@@ -134,13 +134,10 @@ public sealed partial class ComparePage : UserControl
             var ship = AssetItem.From(ships[i], _state!.Api);
             facts.Add(Facts.Lines(ships[i]["facts"]).ToDictionary(f => f.Section + "/" + f.Label));
             var head = new StackPanel { Spacing = 4, Margin = new Thickness(0, 0, 0, 8) };
-            head.Children.Add(new Border
-            {
-                Height = 130, CornerRadius = new CornerRadius(6),
-                Background = (Brush)Application.Current.Resources["ControlFillColorDefaultBrush"],
-                Child = ship.Picture != null ? new Image { Source = ship.Picture, Stretch = Stretch.Uniform }
-                    : new FontIcon { Glyph = ship.Glyph, FontSize = 28, Opacity = 0.4 },
-            });
+            var picture = new Grid { Height = 130, Style = Look("Well") };
+            picture.Children.Add(ship.Picture != null ? new Image { Source = ship.Picture, Stretch = Stretch.Uniform }
+                : new FontIcon { Glyph = ship.Glyph, FontSize = 28, Opacity = 0.4 });
+            head.Children.Add(picture);
             var top = new Grid();
             top.Children.Add(new TextBlock { Text = ship.Title, Style = Look("BodyStrongTextBlockStyle"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 32, 0) });
             var close = new Button

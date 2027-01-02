@@ -58,8 +58,7 @@ public sealed partial class SettingsPage : UserControl
 
     static Grid Row(string glyph, bool ok, string title, string sub, string? right)
     {
-        var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(12, 10, 12, 10), CornerRadius = new CornerRadius(4),
-                           Background = Res<Brush>("CardBackgroundFillColorSecondaryBrush") };
+        var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(12, 10, 12, 10), Style = Res<Style>("Well") };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

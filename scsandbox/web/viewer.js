@@ -497,7 +497,7 @@ export function createViewer(el, { onMessage, onPicture, onSaved } = {}) {
         const small = Object.assign(document.createElement("canvas"), { width: 448, height: 280 }), g = small.getContext("2d");
         g.imageSmoothingQuality = "high";
         g.drawImage(c, 0, 0, 448, 280);
-        return small.toDataURL("image/webp", 0.86);
+        return small.toDataURL("image/png");   // the Windows app shows WebP only with an extra from the store
       }, { bare: true });
       const { url } = await api("/api/picture", { record: about.record, paint: about.paint || "", data });
       if (onPicture) onPicture({ record: about.record, paint: about.paint || "", url });

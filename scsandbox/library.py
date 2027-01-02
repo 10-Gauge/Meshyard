@@ -16,7 +16,6 @@ from . import config
 
 RECENT = 60
 _PNG = b"\x89PNG\r\n\x1a\n"
-_WEBP = b"RIFF"
 _lock = threading.Lock()
 
 
@@ -81,16 +80,15 @@ def pictures_dir() -> Path:
     return config.home() / "pictures"
 
 
-def _picture(record: str, paint: str, ending: str) -> Path:
-    return pictures_dir() / _safe(record) / f"{_safe(paint)}{ending}"
+def _picture(record: str, paint: str) -> Path:
+    return pictures_dir() / _safe(record) / f"{_safe(paint)}.png"
 
 
 def save_picture(record: str, paint: str, data: bytes) -> Path:
     """Keep the 3D view's picture of a model in one paint ("" or "default" is how it comes)."""
-    ending = ".png" if data.startswith(_PNG) else ".webp" if data.startswith(_WEBP) and data[8:12] == b"WEBP" else ""
-    if not ending or len(data) > 4_000_000:
+    if not data.startswith(_PNG) or len(data) > 4_000_000:
         raise ValueError("not a picture the list can use")
-    f = _picture(record, paint, ending)
+    f = _picture(record, paint)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".tmp")
     tmp.write_bytes(data)
@@ -101,10 +99,8 @@ def save_picture(record: str, paint: str, data: bytes) -> Path:
 def picture_url(record: str, paint: str = "") -> str:
     """Where to get a picture, or "" when that model hasn't been opened yet. The address
     changes with the picture, so a new one shows right away."""
-    for ending in (".webp", ".png"):
-        f = _picture(record, paint, ending)
-        try:
-            return f"/files/picture/{f.parent.name}/{f.name}?v={int(f.stat().st_mtime * 1000)}"
-        except OSError:
-            continue
-    return ""
+    f = _picture(record, paint)
+    try:
+        return f"/files/picture/{f.parent.name}/{f.name}?v={int(f.stat().st_mtime * 1000)}"
+    except OSError:
+        return ""

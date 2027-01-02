@@ -107,7 +107,7 @@ class App:
         everything = q.get("everything") == "1"
         out = shelf.query(q.get("q", ""), q.get("group", ""), q.get("maker", ""), q.get("role", ""), q.get("crew", ""),
                           q.get("size", ""), records=only, everything=everything, sort=q.get("sort", ""),
-                          offset=max(int(q.get("offset", 0)), 0), limit=min(int(q.get("limit", 100)), 500))
+                          offset=max(int(q.get("offset", 0)), 0), limit=min(int(q.get("limit", 100)), 5000))
         loved = {r.lower() for r in faves}
         for it in out["items"]:
             it["picture"] = library.picture_url(it["record"])

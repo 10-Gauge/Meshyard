@@ -9,7 +9,8 @@ import traceback
 from pathlib import Path
 
 from PIL import ImageGrab
-from pywinauto import Desktop, keyboard
+import win32gui
+from pywinauto import Desktop, keyboard, mouse
 
 exe, out = sys.argv[1], Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -34,6 +35,12 @@ def find(title: str, kind: str, index: int = 0):
     return w
 
 
+def click(x: int, y: int) -> None:
+    """For what comes after the 3D view: the search for controls doesn't get past it."""
+    r = window().rectangle()
+    mouse.click(coords=(r.left + x, r.top + y))
+
+
 def step(name: str, wait: float = 1.5):
     def run(f):
         try:
@@ -47,18 +54,18 @@ def step(name: str, wait: float = 1.5):
     return run
 
 
-def tab(title: str, index: int = 0):
-    find(title, "ListItem", index).click_input()
+def tab(title: str):
+    find(title, "ListItem").click_input()
 
 
 try:
     step("start", 2)(lambda: find("Browse", "ListItem").wait("enabled", timeout=90))
     step("ship", 9)(lambda: find("Kestrel", "ListItem").click_input())
-    step("paint", 6)(lambda: find("Ember Livery", "ListItem").click_input())
+    step("paint", 6)(lambda: click(856, 896))
     step("heart")(lambda: find("Favorite", "Button").click_input())
-    step("loadout")(lambda: tab("Loadout"))
-    step("print")(lambda: tab("Print"))
-    step("export")(lambda: tab("Export"))
+    step("loadout")(lambda: click(1335, 106))
+    step("print")(lambda: click(1400, 106))
+    step("export")(lambda: click(1459, 106))
     step("gear")(lambda: find("Gear up", "Button").click_input())
     step("filters")(lambda: find("Filters", "Button").click_input())
     step("filters-closed", 0.5)(lambda: keyboard.send_keys("{ESC}"))
@@ -88,9 +95,7 @@ try:
     step("search-done", 8)(lambda: keyboard.send_keys("{DOWN}{ENTER}"))
 
     def small():
-        r = window().rectangle()
-        window().move_window(r.left, r.top, 1260, 760)
-    window().set_focus()
+        win32gui.MoveWindow(window().handle, 100, 40, 1260, 760, True)
     step("small", 3)(small)
 finally:
     app.kill()

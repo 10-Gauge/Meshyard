@@ -22,7 +22,9 @@ public sealed class AssetItem : Pictured
     public string Tag { get; init; } = "";
     public string Record { get; init; } = "";
     public string Maker { get; init; } = "";
-    public string Role { get; init; } = "";
+    string _role = "";
+    /// <summary>Known once the ships' facts have been read (see BrowsePanel.WaitForFacts).</summary>
+    public string Role { get => _role; set { if (Set(ref _role, value)) Raise(nameof(Detail)); } }
     public string Group { get; init; } = "";
     public string Category { get; init; } = "";
     public string Subcategory { get; init; } = "";
@@ -42,7 +44,7 @@ public sealed class AssetItem : Pictured
 
     public string Glyph => Views.BrowsePanel.GlyphOf(Group);
     public string Title => (UnderMaker && Short != "" ? Short : Name) + (Tag == "" ? "" : $" ({Tag})");
-    public string Detail => UnderMaker || Maker == "" ? (Role != "" ? Role : Maker != "" ? Maker : Labels.Category(Category)) : Role == "" ? Maker : $"{Maker} · {Role}";
+    public string Detail => UnderMaker ? Role : Maker == "" ? (Role != "" ? Role : Labels.Category(Category)) : Role == "" ? Maker : $"{Maker} · {Role}";
     public string Line => string.Join(" · ", new[] { Maker, Role }.Where(x => x != "").DefaultIfEmpty(Record));
 
     public override string ToString() => Title;  // accessible name of its list row

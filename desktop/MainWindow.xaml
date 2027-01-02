@@ -6,7 +6,7 @@
     xmlns:svc="using:Meshyard.Services"
     Title="Meshyard">
 
-    <Grid x:Name="Root">
+    <Grid x:Name="Root" KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="SearchAll_Invoked" />
         </Grid.KeyboardAccelerators>
@@ -30,7 +30,7 @@
                         <SelectorBarItem Text="Blender sandbox" Tag="blender" ToolTipService.ToolTip="Spawn assets into a Blender scene" />
                         <SelectorBarItem Text="Settings" Tag="settings" ToolTipService.ToolTip="Folders, tools, theme and print defaults" />
                     </SelectorBar>
-                    <AutoSuggestBox x:Name="SearchAll" Grid.Column="1" MaxWidth="360" HorizontalAlignment="Stretch" VerticalAlignment="Center" IsEnabled="False"
+                    <AutoSuggestBox x:Name="SearchAll" Grid.Column="1" Width="300" VerticalAlignment="Center" IsEnabled="False"
                                     QueryIcon="Find" PlaceholderText="Search everything (Ctrl+K)"
                                     TextChanged="SearchAll_TextChanged" QuerySubmitted="SearchAll_QuerySubmitted" />
                 </Grid>
@@ -46,7 +46,7 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <StackPanel Spacing="8">
+                <StackPanel>
                 <!-- a newer release on GitHub (checked each time the app opens) -->
                 <InfoBar x:Name="UpdateBar" Severity="Success" IsClosable="True"
                          Title="A new version is available">

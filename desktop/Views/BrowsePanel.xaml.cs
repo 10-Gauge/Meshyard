@@ -138,9 +138,18 @@ public sealed partial class BrowsePanel : UserControl
             for (var n = 0; n < 60; n++)
             {
                 await Task.Delay(5000);
-                var d = await _state!.Api.GetAsync("api/browse", ("channel", _state.Channel), ("limit", 1));
+                var d = await _state!.Api.GetAsync("api/browse", ("channel", _state.Channel), ("group", _group is "favorites" or "recent" or "files" ? "" : _group), ("limit", 1));
                 if (!d.Bool("facts_ready")) continue;
-                if (Shown.SelectedItem == null) Refresh();
+                ShowChoices(d);
+                // filled in where they are: a fresh list would jump back to its top
+                var all = new Dictionary<string, string>();
+                foreach (var group in new[] { "ships", "ground" })
+                {
+                    var ships = await _state.Api.GetAsync("api/browse", ("channel", _state.Channel), ("group", group), ("everything", 1), ("limit", 5000));
+                    foreach (var i in ships.Items("items")) all[i.Str("record")] = i.Str("role");
+                }
+                foreach (var i in _source ?? Enumerable.Empty<AssetItem>())
+                    if (all.TryGetValue(i.Record, out var role)) i.Role = role;
                 return;
             }
         }

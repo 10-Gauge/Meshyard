@@ -25,6 +25,13 @@
                 <Setter Property="CornerRadius" Value="{StaticResource OverlayCornerRadius}" />
             </Style>
 
+            <!-- A row or picture set into a pane (for rows made in code: a style follows the
+                 app's own theme setting, a brush looked up in code follows Windows) -->
+            <Style x:Key="Well" TargetType="Grid">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
+                <Setter Property="CornerRadius" Value="4" />
+            </Style>
+
             <Style x:Key="SectionHeader" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
                 <Setter Property="Margin" Value="0,18,0,8" />
             </Style>

@@ -988,7 +988,7 @@ public sealed partial class Inspector : UserControl
     void AddItemRow(JsonNode i)
     {
         var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(10, 8, 10, 8), CornerRadius = new CornerRadius(4),
-                              Background = (Brush)Application.Current.Resources["CardBackgroundFillColorSecondaryBrush"] };
+                              Style = (Style)Application.Current.Resources["Well"] };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var title = new TextBlock { Text = i.Str("label"), TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1047,7 +1047,7 @@ public sealed partial class Inspector : UserControl
         var name = p.Str("name");
         var thick = p.Num("thickness_mm");
         var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(10, 8, 10, 8), CornerRadius = new CornerRadius(4),
-                              Background = (Brush)Application.Current.Resources["CardBackgroundFillColorSecondaryBrush"] };
+                              Style = (Style)Application.Current.Resources["Well"] };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition());
