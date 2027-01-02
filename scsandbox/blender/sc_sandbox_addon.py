@@ -143,6 +143,7 @@ def import_glb(path, label):
     bpy.context.view_layer.objects.active = root
     bpy.context.view_layer.update()
     frame_view(new)
+    _undo_step(f"Spawn {label}")
     return root
 
 
@@ -211,6 +212,13 @@ def _mark_changed():
         settings.edit.undo_steps = steps
         settings.is_dirty = dirty
     return None
+
+
+def _undo_step(message):
+    """What runs from a timer leaves no steps of its own to go back to."""
+    with bpy.context.temp_override(**_view3d_override()):
+        if bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message=message)
 
 
 def _sidebar_tabs():
@@ -307,10 +315,130 @@ def open_package_scene(blend):
             pass
 
 
+def _without_number(name):
+    return re.sub(r"\.\d{3,}$", "", name)
+
+
+def link_package_scene(blend):
+    """Bring the ship into the open file in seconds. Appending has Blender go over everything
+    in the file for each block it makes local. Linking doesn't, and neither does a full copy
+    of the linked scene, which makes local copies of its objects and materials in one go.
+    Returns the ship's collections, or None with the file as it was."""
+    window = bpy.context.window_manager.windows[0]
+    shown, layer = window.scene, window.view_layer
+    edit, was_dirty = bpy.context.preferences.edit, bpy.context.preferences.is_dirty
+    copies = {p: getattr(edit, p) for p in dir(edit) if p.startswith("use_duplicate_")}
+    before = {lib.as_pointer() for lib in bpy.data.libraries}
+    older = {b.as_pointer() for kind in ("materials", "lights", "worlds") for b in getattr(bpy.data, kind)}
+    linked = new = None
+    done = False
+    try:
+        with bpy.data.libraries.load(blend, link=True) as (src, dst):
+            dst.scenes = list(src.scenes)
+        linked = next((s for s in dst.scenes if any(
+            c.name.startswith("StarBreaker") for c in s.collection.children)), None)
+        if linked is None:
+            return None
+        library = linked.library
+        for p in copies:  # the meshes stay in the export's own files
+            setattr(edit, p, p != "use_duplicate_mesh")
+        window.scene = linked
+        with bpy.context.temp_override(window=window):
+            bpy.ops.scene.new(type="FULL_COPY")
+        new = window.scene
+        window.scene = shown
+        window.view_layer = layer
+        if new in (shown, linked) or len(new.objects) != len(linked.objects):
+            raise RuntimeError("the scene wasn't copied")
+        # Lists of materials kept on the side (StarBreaker's paint list) still name the linked ones
+        twins = {}
+        for old, own in zip(linked.objects, new.objects):
+            if _without_number(old.name) != _without_number(own.name) or own.library is not None:
+                raise RuntimeError("the copied ship doesn't match")
+            for a, b in zip(old.material_slots, own.material_slots):
+                if a.material is not None and a.material != b.material:
+                    twins[a.material] = b.material
+        colls = [c for c in new.collection.children if c.name.startswith("StarBreaker")]
+        keep = {c: c.use_fake_user for c in colls}
+        for c in colls:
+            c.use_fake_user = True  # keeps it until it is linked into the sandbox
+        for s in [new, *(s for s in dst.scenes if s is not None)]:
+            world = s.world
+            bpy.data.scenes.remove(s)
+            if world is not None and not world.users:
+                bpy.data.worlds.remove(world)
+        new = linked = None
+        _own_the_rest(library, twins, older)
+        done = True
+        return list(keep)
+    except (RuntimeError, ReferenceError, TypeError):
+        traceback.print_exc()
+        return None
+    finally:
+        for p, value in copies.items():
+            setattr(edit, p, value)
+        bpy.context.preferences.is_dirty = was_dirty
+        if not done:
+            if window.scene != shown:
+                new, window.scene = window.scene, shown
+            if new is not None and new.library is None:
+                bpy.data.scenes.remove(new)
+            for lib in [b for b in bpy.data.libraries if b.as_pointer() not in before]:
+                bpy.data.libraries.remove(lib)
+            bpy.data.orphans_purge(do_recursive=True)
+
+
+def _own_the_rest(library, twins, older):
+    """Make local what the copied ship still takes from the linked file. Pictures and node
+    groups, which a full copy leaves, are copied and put into the nodes by hand: there are
+    hundreds, and for each make_local() Blender goes over the whole scene."""
+    trees = [b.node_tree for kind in ("materials", "lights", "worlds") for b in getattr(bpy.data, kind)
+             if b.library is None and b.as_pointer() not in older and b.node_tree is not None]
+    own = {}
+    while trees:
+        for node in trees.pop().nodes:
+            for kind in ("image", "node_tree"):
+                block = getattr(node, kind, None)
+                if block is None or block.library != library:
+                    continue
+                if block not in own:
+                    own[block] = block.copy()
+                    if kind == "node_tree":
+                        trees.append(own[block])
+                setattr(node, kind, own[block])
+    for text in [b for b in bpy.data.texts if b.library == library]:
+        text = text.make_local()
+        for key in list(text.keys()):
+            value = text[key]
+            if isinstance(value, bpy.types.Material) and value in twins:
+                text[key] = twins[value]
+
+    def rest():
+        return {b for _, blocks in _data_lists() for b in blocks if b.library == library}
+    todo = rest()
+    used, later = bpy.data.user_map(), set()
+    for b, users in used.items():  # what the ship uses, straight or by way of other linked blocks
+        if b in todo and any(u.library != library for u in users):
+            later.add(b)
+    reached = set(later)
+    while True:
+        more = {b for b in todo - reached if used.get(b, set()) & reached}
+        if not more:
+            break
+        reached |= more
+    bpy.data.batch_remove(todo - reached)
+    for b in reached:
+        b.make_local()
+    bpy.data.libraries.remove(library)
+
+
 def append_package_scene(blend, label):
     """StarBreaker 0.3+ writes each package as a ready Blender scene (scene.blend, with
     meshes linked from per-part .blend files). Bring in its "StarBreaker ..." collection."""
     colls = open_package_scene(blend) if can_open_package(blend) else None
+    opened = colls is not None
+    if not opened:
+        colls = link_package_scene(blend)
     if colls is None:
         with bpy.data.libraries.load(blend, link=False) as (src, dst):
             dst.collections = [c for c in src.collections if c.startswith("StarBreaker")]
@@ -319,7 +447,10 @@ def append_package_scene(blend, label):
         raise RuntimeError(f"No StarBreaker collection found in {blend}")
     # Opening a file from a timer leaves Blender without a current window until the timer ends.
     with bpy.context.temp_override(**_view3d_override()):
-        return place_package(colls, blend, label)
+        root = place_package(colls, blend, label)
+        if not opened:
+            _undo_step(f"Spawn {label}")
+        return root
 
 
 def lowest_point(objects, up=(0, 0, 1, 0)):
@@ -532,6 +663,7 @@ def start_sandbox():
         bpy.data.objects.remove(cube)  # Blender's default cube would sit inside the first ship
     with bpy.context.temp_override(**_view3d_override()):
         bpy.ops.sc_sandbox.build_scene()
+    _undo_step("Build sandbox scene")
     bpy.context.window_manager.sc_sandbox.watch = True
 
 
