@@ -987,6 +987,14 @@ def test_an_engine_on_a_small_seat_gets_two_thin_pins(tmp_path):
     pieces = _cut(plan, g, parts)
     assert len(plan.joints) == 2
     for j, piece in zip(plan.joints, pieces):
-        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 4 * j.pins[0].r
+        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 6
         assert min(p.down for p in j.pins) >= 3 and j.offset > max(m.bounds[1][1] for n, m in parts if n.startswith("body"))
         assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.05
+
+
+def test_an_engine_stands_on_its_cut_face_rather_than_a_round_side():
+    """A pod with a short foot: about as good on its round side, but that only touches in a spot."""
+    x, y, z = np.meshgrid(np.arange(25) - 12, np.arange(41) - 20, np.arange(27), indexing="ij")
+    t = ((x / 11.5) ** 2 + (y / 20) ** 2 + ((z - 15) / 11.5) ** 2 < 1) | (z < 8) & (abs(x) < 3) & (abs(y) < 5)
+    assert not np.allclose(split._best_side(t, np.eye(3)), [0, 0, -1])
+    assert np.allclose(split._best_side(t, np.eye(3), steady=True), [0, 0, -1])

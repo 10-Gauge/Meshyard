@@ -1041,7 +1041,7 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
                         room = np.where(lab[:, :, k - 1] == hull, room, 0.0)
                 rooms[k] = room
             offset = float(view.lines[2][k] - step / 2)
-            down = _best_side(t[:, :, k:], view.F)
+            down = _best_side(t[:, :, k:], view.F, steady=two)
             lies = abs(axis @ down) < 0.7               # on its side, and then so does its hole
             holes = (-down if lies else None, ridge), (None if lies else axis, stands), wall
             for at in ((joint[:3, 3], None) if middle else (None,)):
@@ -1073,7 +1073,7 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
     for r in radii:
         if best and r < 0.5 * pin.r:
             break
-        at = np.argwhere(room >= r + PIN_GAP + max(PIN_WALL, holes[-1]))
+        at = np.argwhere(room >= (r + PIN_GAP + max(PIN_WALL, holes[-1]) if r > FILAMENT_R else r + FILAMENT_GAP + holes[-1]))
         if pin.boss or len(at) < 2:
             continue
         way = np.linalg.svd(at - at.mean(axis=0), full_matrices=False)[2][0]        # the seat's long direction
@@ -1082,8 +1082,10 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
         for order in (1, -1):       # from either end inward, to the first spot that is deep enough on both sides
             for inset in (0.0, 0.1, 0.2, 0.3, 0.4):
                 spot = at[np.argmin(np.abs(along - (along.min() if order > 0 else along.max()) - order * inset * np.ptp(along)))]
-                near = np.hypot(U - view.lines[0][spot[0]], W - view.lines[1][spot[1]]) <= max(1.0, step)
-                end = _seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near)
+                far = np.hypot(U - view.lines[0][spot[0]], W - view.lines[1][spot[1]])
+                end = None
+                for near in (0.1 * step, max(1.0, step)):       # right there, or else close by
+                    end = end or _seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), far <= near)
                 if end:
                     ends.append(end)
                     break
@@ -1402,12 +1404,12 @@ def _run(b: np.ndarray) -> int:
     return int(len(b) if b.all() else np.argmin(b))
 
 
-def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = True) -> np.ndarray:
+def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = True, steady: bool = False) -> np.ndarray:
     """Which side of an item faces the plate: the one that leaves the least air to hold up
     under it and a fair footprint, without standing a long barrel on end (it would snap
     between layers). lying: not on either end, where its peg would be in the way or snap.
-    flat: the low end of F's last axis is a cut face. If not, of sides about as good the one
-    with the most on the plate."""
+    flat: the low end of F's last axis is a cut face. If not, or steady: of sides about as good
+    the one with the most on the plate."""
     idx = np.argwhere(t)
     t = t[tuple(slice(a, b + 1) for a, b in zip(idx.min(axis=0), idx.max(axis=0)))]
     ext = np.array(t.shape, float)
@@ -1424,10 +1426,12 @@ def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = T
             cost = air - 1.2 * foot + (2.5 * (tall - 0.8) if tall > 0.8 else 0)
             if flat and ax == 2 and sign == 1:
                 cost -= 0.35            # the cut face itself is flat
-            sides.append((cost, int(a[:, :, 0].sum()), -sign * F[:, ax]))
+            # what touches the plate: a round side's lowest layer of cells is wider than that, and the next wider still
+            low = [int(a[:, :, min(k, a.shape[2] - 1)].sum()) for k in (0, 1)]
+            sides.append((cost, 1.5 * low[0] - 0.5 * low[1], -sign * F[:, ax]))
             if best is None or cost < best[0]:
                 best = (cost, -sign * F[:, ax])
-    if not flat:
+    if steady or not flat:
         return max((side for side in sides if side[0] < best[0] + 0.2), key=lambda side: side[1])[2]
     return best[1]
 
