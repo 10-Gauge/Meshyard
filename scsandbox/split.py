@@ -69,6 +69,7 @@ CONE_TIP = 0.2                     # radius left at the pointed end of a hole
 STANDS, UPRIGHT = 0.77, 0.985      # how far (cosine) a hole may lean and still get a pointed end, or one on its middle
 END_PLAY = 0.4                     # how far a pin stays away from the end of its hole
 HOLE_SKIN, SHORT_HOLE = 0.5, 1.6     # what is left over the end of a pin's hole, unless it gets shorter than that
+PINS_APART = 5.0                   # two thin ones any closer than this hardly keep an engine from turning
 PIN_POINT = 0.5                    # how much of its radius a printed pin loses toward its ends
 PEG_RADII = (1.2, 1.0, 0.8, 0.6)     # the peg a small gun gets of its own, instead of a pin
 THIN_PEG = 0.5                       # and the one it gets where a thicker one would only go in a millimeter
@@ -1091,7 +1092,7 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
                     break
         if len(ends) == 2:
             apart = float(np.linalg.norm(ends[0].at - ends[1].at))
-            if apart >= 4 * r and (best is None or apart * r ** 0.5 > best[0]):
+            if apart >= max(4 * r, PINS_APART) and (best is None or apart * r ** 0.5 > best[0]):
                 best = apart * r ** 0.5, sorted(ends, key=travel, reverse=True)
     if best:
         return best[1][0], best[1][1]
