@@ -620,6 +620,7 @@ function tune(m) {
     m.emissiveMap = null;
   } else if (LAMP.test(name) && m.emissiveMap) shineWhereMarked(m);
   else if (LAMP.test(name)) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
+  if (ud.sheen) sheen(m, ud.sheen);
   m.needsUpdate = true;
 }
 

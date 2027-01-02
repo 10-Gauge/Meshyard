@@ -43,3 +43,13 @@ def test_engine_prints_ready_and_exits_when_stdin_closes(tmp_path):
     finally:
         if p.poll() is None:
             p.kill()
+
+
+def test_every_helper_of_the_viewer_is_used():
+    """The call that gives paints their color shift got lost in an edit once, with nothing to show for it."""
+    import re
+    from pathlib import Path
+    import scsandbox
+    text = (Path(scsandbox.__file__).parent / "web" / "viewer.js").read_text(encoding="utf-8")
+    for name in re.findall(r"^\s*function (\w+)\(", text, re.M):
+        assert len(re.findall(rf"\b{name}\b", text)) > 1, name
