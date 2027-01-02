@@ -953,7 +953,7 @@ def _joint_at(g, parts, site: _Site, best, opts) -> Joint:
     fine = max(1, int(math.ceil((float(np.prod([s.stop - s.start for s in box])) / 16e6) ** (1 / 3))))
     near = _look_around(g, mine, parts, box, fine) if fine != site.q else site.near
     mask, gap, left, raised = [_as_fine(v, fine, g.v[box])
-                               for v in _take_off(near, axis, offset, pin, pin_wall(opts), item["kind"] == "engine")]
+                               for v in _take_off(near, axis, offset, pin, pin_wall(opts), item["kind"] == "engine", second)]
     if fine > 1:                # the lowest coarse cells can end a little above the cut
         _down_to(g, box, mask, gap, axis, offset, fine)
         left &= ~mask
@@ -1129,22 +1129,26 @@ def _as_fine(v: np.ndarray, q: int, solid: np.ndarray) -> np.ndarray:
     return v & solid
 
 
-def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float, panels: bool = False) -> tuple[np.ndarray, ...]:
+def _take_off(near: _Near, axis, offset: float, pin: Pin, wall: float, panels: bool = False, second: Pin | None = None) -> tuple[np.ndarray, ...]:
     """(the item's cells above the cut, the filler around it that goes, what stays of the item,
     and with panels what sticks out past the cut but hangs on nothing but the item). Under a
     turret that last bit is out of sight and goes; on an engine it's a panel in plain view."""
     from scipy import ndimage
     p = near.step
     h = near.heights(axis)
-    x, y, z = [near.origin[i] + (np.arange(near.solid.shape[i]) + 0.5) * p - pin.at[i] for i in range(3)]
-    R = pin.bore(FILAMENT_GAP)
-    core = x[:, None, None] ** 2 + y[None, :, None] ** 2 + z[None, None, :] ** 2 - (h - offset) ** 2 < (R + PIN_WALL) ** 2
-    for ridge, side in zip(pin.ridges, (h >= offset, h < offset)):
-        if ridge is not None:           # and over the roof of its hole
-            up = np.abs(ridge[0] * x[:, None, None] + ridge[1] * y[None, :, None] + ridge[2] * z[None, None, :])
-            flat = np.cross(pin.axis, ridge)
-            across = np.abs(flat[0] * x[:, None, None] + flat[1] * y[None, :, None] + flat[2] * z[None, None, :])
-            core |= side & (up >= across) & (up + across < (R + wall) * math.sqrt(2)) & (up < _ridge_reach(R + wall))
+    core = np.zeros(near.solid.shape, bool)
+    for one in (pin, second):           # what is around a pin's holes stays, or they'd open into a crevice
+        if one is None:
+            continue
+        x, y, z = [near.origin[i] + (np.arange(near.solid.shape[i]) + 0.5) * p - one.at[i] for i in range(3)]
+        R = one.bore(FILAMENT_GAP)
+        core |= x[:, None, None] ** 2 + y[None, :, None] ** 2 + z[None, None, :] ** 2 - (h - offset) ** 2 < (R + PIN_WALL) ** 2
+        for ridge, side in zip(one.ridges, (h >= offset, h < offset)):
+            if ridge is not None:       # and over the roof of its hole
+                up = np.abs(ridge[0] * x[:, None, None] + ridge[1] * y[None, :, None] + ridge[2] * z[None, None, :])
+                flat = np.cross(one.axis, ridge)
+                across = np.abs(flat[0] * x[:, None, None] + flat[1] * y[None, :, None] + flat[2] * z[None, None, :])
+                core |= side & (up >= across) & (up + across < (R + wall) * math.sqrt(2)) & (up < _ridge_reach(R + wall))
     # the item's own surface cells count by the surface in them, not by their middle
     above = h >= offset - np.where(near.own, 0.5 * p, 0.0)
     # a hole in the deck under the item stays filled, or the hull would be open. In a shallow

@@ -947,3 +947,20 @@ def test_an_engine_lies_on_its_flat_side():
     t = np.repeat(((x ** 2 + (z - 4) ** 2 < 15.2 ** 2) & (abs(x) < 14))[:, None], 90, axis=1)
     assert np.allclose(split._best_side(t, np.eye(3), flat=False), [0, 0, -1])
     assert np.allclose(split._best_side(t[:, :, ::-1], np.eye(3), flat=False), [0, 0, 1])
+
+
+def test_a_crevice_under_an_engine_stays_shut_around_both_pins():
+    """The hull has a groove 2 mm deep under the seat. It opens up again, but not into a pin's hole."""
+    n, p = 60, 0.5
+    x, y, z = np.meshgrid(*[(np.arange(n) + 0.5) * p] * 3, indexing="ij")
+    solid = (abs(x - 15) < 13) & (abs(y - 15) < 5) & (z > 3) & (z < 25)
+    item, groove = solid & (z > 15), solid & (z > 13) & (z < 15) & (abs(y - 15) < 2.5)
+    hull = solid & ~item & ~groove
+    near = split._Near(np.zeros(3), p, solid, item & (z < 15.5), item, np.zeros_like(solid), np.full(solid.shape, 1.0),
+                       ~solid, hull, hull | item, np.zeros_like(solid))
+    up = np.array([0, 0, 1.0])
+    a, b = [split.Pin(np.array([c, 15, 15.0]), up, 0.875, 4.5, 4.5) for c in (8.0, 22.0)]
+    _, gap, *_ = split._take_off(near, up, 15.0, a, 0.8, True, b)
+    assert (gap & groove).sum() > 0.3 * groove.sum()
+    for pin in (a, b):
+        assert not gap[np.hypot(x - pin.at[0], y - pin.at[1]) < pin.bore(split.FILAMENT_GAP) + 0.5].any()
