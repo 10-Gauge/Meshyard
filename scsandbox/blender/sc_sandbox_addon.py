@@ -1161,6 +1161,9 @@ def standing_parts(root):
     posed = [name for name, mode in _stored(root, POSED, {}).items() if mode != "none"]
     legs = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) in gear))
     others = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) not in gear)) - legs
+    children = {}  # o.children goes over everything in the file, for each part
+    for o in root.children_recursive:
+        children.setdefault(o.parent, []).append(o)
     parts, todo = [], [(root, True)]
     while todo:
         o, counts = todo.pop()
@@ -1168,7 +1171,7 @@ def standing_parts(root):
         counts = bool(bones & legs) or (counts and not bones & others)
         if counts:
             parts.append(o)
-        todo += [(c, counts) for c in o.children]
+        todo += [(c, counts) for c in children.get(o, ())]
     return parts
 
 
