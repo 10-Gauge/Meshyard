@@ -923,3 +923,19 @@ def test_an_engine_leaves_no_slice_on_the_hull_and_sits_flat_on_it(tmp_path, pit
     for j, piece in zip(plan.joints, pieces):
         assert 0 <= j.offset - side < 1.5 * g.pitch + 0.3
         assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.01
+
+
+def test_two_short_pins_rather_than_one_deep_one(tmp_path):
+    """The hull is thin under most of the engine's seat: one pin alone would let it turn."""
+    path = make_pod_ship(tmp_path / "s.glb")
+    s = trimesh.load(path)
+    name = s.graph["body"][1]
+    pocket = trimesh.creation.box([3.1, 3, 3.1])
+    pocket.apply_translation([0, -0.5, -6.45])              # open at the bottom, its walls 3 mm thick
+    s.geometry[name] = _colored(s.geometry[name].difference(pocket), (200, 30, 30), "red")
+    s.export(str(path))
+    _, _, plan = _planned(path, engines=True, pieces="one")
+    assert len(plan.joints) == 2
+    for j in plan.joints:
+        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 4 * j.pins[0].r
+        assert min(p.down for p in j.pins) >= 1.5

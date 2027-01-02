@@ -1002,7 +1002,8 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
             continue
         room = ndimage.distance_transform_edt(np.pad(seat, 1))[1:-1, 1:-1] * step
         middle = spot is not None and room[spot] >= snug
-        ways.append((cost[k] - 0.2 * min(1.0, (room[spot] if middle else room.max()) / 3.5)
+        # two thin pins hold an engine as well as a thick one, so it needn't be cut further out for that
+        ways.append((cost[k] - 0.2 * min(1.0, (room[spot] if middle else room.max()) / (2.0 if two else 3.5))
                      + (0.1 if joint is not None and not middle else 0.0)
                      + (0.03 if room.max() < snug else 0.0)
                      + (behind(k) if pegs else 0.0), k, room, middle))
@@ -1046,6 +1047,10 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
                 second = None
                 if pin and two:
                     pin, second = _two_pins(pin, rooms[k], t, s, k, step, view, axis, offset, least, holes)
+                    if second is None and least > 1.6:      # two shorter ones are better than one: it can't turn
+                        short = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, 1.6, *holes, some, not some, radii)
+                        pair = _two_pins(short, rooms[k], t, s, k, step, view, axis, offset, 1.6, holes) if short else (None, None)
+                        pin, second = pair if pair[1] else (pin, None)
                 if pin is not None:
                     if pin.peg:
                         down = _best_side(t[:, :, k:], view.F, lying=True)
