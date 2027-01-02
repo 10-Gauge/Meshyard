@@ -980,7 +980,7 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
     cost = np.max([0.7 * c["lost"] + c["through"] + 0.5 * c["touch"] + 0.3 * c["close"] + 0.8 * c["stuck"] - 0.25 * c["flat"]
                    for c in rates], axis=0) - bonus
     if two:             # a slice of a large engine left on the hull is plain to see
-        cost = cost + 0.8 * np.max([c["lost"] for c in rates], axis=0)
+        cost = cost + 1.3 * np.max([c["lost"] for c in rates], axis=0)
     c = {k: np.max([x[k] for x in rates], axis=0) for k in ("lost", "touch", "stuck")}
     t, s = (np.logical_and.reduce(v) for v in zip(*sides))      # what is there on both
     spot = None
@@ -1056,6 +1056,8 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
                         down = _best_side(t[:, :, k:], view.F, lying=True)
                     rank += 0.3 if pegs and pin.boss else 0.0
                     rank += 0.0 if pegs else behind(k)      # only against other directions
+                    if two and min(p.down for p in (pin, second) if p) < 2.9:
+                        rank += 0.05                        # nor do two short ones win over a direction with deep ones
                     return (rank, axis, offset, pin, at is not None, down, second), True
     return None, bool(ways)
 
