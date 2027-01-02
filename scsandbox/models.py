@@ -119,6 +119,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     complete_weapon(out, install, settings, asset, log)
                 place_interiors(out, install, asset, log)
                 fix_interior_hulls(out, log)
+                trim_interiors(out, asset, log)
                 fix_floating_parts(out, log)
                 reattach_orphans(out, log)
                 fix_port_parts(out, log)
@@ -152,6 +153,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 if out.exists():
                     place_interiors(out, install, asset, log)
                     fix_interior_hulls(out, log)
+                    trim_interiors(out, asset, log)
                     fix_floating_parts(out, log)
                     reattach_orphans(out, log)
                     fix_port_parts(out, log)
@@ -1561,6 +1563,19 @@ def fix_interior_hulls(glb: Path, log=print) -> int:
     if removed:
         log(f"removed {removed} stray copies of the hull from the interior")
     return removed
+
+
+def trim_interiors(glb: Path, asset: dict, log=print) -> int:
+    """Leave out the walls of a ship's rooms that reach through its hull (interiors.py)."""
+    if asset.get("category") not in VEHICLES:
+        return 0
+    from . import interiors
+    try:
+        return interiors.hide(glb, log)
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        log(f"couldn't look for rooms that reach out of the hull: {e}")
+        return 0
 
 
 def reattach_orphans(glb: Path, log=print) -> int:
