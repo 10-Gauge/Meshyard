@@ -51,5 +51,6 @@ def test_every_helper_of_the_viewer_is_used():
     from pathlib import Path
     import scsandbox
     text = (Path(scsandbox.__file__).parent / "web" / "viewer.js").read_text(encoding="utf-8")
+    text = re.sub(r"//.*", "", text)
     for name in re.findall(r"^\s*function (\w+)\(", text, re.M):
-        assert len(re.findall(rf"\b{name}\b", text)) > 1, name
+        assert re.search(rf"(?<!function )(?<![.\w]){name}\b(?!:)", text), name
