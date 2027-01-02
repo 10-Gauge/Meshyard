@@ -126,11 +126,13 @@ def surface(sm: dict | None, pal: dict | None) -> dict | None:
             "coat": round(_number(params.get("ShadingModel"), 0)) in COATED, "channel": ch}
 
 
-def seen_shine(color: list[float], shine: list[float]) -> list[float]:
+def seen_shine(color: list[float], shine: list[float], tint: list[float] | None = None) -> list[float]:
     """The color of a paint that is black, or nearly, under a faint shine of a pure color.
     Such a paint is its shine: under the many lights of the game's hangars the Luminary's
     trim is orange red from every side. The viewer's studio only has a few, and left it
-    black wherever none of them was mirrored, so part of the shine counts as color."""
+    black wherever none of them was mirrored, so part of the shine counts as color. A dark
+    gray one keeps its gray (the brown Best in Show paints). tint: the paint's own color,
+    where a picture darkens it."""
     light = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]  # noqa: E731
     top = max(shine)
     if top <= 0.0 or light(shine) <= 0.0:
@@ -139,8 +141,10 @@ def seen_shine(color: list[float], shine: list[float]) -> list[float]:
     pure = step((top - min(shine)) / top, 0.8, 0.9)
     dark = 1.0 - step(light(color), 0.02, 0.04)
     missing = max(0.0, PURE_LIGHT - light(color)) / light(shine)
-    faint = 1.0 - step(top, 0.06, 0.12)          # a strong one shows by itself
-    k = pure * dark * faint * min(PURE_MOST, missing)
+    faint = 1.0 - step(top, 0.1, 0.15)           # a strong one shows by itself
+    own = tint or color
+    gray = step(max(own), 0.003, 0.005) * (1.0 - step(1.0 - min(own) / max(max(own), 1e-9), 0.6, 0.8))
+    k = pure * dark * faint * (1.0 - gray) * min(PURE_MOST, missing)
     return [c + k * s for c, s in zip(color, shine)]
 
 
@@ -293,7 +297,8 @@ class Painter:
         rough = self._picture(layer.get("roughness_export_path"))
         # the layer's own picture can darken it a lot, so what counts is the two together
         seen = self._toned(look["color"], color)
-        lit = seen_shine(seen, self._toned(look["shine"], shine))
+        lit = seen_shine(seen, self._toned(look["shine"], shine),
+                         pal[look["channel"]] if pal and look["channel"] else look["color"])
         by_shine = lit != seen
         if by_shine:
             tone = self._toned([1.0] * 3, color)

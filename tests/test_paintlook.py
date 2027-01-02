@@ -121,8 +121,9 @@ def test_a_black_paint_under_a_faint_pure_shine_shows_it_as_color():
     black, orange = [0.0, 0.0, 0.0], [0.044, 0.0075, 0.004]       # the Prowler Luminary's trim
     seen = paintlook.seen_shine(black, orange)
     assert seen == pytest.approx([4 * v for v in orange], rel=0.2)
-    for color, shine in ((black, [0.04] * 3), (black, [0.4, 0.003, 0.01]), ([0.2, 0.2, 0.2], orange), (black, black)):
-        assert paintlook.seen_shine(color, shine) == color       # gray, strong, a color of its own, none
+    for color, shine in ((black, [0.04] * 3), (black, [0.4, 0.003, 0.01]), ([0.2, 0.2, 0.2], orange), (black, black),
+                         ([0.015] * 3, orange)):
+        assert paintlook.seen_shine(color, shine) == color       # gray, strong, a color of its own, none, dark gray
 
 
 def test_a_sheen_turns_the_color_a_shine_stands_in_for():
