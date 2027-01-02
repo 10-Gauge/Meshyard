@@ -68,6 +68,7 @@ RIDGE_CUT = 0.15                   # a hole's roof is cut off this far under its
 CONE_TIP = 0.2                     # radius left at the pointed end of a hole
 STANDS, UPRIGHT = 0.77, 0.985      # how far (cosine) a hole may lean and still get a pointed end, or one on its middle
 END_PLAY = 0.4                     # how far a pin stays away from the end of its hole
+HOLE_SKIN, SHORT_HOLE = 0.5, 1.6     # what is left over the end of a pin's hole, unless it gets shorter than that
 PIN_POINT = 0.5                    # how much of its radius a printed pin loses toward its ends
 PEG_RADII = (1.2, 1.0, 0.8, 0.6)     # the peg a small gun gets of its own, instead of a pin
 THIN_PEG = 0.5                       # and the one it gets where a thicker one would only go in a millimeter
@@ -823,6 +824,7 @@ def find_joint(g, parts, item: dict, axes: np.ndarray, turn: np.ndarray, opts, w
     if best is None:
         return None, why
     best[2] = _level_cut(site, best[1], best[2], g.pitch)
+    _settle(g, best)
     return _joint_at(g, parts, site, best, opts), ""
 
 
@@ -848,6 +850,8 @@ def find_pair(g, parts, pair: list[dict], axes: np.ndarray, turn: np.ndarray, op
              offset + _level_cut(sites[1], flip.way(axis), flip.offset(axis, offset), g.pitch) - flip.offset(axis, offset)]
     if abs(level[0] - level[1]) < 0.3:
         best[2] = sum(level) / 2
+    _settle(g, best, flip)
+    pin, second = best[3], best[6]
     other = [cost, flip.way(axis), flip.offset(axis, best[2]), flip.pin(pin), turns, flip.way(down), flip.pin(second)]
     both = [_joint_at(g, parts, site, b, opts) for site, b in zip(sites, (best, other))]
     if (both[0].raised is None) != (both[1].raised is None) or abs(flip.way(both[0].down) @ both[1].down) < 0.97:
@@ -891,13 +895,45 @@ def _level_cut(site: _Site, axis, offset: float, pitch: float) -> float:
     return _under_its_belly(site.near, site.mine, axis, offset, pitch)
 
 
+def _settle(g, best: list, flip: _Mirror | None = None) -> None:
+    """Move a cut's pins to its plane, and keep the ends of their holes inside what is there:
+    a thin plate looks thicker than it is on the coarse copy. Of a pair, on both sides."""
+    axis, offset = best[1], best[2]
+    for n in (3, 6):
+        if best[n] is None:
+            continue
+        pin = best[n] = replace(best[n], at=best[n].at + axis * (offset - axis @ best[n].at))
+        if pin.boss:            # its neck is made thicker for it later
+            continue
+        up, down = (min(d) for d in zip(*(_room_for(g, p) for p in (pin, flip and flip.pin(pin)) if p)))
+        cones = tuple(min(cone, max(0.0, new - 0.5 * (old - cone))) for cone, old, new in zip(pin.cones, (pin.up, pin.down), (up, down)))
+        best[n] = replace(pin, up=up, down=down, cones=cones)
+
+
+def _room_for(g, pin: Pin) -> tuple[float, float]:
+    """How deep the two holes of a pin can be, up and down, with a skin left over their ends."""
+    F, R = _frame(pin.axis), pin.bore(FILAMENT_GAP)
+    ang = np.arange(16) * math.pi / 8
+    out = []
+    for way, depth, cone in zip((1, -1), (pin.up, pin.down), pin.cones):
+        found = depth
+        for t in np.arange(0.5 * g.pitch + 0.5, depth + HOLE_SKIN, 0.5 * g.pitch):
+            wide = R * (1 - min(1.0, max(0.0, t - HOLE_SKIN - depth + cone) / cone)) if cone > 0 else R
+            spots = pin.at + way * t * pin.axis + np.vstack([q * wide * (np.cos(ang)[:, None] * F[:, 0] + np.sin(ang)[:, None] * F[:, 1])
+                                                             for q in (0.0, 0.6, 1.0)])
+            i = np.floor((spots - g.origin) / g.pitch).astype(int)
+            i = i[((i >= 0) & (i < np.array(g.v.shape))).all(axis=1)]
+            if len(i) < len(spots) or not g.v[i[:, 0], i[:, 1], i[:, 2]].all():
+                found = min(depth, max(SHORT_HOLE, t - HOLE_SKIN))
+                break
+        out.append(float(found))
+    return out[0], out[1]
+
+
 def _joint_at(g, parts, site: _Site, best, opts) -> Joint:
     """The item taken off at a cut that _search found."""
     cost, axis, offset, pin, turns, down, second = best
     item, mine, box = site.item, site.mine, site.box
-    for p_ in (pin, second):
-        if p_:
-            p_.at = p_.at + axis * (offset - axis @ p_.at)
     fine = max(1, int(math.ceil((float(np.prod([s.stop - s.start for s in box])) / 16e6) ** (1 / 3))))
     near = _look_around(g, mine, parts, box, fine) if fine != site.q else site.near
     mask, gap, left, raised = [_as_fine(v, fine, g.v[box])
@@ -1007,15 +1043,17 @@ def _two_pins(pin: Pin, room, t, s, k: int, step: float, view: _View, axis, offs
             continue
         way = np.linalg.svd(at - at.mean(axis=0), full_matrices=False)[2][0]        # the seat's long direction
         along = (at - at.mean(axis=0)) @ way
-        for inset in (0.0, 0.15, 0.3):          # at its very ends, or further in where there is no depth for them
-            ends = []
-            for end in np.quantile(along, (0, 1)) + np.array([1, -1]) * inset * np.ptp(along):
-                spot = at[np.argmin(np.abs(along - end))]
+        ends = []
+        for order in (1, -1):       # from either end inward, to the first spot that is deep enough on both sides
+            for inset in (0.0, 0.1, 0.2, 0.3, 0.4):
+                spot = at[np.argmin(np.abs(along - (along.min() if order > 0 else along.max()) - order * inset * np.ptp(along)))]
                 near = np.hypot(U - view.lines[0][spot[0]], W - view.lines[1][spot[1]]) <= max(1.0, step)
-                ends.append(_seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near))
-            a, b = ends
-            if a and b and np.linalg.norm(a.at - b.at) >= 4 * a.r:
-                return (a, b) if travel(a) >= travel(b) else (b, a)
+                end = _seat_pin(room, t, s, k, step, view, axis, offset, None, None, least, *holes, (), False, (r,), near)
+                if end:
+                    ends.append(end)
+                    break
+        if len(ends) == 2 and np.linalg.norm(ends[0].at - ends[1].at) >= 4 * ends[0].r:
+            return tuple(sorted(ends, key=travel, reverse=True))
     return pin, None
 
 

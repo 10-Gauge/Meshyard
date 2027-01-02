@@ -881,3 +881,18 @@ def test_a_hollow_hull_stays_hollow_when_it_comes_in_pieces(ship, tmp_path):
     hull = trimesh.load(next(f for f in files if "Hull" in f), force="mesh")
     out, cavity = sorted(hull.split(only_watertight=False), key=lambda b: -abs(b.volume))
     assert hull.is_watertight and out.volume > 0 > cavity.volume      # the cavity's wall faces inward
+
+
+def test_a_pin_hole_keeps_a_skin_over_its_end():
+    """A plate thinner than the coarse look at it said: the hole gets shorter, on both sides of a pair."""
+    from types import SimpleNamespace
+    v = np.ones((60, 120, 60), bool)
+    v[:, :60, :22], v[:, 60:, :18] = False, False       # the cut is at 15 mm; the plates start at 11 and 9 mm
+    g = SimpleNamespace(pitch=0.5, origin=np.array([0, -30.0, 0]), v=v)
+    pin = split.Pin(np.array([15, 10.0, 15.2]), np.array([0, 0, 1.0]), 1.5, 6.0, 5.8, cones=(1.4, 1.4))
+    best = [0, pin.axis, 15.0, pin, False, None, None]
+    split._settle(g, best)
+    one = best[3]
+    split._settle(g, best, split._Mirror(np.array([0, 1.0, 0]), 0.0))
+    assert one.at[2] == 15 and one.up == 6 and abs(one.down - 5.5) <= 0.5
+    assert abs(best[3].down - 3.5) <= 0.5 and best[3].cones[1] <= 1.4
