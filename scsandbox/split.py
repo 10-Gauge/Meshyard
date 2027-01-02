@@ -2545,9 +2545,8 @@ def _place(j: Joint, inside: np.ndarray, corner: np.ndarray, p: float, mesh: tri
     # grown by the size of a crevice and shrunk again
     way, to = ndimage.distance_transform_edt(f < CREVICE_MM, return_indices=True)
     f = np.minimum(f, CREVICE_MM - way.astype(np.float32) * np.float32(p) + np.maximum(0, f[tuple(to)] - CREVICE_MM))
-    x, y, z = [corner[i] + (np.arange(f.shape[i]) + 0.5) * p for i in range(3)]
-    plane = j.offset - (j.axis[0] * x[:, None, None] + j.axis[1] * y[None, :, None] + j.axis[2] * z[None, None, :])
-    return _inside_of(np.maximum(f - JOINT_GAP, plane), corner, p)
+    # cut by the plane itself: on the grid its edge comes out round, and the hull keeps a rim there
+    return _inside_of(f - JOINT_GAP, corner, p).trim_by_plane(j.axis.tolist(), float(j.offset))
 
 
 def _raised(shape: Shape):

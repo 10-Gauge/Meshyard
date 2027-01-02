@@ -351,9 +351,10 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0):
+def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0, fixed_arm=False):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
-    carries a small thruster, and an engine in the tail that reaches across the middle."""
+    carries a small thruster, and an engine in the tail that reaches across the middle.
+    fixed_arm: the arms are part of the hull."""
     s = trimesh.Scene()
     s.add_geometry(_colored(trimesh.creation.box([4, 3, 20]), (200, 30, 30), "red"), node_name="body")
     for x, side in ((1, "left"), (-1, "right")):
@@ -367,7 +368,7 @@ def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0):
         small.apply_translation([6 * x, 0.3, 3])
         wing = trimesh.creation.box([5, 0.5, 4])
         wing.apply_translation([4 * x, 0, 3])
-        for name, m, parent in ((f"arm_{side}", arm, f"Thruster_Main_Base_{side}"), (f"pod_{side}", pod, f"Thruster_Main_Base_{side}"),
+        for name, m, parent in ((f"arm_{side}", arm, "body" if fixed_arm else f"Thruster_Main_Base_{side}"), (f"pod_{side}", pod, f"Thruster_Main_Base_{side}"),
                                 (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
                                 (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
             s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
@@ -421,7 +422,7 @@ def test_an_engine_gets_two_pins_and_slides_out(tmp_path):
 
 def test_a_panel_on_an_engine_stays_on_it(tmp_path):
     """It sticks out past the flat cut, toward the hull but nowhere near it."""
-    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", panel=0.2), engines=True, pieces="one")
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", panel=0.2, fixed_arm=True), engines=True, pieces="one")
     pieces = _cut(plan, g, parts)
     assert len(plan.joints) == 2 and all(p.mesh.is_watertight and len(p.mesh.split()) == 1 for p in pieces)
     for j, piece in zip(plan.joints, pieces):
@@ -910,3 +911,15 @@ def test_an_item_reaches_its_cut_whatever_cell_the_coarse_look_starts_at(start):
     split._down_to(g, box, mask, np.zeros_like(mask), np.array([0, 0, 1.0]), 5.1, 2)
     first = np.argmax(mask[10, 10]) + start
     assert 0 <= (first + 0.5) * p - 5.1 < p and mask[10, 10, first - start:].all() and not mask[2, 2].any()
+
+
+@pytest.mark.parametrize("pitch", [0.5, 0.43])
+def test_an_engine_leaves_no_slice_on_the_hull_and_sits_flat_on_it(tmp_path, pitch):
+    """Its arm comes off with it, where it meets the hull, and the hull has no rim around the seat."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb"), engines=True, pieces="one", voxel_mm=pitch)
+    pieces = _cut(plan, g, parts)
+    side = max(m.bounds[1][1] for n, m in parts if n.startswith("body"))
+    assert len(plan.joints) == 2
+    for j, piece in zip(plan.joints, pieces):
+        assert 0 <= j.offset - side < 1.5 * g.pitch + 0.3
+        assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.01
