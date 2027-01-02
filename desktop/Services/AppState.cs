@@ -1,32 +1,105 @@
 using System.Text.Json.Nodes;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Meshyard.Services;
 
-public sealed class AssetItem
+/// <summary>Something with a small picture that can come in later.</summary>
+public abstract class Pictured : Observable
+{
+    ImageSource? _picture;
+    public ImageSource? Picture { get => _picture; private set { if (Set(ref _picture, value)) Raise(nameof(NoPicture)); } }
+    public Visibility NoPicture => Picture == null ? Visibility.Visible : Visibility.Collapsed;
+    public void SetPicture(string url) => Picture = url == "" ? null : new BitmapImage(new Uri(url)) { DecodePixelWidth = 288 };
+}
+
+public sealed class AssetItem : Pictured
 {
     public long Id { get; init; }
     public string Name { get; init; } = "";
+    public string Short { get; init; } = "";
+    public string Tag { get; init; } = "";
     public string Record { get; init; } = "";
-    public string Manufacturer { get; init; } = "";
+    public string Maker { get; init; } = "";
+    public string Role { get; init; } = "";
+    public string Group { get; init; } = "";
     public string Category { get; init; } = "";
     public string Subcategory { get; init; } = "";
-    public string Description { get; init; } = "";
+    public bool Favorite { get; set; }
 
-    public string Subtitle => string.Join(" · ", new[] { Manufacturer, Labels.Category(Category), Subcategory, Record }
-        .Where(s => !string.IsNullOrWhiteSpace(s)));
+    /// <summary>The maker's name, above its first ship in the list.</summary>
+    public string Header { get; set; } = "";
+    public bool UnderMaker { get; set; }
+    public Visibility HasHeader => Header == "" ? Visibility.Collapsed : Visibility.Visible;
 
-    public override string ToString() => Name;  // accessible name of its list row
+    public bool IsVehicle => Category is "spaceships" or "groundvehicles";
 
-    public static AssetItem From(JsonNode n) => new()
+    // bombs, missiles and torpedoes: the game files them under ships/weapons/missiles
+    // ("BOMB_S10_FSKI_Colossus", "MISL_S03_...", "TORP_S10_...")
+    public bool IsOrdnance => Category == "scitem" && (Subcategory.Contains("weapons/missiles", StringComparison.OrdinalIgnoreCase)
+        || System.Text.RegularExpressions.Regex.IsMatch(Record, "^(bomb|misl|missile|torp|torpedo)_", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+
+    public string Glyph => Views.BrowsePanel.GlyphOf(Group);
+    public string Title => (UnderMaker && Short != "" ? Short : Name) + (Tag == "" ? "" : $" ({Tag})");
+    public string Detail => UnderMaker || Maker == "" ? (Role != "" ? Role : Maker != "" ? Maker : Labels.Category(Category)) : Role == "" ? Maker : $"{Maker} · {Role}";
+    public string Line => string.Join(" · ", new[] { Maker, Role }.Where(x => x != "").DefaultIfEmpty(Record));
+
+    public override string ToString() => Title;  // accessible name of its list row
+
+    public static AssetItem From(JsonNode n, Api api)
     {
-        Id = n.Long("id"),
-        Name = n.Str("name"),
-        Record = n.Str("record"),
-        Manufacturer = n.Str("manufacturer"),
-        Category = n.Str("category"),
-        Subcategory = n.Str("subcategory"),
-        Description = n.Str("description"),
-    };
+        var item = new AssetItem
+        {
+            Id = n.Long("id"),
+            Name = n.Str("name"),
+            Short = n.Str("short"),
+            Tag = n.Str("tag"),
+            Record = n.Str("record"),
+            Maker = n.Str("maker"),
+            Role = n.Str("role"),
+            Group = n.Str("group", n.Str("category") == "geometry" ? "files" : ""),
+            Category = n.Str("category"),
+            Subcategory = n.Str("subcategory"),
+            Favorite = n.Bool("favorite"),
+        };
+        if (n.Str("picture") is { Length: > 0 } url) item.SetPicture(api.Url(url));
+        return item;
+    }
+}
+
+/// <summary>A group in the list on the left: Ships, Armor, Favorites...</summary>
+public sealed record ListGroup(string Id, string Title, string Glyph, long N)
+{
+    public string Count => N < 0 ? "" : $"{N:N0}";
+    public override string ToString() => Title;
+}
+
+/// <summary>One paint in the strip under the ship: its picture, or its three colors until it has one.</summary>
+public sealed class PaintItem : Pictured
+{
+    public string Id { get; }
+    public string Name { get; }
+    public Brush ColorA { get; }
+    public Brush ColorB { get; }
+    public Brush ColorC { get; }
+
+    public PaintItem(JsonNode n, Api api)
+    {
+        Id = n.Str("id");
+        Name = n.Str("name");
+        var colors = n.Items("colors").Select(c => Parse(c.GetValue<string>())).ToList();
+        var gray = Windows.UI.Color.FromArgb(255, 110, 114, 120);
+        ColorA = new SolidColorBrush(colors.ElementAtOrDefault(0) is { A: > 0 } a ? a : gray);
+        ColorB = new SolidColorBrush(colors.ElementAtOrDefault(1) is { A: > 0 } b ? b : gray);
+        ColorC = new SolidColorBrush(colors.ElementAtOrDefault(2) is { A: > 0 } c2 ? c2 : gray);
+        if (n.Str("picture") is { Length: > 0 } url) SetPicture(api.Url(url));
+    }
+
+    static Windows.UI.Color Parse(string hex) => Windows.UI.Color.FromArgb(255,
+        Convert.ToByte(hex.Substring(1, 2), 16), Convert.ToByte(hex.Substring(3, 2), 16), Convert.ToByte(hex.Substring(5, 2), 16));
+
+    public override string ToString() => Name;
 }
 
 /// <summary>A value with a display label, for combo boxes and suggestion lists.</summary>

@@ -1,0 +1,51 @@
+name: Look at the window
+
+# Builds the Windows app as it is on a branch, clicks through it over an invented game and
+# keeps a picture of every page. Publishes nothing.
+on:
+  push:
+    branches: [cutaway-ship-facts]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build the app
+        run: dotnet build desktop/Meshyard.csproj -c Debug -p:Platform=x64 -o build/window
+      - name: Install
+        run: python -m pip install . pywinauto pillow
+      - name: Click through it
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          $env:MESHYARD_HOME = "$env:RUNNER_TEMP\home"
+          $env:MESHYARD_NO_AUTO = "1"
+          python tests/window/engine.py --make $env:MESHYARD_HOME
+          Set-Content "$env:RUNNER_TEMP\engine.cmd" "@python `"$PWD\tests\window\engine.py`" %*"
+          $env:SC_ENGINE = "$env:RUNNER_TEMP\engine.cmd"
+          python tests/window/drive.py build\window\Meshyard.exe pictures
+      - name: Engine log
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content "$env:RUNNER_TEMP\home\engine.log" -ErrorAction SilentlyContinue | Select-Object -Last 60
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2} -MaxEvents 5 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window
+          path: pictures

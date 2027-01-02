@@ -1,0 +1,91 @@
+<UserControl
+    x:Class="Meshyard.Views.ComparePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:svc="using:Meshyard.Services">
+
+    <Grid Padding="24,8,24,16" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <SelectorBar x:Name="Which" SelectionChanged="Which_SelectionChanged">
+            <SelectorBarItem x:Name="WhichShips" Text="Ships side by side" IsSelected="True" />
+            <SelectorBarItem x:Name="WhichBuilds" Text="Game builds" />
+        </SelectorBar>
+
+        <!-- ships side by side -->
+        <Grid x:Name="ShipsPart" Grid.Row="1" RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <AutoSuggestBox x:Name="AddShip" Width="360" HorizontalAlignment="Left" QueryIcon="Add" PlaceholderText="Add a ship or vehicle"
+                            TextChanged="AddShip_TextChanged" QuerySubmitted="AddShip_QuerySubmitted" />
+            <Border Grid.Row="1" Style="{StaticResource Pane}">
+                <Grid>
+                    <ScrollViewer x:Name="ShipsScroll" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto" VerticalScrollBarVisibility="Auto">
+                        <Grid x:Name="Table" Padding="20,16" ColumnSpacing="24" HorizontalAlignment="Left" VerticalAlignment="Top" />
+                    </ScrollViewer>
+                    <StackPanel x:Name="NoShips" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8">
+                        <FontIcon Glyph="&#xE89A;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <TextBlock Text="No ships yet" Style="{StaticResource BodyStrongTextBlockStyle}" HorizontalAlignment="Center" />
+                        <TextBlock Text="Add up to five above, or click Compare over a ship in Browse." Style="{StaticResource Secondary}" HorizontalAlignment="Center" />
+                    </StackPanel>
+                    <ProgressRing x:Name="ShipsBusy" IsActive="False" Width="32" Height="32" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- what a patch changed -->
+        <Grid x:Name="BuildsPart" Grid.Row="1" RowSpacing="12" ColumnSpacing="12" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="12">
+                <ComboBox x:Name="OldBox" Header="From" MinWidth="260" />
+                <ComboBox x:Name="NewBox" Header="To" MinWidth="260" />
+                <Button x:Name="CompareButton" Content="Compare" VerticalAlignment="Bottom" Style="{StaticResource AccentButtonStyle}" Click="Compare_Click" />
+                <ProgressRing x:Name="BuildsBusy" IsActive="False" Width="24" Height="24" VerticalAlignment="Bottom" Margin="0,0,0,4" />
+            </StackPanel>
+            <Border Grid.Row="1" Style="{StaticResource Pane}">
+                <Grid Padding="12,12,4,4" RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <SelectorBar x:Name="Kinds" SelectionChanged="Kinds_SelectionChanged" Visibility="Collapsed">
+                        <SelectorBarItem x:Name="KindChanged" Text="Changed" IsSelected="True" />
+                        <SelectorBarItem x:Name="KindAdded" Text="New" />
+                        <SelectorBarItem x:Name="KindRemoved" Text="Gone" />
+                    </SelectorBar>
+                    <AutoSuggestBox x:Name="FindRow" Grid.Row="1" QueryIcon="Find" PlaceholderText="Name or group" Margin="0,0,8,0"
+                                    TextChanged="FindRow_TextChanged" Visibility="Collapsed" />
+                    <ListView x:Name="Rows" Grid.Row="2" SelectionChanged="Rows_SelectionChanged">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="svc:BuildRow">
+                                <StackPanel Padding="0,6">
+                                    <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                    <TextBlock Text="{x:Bind Summary}" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                    <TextBlock x:Name="BuildsNote" Grid.Row="2" Style="{StaticResource Secondary}" TextWrapping="Wrap" TextAlignment="Center"
+                               MaxWidth="380" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+            <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource Pane}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="Detail" Padding="20,16" Spacing="8" />
+                </ScrollViewer>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -54,6 +54,9 @@ public sealed class JobItem : Observable
     };
     /// <summary>An error notice rather than a job: its label is already the title.</summary>
     public bool IsNotice { get; init; }
+    /// <summary>The file it is about, or "".</summary>
+    public string Path { get; init; } = "";
+    public Microsoft.UI.Xaml.Visibility HasPath => Path == "" ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
     public string Title => IsNotice ? Label : State switch { "done" => $"{Label}: done", "error" => $"{Label}: failed", _ => Percent < 0 ? Label : $"{Label}: {Percent}%" };
 }
 
@@ -66,9 +69,9 @@ public sealed class Jobs(Api api)
     public event Action? Changed;
 
     /// <summary>Show a message for a few seconds.</summary>
-    public void Notice(string title, string message, bool error)
+    public void Notice(string title, string message, bool error, string path = "")
     {
-        var item = new JobItem { Label = title, Detail = message, State = error ? "error" : "done", IsNotice = true };
+        var item = new JobItem { Label = title, Detail = message, State = error ? "error" : "done", IsNotice = true, Path = path };
         Items.Insert(0, item);
         Leave(item);
     }

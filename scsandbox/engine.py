@@ -31,7 +31,7 @@ def self_test() -> int:
 
         from . import exporters, printprep, server
         httpd, _app, url = server.start(config.load(), port=0, auto=False)
-        for path in ("", "viewer", "static/viewer.js", "static/vendor/three/build/three.module.js",
+        for path in ("", "viewer", "static/viewer.js", "static/mp4.js", "static/vendor/three/build/three.module.js",
                      "api/installs"):
             # Generous timeout: the first request on a cold CI runner can be slow
             # (api/installs scans drives for game installs).

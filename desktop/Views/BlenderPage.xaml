@@ -40,9 +40,9 @@
                     <TextBlock Style="{StaticResource BodyTextBlockStyle}" TextWrapping="Wrap"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                         <Run Text="1.  Open the sandbox: Blender starts with an empty scene and the Meshyard panel." /><LineBreak />
-                        <Run Text="2.  In Browse, pick a ship or item and choose Spawn. It's exported and queued here." /><LineBreak />
+                        <Run Text="2.  In Browse, pick a ship or item, then Open in and Blender sandbox. It's exported and queued here." /><LineBreak />
                         <Run Text="3.  In Blender, press N and open the Meshyard tab: queued assets appear in the scene." /><LineBreak />
-                        <Run Text="4.  Spawn animated adds landing gear, door and ramp controls (in Blender's StarBreaker tab)." />
+                        <Run Text="4.  The animated one adds landing gear, door and ramp controls (in Blender's StarBreaker tab)." />
                     </TextBlock>
                 </StackPanel>
             </Border>

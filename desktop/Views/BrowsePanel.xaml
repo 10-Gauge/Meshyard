@@ -4,46 +4,130 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:svc="using:Meshyard.Services">
 
-    <Grid Padding="12,12,4,4" RowSpacing="10">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="194" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
 
-        <AutoSuggestBox x:Name="Search" Margin="0,0,8,0" QueryIcon="Find"
-                        PlaceholderText="Search ships, vehicles, weapons, props…"
-                        TextChanged="Search_TextChanged" QuerySubmitted="Search_QuerySubmitted" />
-
-        <SelectorBar x:Name="Cats" Grid.Row="1" SelectionChanged="Cats_SelectionChanged" />
-
-        <Grid Grid.Row="2" Margin="4,0,8,0">
-            <TextBlock x:Name="CountText" Style="{StaticResource Secondary}" VerticalAlignment="Center" />
-            <CheckBox x:Name="RawGeo" Content="Show everything" HorizontalAlignment="Right" MinWidth="0"
-                      Checked="RawGeo_Changed" Unchecked="RawGeo_Changed"
-                      ToolTipService.ToolTip="Also list raw mesh files and the copies of ships the game makes for its missions" />
-        </Grid>
-
-        <ListView x:Name="Results" Grid.Row="3" SelectionMode="Single" SelectionChanged="Results_SelectionChanged" SingleSelectionFollowsFocus="False"
-                  IncrementalLoadingThreshold="3">
+        <!-- what there is -->
+        <ListView x:Name="Groups" Padding="4,8" SelectionMode="Single" SelectionChanged="Groups_SelectionChanged" SingleSelectionFollowsFocus="False">
             <ListView.ItemTemplate>
-                <DataTemplate x:DataType="svc:AssetItem">
-                    <StackPanel Padding="0,7" Spacing="1">
-                        <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}"
-                                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                        <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource Secondary}"
-                                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                    </StackPanel>
+                <DataTemplate x:DataType="svc:ListGroup">
+                    <Grid ColumnSpacing="10" Margin="-4,0,-4,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="15" />
+                        <TextBlock Grid.Column="1" Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="2" Text="{x:Bind Count}" Style="{StaticResource Secondary}" VerticalAlignment="Center" />
+                    </Grid>
                 </DataTemplate>
             </ListView.ItemTemplate>
         </ListView>
 
-        <StackPanel x:Name="NoResults" Grid.Row="3" Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Center"
-                    Visibility="Collapsed">
-            <FontIcon Glyph="&#xE721;" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-            <TextBlock Text="Nothing matches" Style="{StaticResource BodyStrongTextBlockStyle}" HorizontalAlignment="Center" />
-            <TextBlock Text="Try another word, or a different category." Style="{StaticResource Secondary}" HorizontalAlignment="Center" />
-        </StackPanel>
+        <Grid Grid.Column="1" Padding="12,10,4,4" RowSpacing="8" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Grid ColumnSpacing="8" Margin="2,0,8,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="GroupTitle" Style="{StaticResource BodyStrongTextBlockStyle}" FontSize="16" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountText" Grid.Column="1" Style="{StaticResource Secondary}" VerticalAlignment="Center" />
+                <ToggleButton x:Name="TilesButton" Grid.Column="2" AutomationProperties.Name="Show as pictures" Padding="8" Click="Tiles_Click"
+                              ToolTipService.ToolTip="Show large pictures instead of a list">
+                    <FontIcon Glyph="&#xF0E2;" FontSize="14" />
+                </ToggleButton>
+            </Grid>
+
+            <Grid Grid.Row="1" ColumnSpacing="8" Margin="0,0,8,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <AutoSuggestBox x:Name="Search" QueryIcon="Find" PlaceholderText="Name or maker"
+                                TextChanged="Search_TextChanged" QuerySubmitted="Search_QuerySubmitted" />
+                <Button x:Name="FilterButton" Grid.Column="1" AutomationProperties.Name="Filters" ToolTipService.ToolTip="Narrow the list down and sort it">
+                    <FontIcon Glyph="&#xE71C;" FontSize="14" />
+                    <Button.Flyout>
+                        <Flyout Placement="BottomEdgeAlignedRight">
+                            <StackPanel Spacing="12" Width="260">
+                                <ComboBox x:Name="SortBox" Header="Sort by" HorizontalAlignment="Stretch" SelectionChanged="Filter_Changed" />
+                                <ComboBox x:Name="MakerBox" Header="Maker" HorizontalAlignment="Stretch" SelectionChanged="Filter_Changed" />
+                                <ComboBox x:Name="RoleBox" Header="Role" HorizontalAlignment="Stretch" SelectionChanged="Filter_Changed" />
+                                <ComboBox x:Name="CrewBox" Header="Crew" HorizontalAlignment="Stretch" SelectionChanged="Filter_Changed" />
+                                <ComboBox x:Name="LengthBox" Header="Length" HorizontalAlignment="Stretch" SelectionChanged="Filter_Changed" />
+                                <CheckBox x:Name="RawGeo" Content="Show everything" Click="Everything_Click"
+                                          ToolTipService.ToolTip="Also list the copies of ships and items the game makes for its missions and shops, and raw model files" />
+                                <Button x:Name="ResetFilters" Content="Clear filters" HorizontalAlignment="Stretch" Click="ResetFilters_Click" />
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+            </Grid>
+
+            <ListView x:Name="Results" Grid.Row="2" SelectionMode="Single" SelectionChanged="Results_SelectionChanged" SingleSelectionFollowsFocus="False"
+                      IncrementalLoadingThreshold="3">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                        <Setter Property="Padding" Value="8,0" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="svc:AssetItem">
+                        <StackPanel>
+                            <TextBlock Text="{x:Bind Header}" Visibility="{x:Bind HasHeader}" Style="{StaticResource BodyStrongTextBlockStyle}"
+                                       Margin="0,12,0,4" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                            <Grid ColumnSpacing="12" Padding="0,5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border Width="64" Height="40" CornerRadius="4" Background="{ThemeResource ControlFillColorDefaultBrush}">
+                                    <Grid>
+                                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="15" Foreground="{ThemeResource TextFillColorDisabledBrush}"
+                                                  Visibility="{x:Bind NoPicture, Mode=OneWay}" />
+                                        <Image Source="{x:Bind Picture, Mode=OneWay}" Stretch="Uniform" />
+                                    </Grid>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                    <TextBlock Text="{x:Bind Detail}" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <GridView x:Name="Tiles" Grid.Row="2" SelectionMode="Single" SelectionChanged="Results_SelectionChanged" SingleSelectionFollowsFocus="False"
+                      IncrementalLoadingThreshold="3" Visibility="Collapsed">
+                <GridView.ItemTemplate>
+                    <DataTemplate x:DataType="svc:AssetItem">
+                        <StackPanel Width="136" Padding="4" Spacing="2">
+                            <Border Height="85" CornerRadius="4" Background="{ThemeResource ControlFillColorDefaultBrush}">
+                                <Grid>
+                                    <FontIcon Glyph="{x:Bind Glyph}" FontSize="24" Foreground="{ThemeResource TextFillColorDisabledBrush}"
+                                              Visibility="{x:Bind NoPicture, Mode=OneWay}" />
+                                    <Image Source="{x:Bind Picture, Mode=OneWay}" Stretch="Uniform" />
+                                </Grid>
+                            </Border>
+                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                            <TextBlock Text="{x:Bind Detail}" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        </StackPanel>
+                    </DataTemplate>
+                </GridView.ItemTemplate>
+            </GridView>
+
+            <StackPanel x:Name="NoResults" Grid.Row="2" Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed">
+                <FontIcon Glyph="&#xE721;" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                <TextBlock x:Name="NoTitle" Text="Nothing matches" Style="{StaticResource BodyStrongTextBlockStyle}" HorizontalAlignment="Center" />
+                <TextBlock x:Name="NoText" Style="{StaticResource Secondary}" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="220" />
+            </StackPanel>
+        </Grid>
     </Grid>
 </UserControl>

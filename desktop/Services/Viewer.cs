@@ -12,6 +12,10 @@ public sealed class Viewer
     readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public event Action<string, bool>? Message;
+    /// <summary>The view took its small picture of a model: record, paint, where it is.</summary>
+    public event Action<string, string, string>? Picture;
+    /// <summary>A picture or video was saved: title, path.</summary>
+    public event Action<string, string>? Saved;
 
     public Viewer(WebView2 web) => _web = web;
 
@@ -31,6 +35,8 @@ public sealed class Viewer
             switch (m.Str("type"))
             {
                 case "ready": _ready.TrySetResult(); break;
+                case "picture": Picture?.Invoke(m.Str("record"), m.Str("paint"), m.Str("url")); break;
+                case "saved": Saved?.Invoke(m.Str("title"), m.Str("path")); break;
                 case "message": Message?.Invoke(m.Str("text"), m.Bool("corner")); break;
             }
         };
@@ -49,7 +55,8 @@ public sealed class Viewer
         await _web.ExecuteScriptAsync(js);
     }
 
-    public Task Show(string url) => Call("show", url);
+    /// <summary>about: what it is, for the pictures taken of it (see show in viewer.js).</summary>
+    public Task Show(string url, object? about = null) => Call("show", url, about ?? new { });
     public Task Clear(string text = "") => Call("clear", text);
     public Task Say(string text, bool corner = false) => Call("message", text, corner);
     public Task ResetView() => Call("reset");

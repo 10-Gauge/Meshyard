@@ -36,12 +36,12 @@ public sealed partial class MainWindow : Window
         AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h));
         if (AppWindow.Presenter is OverlappedPresenter p)
         {
-            p.PreferredMinimumWidth = (int)(1180 * scale);
+            p.PreferredMinimumWidth = (int)(1240 * scale);
             p.PreferredMinimumHeight = (int)(700 * scale);
         }
 
         SetIcons();
-        TitleSub.Text = "v" + (Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "");
+        AppTitleBar.Subtitle = "v" + (Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "");
         ApplyTheme(Prefs.Get("theme", "system"));
         Root.ActualThemeChanged += (_, _) => { UpdateCaptionColors(); _ = _state?.Viewer.SetTheme(IsDark); };
         Closed += (_, _) => _engine?.Dispose();
@@ -84,20 +84,23 @@ public sealed partial class MainWindow : Window
             Activity.ItemsSource = jobs.Items;
             jobs.Changed += ShowClearJobs;
             SplashText.Text = "Loading the viewer…";
-            var viewer = new Viewer(ViewerWeb);
+            var viewer = new Viewer(Stage.Web);
             await viewer.InitAsync(api, IsDark);
             _state = new AppState(api, jobs, viewer);
             _state.InstallsLoaded += OnInstallsLoaded;
             _state.ChannelChanged += UpdateWorkspaceState;
             Browse.Init(_state, this);
             Characters.Init(_state, this);
-            Inspector.Init(_state, this);
+            Stage.Init(_state, this);
+            Inspector.Init(_state, this, Stage);
+            ComparePage.Init(_state, this);
+            viewer.Saved += (title, path) => _state.Jobs.Notice(title, Path.GetFileName(path), error: false, path);
             BlenderPage.Init(_state, this);
             SettingsPage.Init(_state, this);
             SplashText.Text = "Looking for your game…";
             await _state.LoadInstallsAsync();
             Splash.Visibility = Visibility.Collapsed;
-            Nav.IsEnabled = true;
+            Nav.IsEnabled = SearchAll.IsEnabled = true;
             Nav.SelectedItem = NavBrowse;
             if (!await ConfirmPersonalUseAsync()) { Close(); return; }
             _ = CheckBlenderAsync(blenderUnpack);
@@ -227,20 +230,20 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(ico);
         }
         catch { }
-        _ = LoadImage(TitleIcon, "app-256.png");
-        _ = LoadImage(SplashIcon, "app-256.png");
+        _ = LoadIcons();
     }
 
-    static async Task LoadImage(Image target, string resource)
+    async Task LoadIcons()
     {
-        using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource);
+        using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("app-256.png");
         if (s == null) return;
         var ms = new MemoryStream();
         await s.CopyToAsync(ms);
         ms.Position = 0;
         var bmp = new BitmapImage();
         await bmp.SetSourceAsync(ms.AsRandomAccessStream());
-        target.Source = bmp;
+        SplashIcon.Source = bmp;
+        AppTitleBar.IconSource = new ImageIconSource { ImageSource = bmp };
     }
 
     // ---------- theme ----------
@@ -269,17 +272,74 @@ public sealed partial class MainWindow : Window
 
     // ---------- navigation ----------
 
-    void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    void Nav_SelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        var tag = args.IsSettingsSelected ? "settings" : (args.SelectedItem as NavigationViewItem)?.Tag as string ?? "browse";
+        if (_state == null) return;
+        var tag = sender.SelectedItem?.Tag as string ?? "browse";
         WorkArea.Visibility = tag is "browse" or "characters" ? Visibility.Visible : Visibility.Collapsed;
+        ComparePage.Visibility = tag == "compare" ? Visibility.Visible : Visibility.Collapsed;
         BlenderPage.Visibility = tag == "blender" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
         Browse.Visibility = tag == "browse" ? Visibility.Visible : Visibility.Collapsed;
         Characters.Visibility = tag == "characters" ? Visibility.Visible : Visibility.Collapsed;
+        SetColumns();
         if (tag == "characters") Characters.Activate();
+        if (tag == "compare") ComparePage.Activate();
         if (tag == "blender") BlenderPage.Activate();
         if (tag == "settings") SettingsPage.Activate();
+    }
+
+    void Workspace_SizeChanged(object sender, SizeChangedEventArgs e) => SetColumns();
+
+    /// <summary>A small window gives the 3D view what the side panels can spare.</summary>
+    void SetColumns()
+    {
+        var wide = Workspace.ActualWidth > 1450;
+        ListColumn.Width = new GridLength(Characters.Visibility == Visibility.Visible ? 380 : wide ? 540 : 460);
+        SideColumn.Width = new GridLength(wide ? 372 : 330);
+    }
+
+    public void ShowSideBySide(string record)
+    {
+        ComparePage.Add(record);
+        Nav.SelectedItem = NavCompare;
+    }
+
+    public void FavoritesChanged() => Browse.FavoritesChanged();
+
+    // ---------- search everything ----------
+
+    int _searchSeq;
+
+    void SearchAll_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        SearchAll.Focus(FocusState.Keyboard);
+    }
+
+    async void SearchAll_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput || _state == null) return;
+        var seq = ++_searchSeq;
+        await Task.Delay(180);
+        if (seq != _searchSeq) return;
+        if (sender.Text.Trim() == "") { sender.ItemsSource = null; return; }
+        try
+        {
+            var d = await _state.Api.GetAsync("api/browse", ("channel", _state.Channel), ("q", sender.Text.Trim()), ("limit", 10));
+            if (seq == _searchSeq) sender.ItemsSource = d.Items("items").Select(i => AssetItem.From(i, _state.Api)).ToList();
+        }
+        catch { /* Enter still searches the list */ }
+    }
+
+    void SearchAll_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        _searchSeq++;
+        sender.ItemsSource = null;
+        Nav.SelectedItem = NavBrowse;
+        if (args.ChosenSuggestion is AssetItem a) { Browse.ClearSelection(); Browse.Open(a); }
+        else if (sender.Text.Trim() != "") Browse.SearchEverything(sender.Text);
+        sender.Text = "";
     }
 
     // ---------- installs ----------
@@ -292,6 +352,7 @@ public sealed partial class MainWindow : Window
         InstallBox.SelectedItem = s.CurrentInstall;
         InstallBox.SelectionChanged += InstallBox_SelectionChanged;
         ToolsBar.IsOpen = !s.HaveGameTools;
+        BlenderText.Text = s.HaveBlender ? "Blender ready" : "No Blender";
         BlenderBar.IsOpen = !s.HaveBlender && !_blenderBarClosed;
         UpdateWorkspaceState();
         SettingsPage.Refresh();
@@ -564,8 +625,6 @@ public sealed partial class MainWindow : Window
         return true;
     }
 
-    void ResetView_Click(object sender, RoutedEventArgs e) => _ = _state?.Viewer.ResetView();
-
     public void ClearBrowseSelection() => Browse.ClearSelection();
 
     // ---------- activity ----------
@@ -585,6 +644,11 @@ public sealed partial class MainWindow : Window
     void Job_Close(InfoBar sender, object args)
     {
         if (sender.DataContext is JobItem j) _state?.Jobs.Remove(j);
+    }
+
+    void Job_Show(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is JobItem j) Paths.Reveal(j.Path);
     }
 
     void Job_PointerEntered(object sender, PointerRoutedEventArgs e) => Hold(sender, true);

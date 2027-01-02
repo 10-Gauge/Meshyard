@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Meshyard.Services;
 
@@ -10,10 +11,10 @@ public sealed partial class Inspector : UserControl
 {
     AppState? _state;
     MainWindow? _main;
+    Stage _stage = null!;
     bool _defaultsApplied;
     int _loadSeq;
     string _variant = "preview";
-    bool _settingGear;
     bool _syncingSize;
     double[]? _realM;                // the selected model's real size in meters (length, width, height)
     string _sizeBy = Prefs.Get("printSizeBy", "size");  // which field the user set last: "scale" or "size"
@@ -48,9 +49,13 @@ public sealed partial class Inspector : UserControl
         return false;
     }
 
-    public void Init(AppState state, MainWindow main)
+    public void Init(AppState state, MainWindow main, Stage stage)
     {
         _state = state;
+        _stage = stage;
+        stage.LoadWanted += (variant, spawn) => _ = LoadModel(variant, spawn);
+        stage.PoseChanged += Reload;
+        stage.PaintChanged += Reload;
         _main = main;
         Fill(MaterialBox, ("filament", "Filament (FDM)"), ("resin", "Resin"));
         Fill(ModeBox, ("solid", "Solid"), ("parts", "Separate parts (kit)"));
@@ -206,20 +211,14 @@ public sealed partial class Inspector : UserControl
     void OnSelection(Target? t)
     {
         Placeholder.Visibility = t == null ? Visibility.Visible : Visibility.Collapsed;
-        Details.Visibility = t == null ? Visibility.Collapsed : Visibility.Visible;
+        Body.Visibility = t == null ? Visibility.Collapsed : Visibility.Visible;
         if (t == null) return;
-        NameText.Text = t.Name;
-        MetaText.Text = t.Meta;
         DescText.Text = t.Description;
         DescText.Visibility = string.IsNullOrWhiteSpace(t.Description) ? Visibility.Collapsed : Visibility.Visible;
-        AssetActions.Visibility = t.IsFigure ? Visibility.Collapsed : Visibility.Visible;
-        // ships have landing gear; the switch keeps its setting from ship to ship
-        GearRow.Visibility = t.Asset?.Category == "spaceships" ? Visibility.Visible : Visibility.Collapsed;
-        WeaponsRow.Visibility = GearRow.Visibility;
-        VtolRow.Visibility = GearRow.Visibility;
-        FlightRow.Visibility = GearRow.Visibility;
-        // bombs and missiles can open their stabilizer fins
-        FinsRow.Visibility = t.Asset != null && IsOrdnance(t.Asset) ? Visibility.Visible : Visibility.Collapsed;
+        RecordText.Text = t.Asset?.Record ?? t.Meta;
+        LoadoutTab.Visibility = t.Asset?.IsVehicle == true ? Visibility.Visible : Visibility.Collapsed;
+        if (t.Asset?.IsVehicle != true && Parts.SelectedItem == LoadoutTab) Parts.SelectedItem = InfoTab;
+        _ = LoadFacts(t);
         PrintResult.IsOpen = false;
         ExportResult.IsOpen = false;
         PlateText.Text = t.Name;
@@ -235,7 +234,6 @@ public sealed partial class Inspector : UserControl
         _realM = null;
         UpdateScaleInfo();
         // a figure has neither: these hide what the last ship left there
-        _ = LoadPaints(t);
         _ = LoadLoadout(t);
         if (t.IsFigure)
         {
@@ -249,7 +247,7 @@ public sealed partial class Inspector : UserControl
             if (firstFigure && VoxelBox.Value > 0.12 && Picked(MaterialBox) != "resin") VoxelBox.Value = 0.1;
             if (firstFigure && Picked(StandBox) == "none") Pick(StandBox, "attached");
             _loadSeq++;
-            _ = _state!.Viewer.Show(_state.Api.Url(t.FigureUrl!));
+            _ = _state!.Viewer.Show(_state.Api.Url(t.FigureUrl!), new { name = t.Name, channel = _state.Channel });
             _ = Measure(t, "preview");
             RefreshPeg(0);  // the new pose came without the last one's stand marker
         }
@@ -259,39 +257,57 @@ public sealed partial class Inspector : UserControl
         }
     }
 
-    // ---------- paints ----------
+    // ---------- info ----------
 
-    bool _settingPaint;
-
-    /// <summary>The ship's paints (liveries), its default first; hidden when it has none.</summary>
-    async Task LoadPaints(Target t)
+    void Parts_SelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        _settingPaint = true;
-        PaintBox.Items.Clear();
-        PaintBox.Visibility = Visibility.Collapsed;
-        _settingPaint = false;
-        if (t.Asset == null) return;
-        try
-        {
-            var d = await _state!.Api.GetAsync($"api/assets/{t.Asset.Id}/paints", ("channel", _state.Channel));
-            if (_state.Selected != t) return;
-            var items = d["items"] as JsonArray ?? [];
-            if (items.Count == 0) return;
-            _settingPaint = true;
-            foreach (var p in items)
-                PaintBox.Items.Add(new ComboBoxItem { Content = p.Str("name"), Tag = p.Str("id") });
-            PaintBox.SelectedIndex = 0;
-            _settingPaint = false;
-            PaintBox.Visibility = Visibility.Visible;
-        }
-        catch { /* no paints: the box stays hidden */ }
+        if (PrintFoot == null) return;   // still loading
+        foreach (var (tab, part) in new (SelectorBarItem, FrameworkElement)[]
+                 { (InfoTab, InfoPart), (LoadoutTab, LoadoutPart), (PrintTab, PrintPart), (PrintTab, PrintFoot), (ExportTab, ExportPart) })
+            part.Visibility = sender.SelectedItem == tab ? Visibility.Visible : Visibility.Collapsed;
+        Details.ChangeView(null, 0, null, true);
     }
 
-    string PaintId => PaintBox.Visibility == Visibility.Visible && PaintBox.SelectedItem is ComboBoxItem { Tag: string id } ? id : "";
-
-    void Paint_Changed(object sender, SelectionChangedEventArgs e)
+    /// <summary>Role, crew, size, speed, weapons and components, from the game's records.</summary>
+    async Task LoadFacts(Target t)
     {
-        if (_settingPaint || _state?.Selected?.Asset == null) return;
+        FactsPanel.Children.Clear();
+        if (t.Asset?.IsVehicle != true) return;
+        try
+        {
+            var d = await _state!.Api.GetAsync($"api/assets/{t.Asset.Id}/facts", ("channel", _state.Channel));
+            if (_state.Selected != t) return;
+            FactsPanel.Children.Clear();
+            var secondary = (Style)Application.Current.Resources["Secondary"];
+            foreach (var section in Facts.Lines(d).GroupBy(f => f.Section))
+            {
+                FactsPanel.Children.Add(new TextBlock { Text = section.Key, Style = (Style)Application.Current.Resources["SectionHeader"] });
+                foreach (var f in section)
+                {
+                    var row = new Grid { ColumnSpacing = 12, Margin = new Thickness(0, 3, 0, 3) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition());
+                    row.Children.Add(new TextBlock { Text = f.Label, Style = secondary, TextWrapping = TextWrapping.Wrap });
+                    var value = new TextBlock { Text = f.Value, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                    Grid.SetColumn(value, 1);
+                    row.Children.Add(value);
+                    FactsPanel.Children.Add(row);
+                }
+            }
+        }
+        catch { /* the rest of the panel works without */ }
+    }
+
+    // ---------- the model in the view ----------
+
+    string PaintId => _stage.PaintId;
+
+    /// <summary>The paint, a switch or a weapon changed: show the model again with it.</summary>
+    void Reload()
+    {
+        if (_state?.Selected?.Asset == null) return;
+        PrintResult.IsOpen = false;
+        ExportResult.IsOpen = false;
         _ = LoadModel(_variant);
     }
 
@@ -305,9 +321,10 @@ public sealed partial class Inspector : UserControl
     {
         _settingLoadout = true;
         LoadoutPanel.Children.Clear();
-        LoadoutExpander.Visibility = Visibility.Collapsed;
         _settingLoadout = false;
-        if (t.Asset == null || (t.Asset.Category != "spaceships" && t.Asset.Category != "groundvehicles")) return;
+        LoadoutSummary.Text = "This one has no weapons to swap.";
+        LoadoutReset.Visibility = Visibility.Collapsed;
+        if (t.Asset?.IsVehicle != true) return;
         try
         {
             var d = await _state!.Api.GetAsync($"api/assets/{t.Asset.Id}/loadout", ("channel", _state.Channel));
@@ -332,16 +349,14 @@ public sealed partial class Inspector : UserControl
             }
             _settingLoadout = false;
             UpdateLoadoutSummary();
-            LoadoutExpander.Visibility = Visibility.Visible;
         }
-        catch { _settingLoadout = false; /* no slots: the section stays hidden */ }
+        catch { _settingLoadout = false; /* no slots: the tab says so */ }
     }
 
     /// <summary>The swapped slots: {slot id: item record}; empty for the default loadout.</summary>
     JsonObject LoadoutPicks()
     {
         var picks = new JsonObject();
-        if (LoadoutExpander.Visibility != Visibility.Visible) return picks;
         foreach (var box in LoadoutPanel.Children.OfType<ComboBox>())
             if (box.Tag is string id && box.SelectedItem is ComboBoxItem { Tag: string rec } && rec.Length > 0)
                 picks[id] = rec;
@@ -377,26 +392,13 @@ public sealed partial class Inspector : UserControl
         _ = LoadModel(_variant);
     }
 
-    bool GearUp => GearSwitch.IsOn && GearRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
-    bool WeaponsOut => WeaponsSwitch.IsOn && WeaponsRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
-    bool VtolOn => VtolSwitch.IsOn && VtolRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
-    bool FlightOn => FlightSwitch.IsOn && FlightRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
-    bool FinsOut => FinsSwitch.IsOn && FinsRow.Visibility == Visibility.Visible && _state?.Selected?.Asset != null;
-
-    // bombs, missiles and torpedoes: the game files them under ships/weapons/missiles
-    // ("BOMB_S10_FSKI_Colossus", "MISL_S03_...", "TORP_S10_...")
-    static bool IsOrdnance(AssetItem a) =>
-        a.Category == "scitem" && (a.Subcategory.Contains("weapons/missiles", StringComparison.OrdinalIgnoreCase)
-            || System.Text.RegularExpressions.Regex.IsMatch(a.Record, "^(bomb|misl|missile|torp|torpedo)_",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase));
-
-    void Gear_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_settingGear || _state?.Selected?.Asset == null) return;
-        PrintResult.IsOpen = false;
-        ExportResult.IsOpen = false;
-        _ = LoadModel(_variant);
-    }
+    // a switch counts only while it is shown: each kind of thing has its own
+    static bool On(ToggleButton b) => b.IsChecked == true && b.Visibility == Visibility.Visible;
+    bool GearUp => On(_stage.GearToggle) && _state?.Selected?.Asset != null;
+    bool WeaponsOut => On(_stage.WeaponsToggle) && _state?.Selected?.Asset != null;
+    bool VtolOn => On(_stage.VtolToggle) && _state?.Selected?.Asset != null;
+    bool FlightOn => On(_stage.FlightToggle) && _state?.Selected?.Asset != null;
+    bool FinsOut => On(_stage.FinsToggle) && _state?.Selected?.Asset != null;
 
     async Task LoadModel(string variant, bool spawn = false)
     {
@@ -409,9 +411,15 @@ public sealed partial class Inspector : UserControl
         var vtol = VtolOn && variant != "animated";
         var flight = FlightOn && variant != "animated";
         var fins = FinsOut && variant != "animated";
+        var picks = variant == "animated" ? new JsonObject() : LoadoutPicks();
+        // for its picture in the list and the paint strip: only the way it stands by itself
+        var plain = !(gearUp || weaponsOut || vtol || flight || fins) && variant != "animated" && picks.Count == 0;
+        var about = new { record = t.Asset.Record, paint = PaintId, name = t.Name, paintName = _stage.PaintTitle, channel = s.Channel,
+                          picture = plain, vehicle = t.Asset.IsVehicle };
         if (!spawn)
         {
             _variant = variant;
+            _stage.ShowVariant(variant);
             await s.Viewer.Clear(gearUp || weaponsOut || vtol || flight || fins
                 ? (gearUp ? "Retracting the landing gear" : weaponsOut ? "Deploying the weapons"
                    : vtol ? "Swinging the thrusters into VTOL mode" : flight ? "Opening the flaps" : "Opening the stabilizers")
@@ -426,12 +434,12 @@ public sealed partial class Inspector : UserControl
                 ["gear"] = gearUp ? "up" : "down", ["weapons"] = weaponsOut ? "out" : "", ["vtol"] = vtol, ["flight"] = flight,
                 ["fins"] = fins,
                 ["paint"] = variant == "animated" ? "" : PaintId,
-                ["loadout"] = variant == "animated" ? new JsonObject() : LoadoutPicks(),
+                ["loadout"] = picks,
             });
             var r = await s.Jobs.RunAsync(job);
             if (!spawn && seq == _loadSeq && r.Str("url") is { Length: > 0 } url)
             {
-                await s.Viewer.Show(s.Api.Url(url));
+                await s.Viewer.Show(s.Api.Url(url), about);
                 _ = Measure(t, variant);
                 RefreshPeg(0);
             }
@@ -442,9 +450,7 @@ public sealed partial class Inspector : UserControl
             {
                 // this ship can't retract (or Blender is missing): say why, and show it gear down
                 _main!.ShowError("Landing gear up isn't available", LastLines(e.Message));
-                _settingGear = true;
-                GearSwitch.IsOn = false;
-                _settingGear = false;
+                _stage.GearToggle.IsChecked = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
             }
@@ -452,9 +458,7 @@ public sealed partial class Inspector : UserControl
             {
                 // most ships' guns are fixed: say so, and show it as exported
                 _main!.ShowError("This ship has no deployable weapons", LastLines(e.Message));
-                _settingGear = true;
-                WeaponsSwitch.IsOn = false;
-                _settingGear = false;
+                _stage.WeaponsToggle.IsChecked = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
             }
@@ -462,9 +466,7 @@ public sealed partial class Inspector : UserControl
             {
                 // most ships have no VTOL mode: say so, and show it as exported
                 _main!.ShowError("This ship has no VTOL mode", LastLines(e.Message));
-                _settingGear = true;
-                VtolSwitch.IsOn = false;
-                _settingGear = false;
+                _stage.VtolToggle.IsChecked = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
             }
@@ -472,9 +474,7 @@ public sealed partial class Inspector : UserControl
             {
                 // only a few ships have flaps that open for flight: say so, and show it as exported
                 _main!.ShowError("This ship has no flight mode flaps", LastLines(e.Message));
-                _settingGear = true;
-                FlightSwitch.IsOn = false;
-                _settingGear = false;
+                _stage.FlightToggle.IsChecked = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
             }
@@ -482,9 +482,7 @@ public sealed partial class Inspector : UserControl
             {
                 // not every bomb or missile opens fins: say so, and show it as exported
                 _main!.ShowError("These stabilizers don't open", LastLines(e.Message));
-                _settingGear = true;
-                FinsSwitch.IsOn = false;
-                _settingGear = false;
+                _stage.FinsToggle.IsChecked = false;
                 if (!spawn && seq == _loadSeq) _ = LoadModel(variant);
                 return;
             }
@@ -492,11 +490,6 @@ public sealed partial class Inspector : UserControl
             else if (e is not JobFailedException) _main!.ShowError("Couldn't spawn it", e.Message);
         }
     }
-
-    void Preview_Click(object sender, RoutedEventArgs e) => _ = LoadModel("preview");
-    void Full_Click(object sender, RoutedEventArgs e) => _ = LoadModel("full");
-    void Spawn_Click(object sender, RoutedEventArgs e) => _ = LoadModel("full", true);
-    void SpawnAnim_Click(object sender, RoutedEventArgs e) => _ = LoadModel("animated", true);
 
     static string LastLines(string s) => string.Join(" ", s.Split('\n', StringSplitOptions.RemoveEmptyEntries).TakeLast(3));
 

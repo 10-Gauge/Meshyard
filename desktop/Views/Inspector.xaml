@@ -12,371 +12,261 @@
                        HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="240" />
         </StackPanel>
 
-        <ScrollViewer x:Name="Details" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" IsTabStop="True">
-            <StackPanel Padding="18,16,18,24" Spacing="12">
-                <StackPanel Spacing="4">
-                    <TextBlock x:Name="NameText" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                    <TextBlock x:Name="MetaText" Style="{StaticResource Secondary}" IsTextSelectionEnabled="True" />
+        <Grid x:Name="Body" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <SelectorBar x:Name="Parts" Margin="8,4,8,0" SelectionChanged="Parts_SelectionChanged">
+                <SelectorBarItem x:Name="InfoTab" Text="Info" IsSelected="True" />
+                <SelectorBarItem x:Name="LoadoutTab" Text="Loadout" />
+                <SelectorBarItem x:Name="PrintTab" Text="Print" />
+                <SelectorBarItem x:Name="ExportTab" Text="Export" />
+            </SelectorBar>
+
+            <ScrollViewer x:Name="Details" Grid.Row="1" VerticalScrollBarVisibility="Auto" IsTabStop="True">
+            <StackPanel Padding="18,12,18,24" Spacing="12">
+                <!-- what the game says about it -->
+                <StackPanel x:Name="InfoPart" Spacing="12">
+                    <TextBlock x:Name="DescText" Style="{StaticResource BodyTextBlockStyle}" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsTextSelectionEnabled="True" />
+                    <StackPanel x:Name="FactsPanel" />
+                    <TextBlock x:Name="RecordText" Style="{StaticResource Secondary}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                 </StackPanel>
-                <TextBlock x:Name="DescText" Style="{StaticResource BodyTextBlockStyle}" TextWrapping="Wrap" MaxLines="7"
-                           TextTrimming="WordEllipsis" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-
-                <!-- asset actions -->
-                <Grid x:Name="AssetActions" ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <Button x:Name="PreviewButton" AutomationProperties.Name="Preview" HorizontalAlignment="Stretch" Click="Preview_Click"
-                            ToolTipService.ToolTip="Quick, lighter preview">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE890;" FontSize="14" />
-                            <TextBlock Text="Preview" />
-                        </StackPanel>
-                    </Button>
-                    <Button x:Name="FullButton" AutomationProperties.Name="Full detail" Grid.Column="1" HorizontalAlignment="Stretch" Click="Full_Click"
-                            ToolTipService.ToolTip="Full-detail model with textures">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE71E;" FontSize="14" />
-                            <TextBlock Text="Full detail" />
-                        </StackPanel>
-                    </Button>
-                    <DropDownButton x:Name="SpawnButton" AutomationProperties.Name="Spawn" Grid.Column="2" HorizontalAlignment="Stretch"
-                                    ToolTipService.ToolTip="Queue it for the Blender sandbox">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xEA86;" FontSize="14" />
-                            <TextBlock Text="Spawn" />
-                        </StackPanel>
-                        <DropDownButton.Flyout>
-                            <MenuFlyout Placement="BottomEdgeAlignedRight">
-                                <MenuFlyoutItem Text="Spawn in Blender sandbox" Click="Spawn_Click">
-                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEA86;" /></MenuFlyoutItem.Icon>
-                                </MenuFlyoutItem>
-                                <MenuFlyoutItem Text="Spawn animated (gear, doors, ramps)" Click="SpawnAnim_Click">
-                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
-                                </MenuFlyoutItem>
-                            </MenuFlyout>
-                        </DropDownButton.Flyout>
-                    </DropDownButton>
-                </Grid>
-
-                <ComboBox x:Name="PaintBox" Header="Paint" HorizontalAlignment="Stretch" Visibility="Collapsed"
-                          SelectionChanged="Paint_Changed"
-                          ToolTipService.ToolTip="The ship's paints (liveries) from the game: the viewer and exports use the one picked here" />
 
                 <!-- weapon loadout: swap guns, mining lasers and missile racks for others of the same size -->
-                <Expander x:Name="LoadoutExpander" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                    <Expander.Header>
-                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,10">
-                            <FontIcon Glyph="&#xE7C1;" FontSize="16" />
-                            <StackPanel>
-                                <TextBlock Text="Weapon loadout" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                                <TextBlock x:Name="LoadoutSummary" Text="Swap weapons for others of the same size" Style="{StaticResource Secondary}" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Expander.Header>
-                    <StackPanel Spacing="10">
-                        <StackPanel x:Name="LoadoutPanel" Spacing="10" />
-                        <HyperlinkButton x:Name="LoadoutReset" Content="Back to the default loadout" Click="LoadoutReset_Click" Padding="0" />
-                    </StackPanel>
-                </Expander>
-
-                <Grid x:Name="GearRow" ColumnSpacing="12" Margin="2,0,0,0"
-                      ToolTipService.ToolTip="Show and print the ship with its landing gear retracted and the gear doors closed. Ships that change shape on the ground show it, with wings folded or engines moved, with the gear down once the gear has been raised once.">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE709;" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="GearSwitch" Grid.Column="1" Header="Landing gear" OffContent="Down" OnContent="Up"
-                                  Toggled="Gear_Toggled" AutomationProperties.Name="Landing gear up" />
-                </Grid>
-
-                <Grid x:Name="WeaponsRow" ColumnSpacing="12" Margin="2,0,0,0"
-                      ToolTipService.ToolTip="Show and print the ship with its deployable guns and missile racks out (Alpha Wolf, M80 and others)">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE7C1;" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="WeaponsSwitch" Grid.Column="1" Header="Weapons" OffContent="Stowed" OnContent="Deployed"
-                                  Toggled="Gear_Toggled" AutomationProperties.Name="Weapons deployed" />
-                </Grid>
-
-                <Grid x:Name="VtolRow" ColumnSpacing="12" Margin="2,0,0,0"
-                      ToolTipService.ToolTip="Show and print the ship with its thrusters swung down for vertical flight (Starlifter, Paladin, Golem and others)">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE74B;" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="VtolSwitch" Grid.Column="1" Header="VTOL mode" OffContent="Off" OnContent="On"
-                                  Toggled="Gear_Toggled" AutomationProperties.Name="VTOL mode" />
-                </Grid>
-
-                <Grid x:Name="FlightRow" ColumnSpacing="12" Margin="2,0,0,0"
-                      ToolTipService.ToolTip="Show and print the ship in flight mode: the Stingray draws its wings in and stands its wingtip fins up, the Reliant stands its wings upright, the Corsair spreads them">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE709;" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="FlightSwitch" Grid.Column="1" Header="Flight mode" OffContent="Off" OnContent="On"
-                                  Toggled="Gear_Toggled" AutomationProperties.Name="Flight mode" />
-                </Grid>
-
-                <Grid x:Name="FinsRow" ColumnSpacing="12" Margin="2,0,0,0"
-                      ToolTipService.ToolTip="Show and print the bomb or missile with its stabilizer fins opened, the way it flies once dropped (Colossus, Stormburst, Thunderball and others)">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE709;" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="FinsSwitch" Grid.Column="1" Header="Stabilizers" OffContent="In" OnContent="Out"
-                                  Toggled="Gear_Toggled" AutomationProperties.Name="Stabilizers out" />
-                </Grid>
+                <StackPanel x:Name="LoadoutPart" Spacing="10" Visibility="Collapsed">
+                    <TextBlock x:Name="LoadoutSummary" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                    <StackPanel x:Name="LoadoutPanel" Spacing="10" />
+                    <HyperlinkButton x:Name="LoadoutReset" Content="Back to the default loadout" Click="LoadoutReset_Click" Padding="0" />
+                </StackPanel>
 
                 <!-- 3D print -->
-                <Expander x:Name="PrintExpander" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                    <Expander.Header>
-                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,10">
-                            <FontIcon Glyph="&#xE749;" FontSize="16" />
-                            <StackPanel>
-                                <TextBlock Text="3D print" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                                <TextBlock Text="A watertight file for your slicer" Style="{StaticResource Secondary}" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Expander.Header>
-                    <StackPanel Spacing="12">
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <NumberBox x:Name="ScaleBox" Header="Scale (1 : N)" Minimum="0.1" Maximum="100000" SmallChange="10"
-                                       LargeChange="100" SpinButtonPlacementMode="Compact" PlaceholderText="500"
-                                       ValueChanged="Scale_Changed"
-                                       ToolTipService.ToolTip="Print every model at the same scale and their sizes compare like they do in the game" />
-                            <NumberBox x:Name="SizeBox" Grid.Column="1" Header="Longest side (mm)" Minimum="1" Maximum="100000" SmallChange="5"
-                                       LargeChange="25" SpinButtonPlacementMode="Compact" ValueChanged="Size_Changed" />
-                        </Grid>
-                        <TextBlock x:Name="ScaleInfo" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
-                        <Grid ColumnSpacing="12" RowSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <ComboBox x:Name="MaterialBox" Header="Material" HorizontalAlignment="Stretch" SelectionChanged="Material_Changed"
-                                      ToolTipService.ToolTip="Resin keeps much finer detail: thin edges, small gaps and pipes stay as they are in the game. Sets the detail and strength below to match." />
-                            <NumberBox x:Name="VoxelBox" Grid.Column="1" Header="Detail (mm)" Maximum="2"
-                                       SpinButtonPlacementMode="Compact"
-                                       ToolTipService.ToolTip="The finest detail of the surface: 0.05 suits resin, 0.2 to 0.4 suits FDM" />
-                            <ComboBox x:Name="ModeBox" Grid.Row="1" Header="Body" HorizontalAlignment="Stretch" SelectionChanged="Mode_Changed" />
-                            <ComboBox x:Name="FormatBox" Grid.Row="1" Grid.Column="1" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled" />
-                            <ComboBox x:Name="ColorsBox" Grid.Row="2" Header="Paint colors" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled"
-                                      ToolTipService.ToolTip="3MF only: paint the print in the ship's colors (and the paint picked above), ready for Bambu Studio's AMS. Off prints one color." />
-                            <ComboBox x:Name="PaintDetailBox" Grid.Row="2" Grid.Column="1" Header="Smallest paint detail" HorizontalAlignment="Stretch"
-                                      ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
-                        </Grid>
-                        <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, hatches, vents)" OnContent="On" OffContent="Off"
-                                      ToolTipService.ToolTip="Cuts the panel lines and hatches the game paints on into the surface. On filament, engines, guns and other bare parts get all of them, painted panels only the main lines. Resin gets everything" />
+                <StackPanel x:Name="PrintPart" Spacing="12" Visibility="Collapsed">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <NumberBox x:Name="ScaleBox" Header="Scale (1 : N)" Minimum="0.1" Maximum="100000" SmallChange="10"
+                                   LargeChange="100" SpinButtonPlacementMode="Compact" PlaceholderText="500"
+                                   ValueChanged="Scale_Changed"
+                                   ToolTipService.ToolTip="Print every model at the same scale and their sizes compare like they do in the game" />
+                        <NumberBox x:Name="SizeBox" Grid.Column="1" Header="Longest side (mm)" Minimum="1" Maximum="100000" SmallChange="5"
+                                   LargeChange="25" SpinButtonPlacementMode="Compact" ValueChanged="Size_Changed" />
+                    </Grid>
+                    <TextBlock x:Name="ScaleInfo" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                    <Grid ColumnSpacing="12" RowSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <ComboBox x:Name="MaterialBox" Header="Material" HorizontalAlignment="Stretch" SelectionChanged="Material_Changed"
+                                  ToolTipService.ToolTip="Resin keeps much finer detail: thin edges, small gaps and pipes stay as they are in the game. Sets the detail and strength below to match." />
+                        <NumberBox x:Name="VoxelBox" Grid.Column="1" Header="Detail (mm)" Maximum="2"
+                                   SpinButtonPlacementMode="Compact"
+                                   ToolTipService.ToolTip="The finest detail of the surface: 0.05 suits resin, 0.2 to 0.4 suits FDM" />
+                        <ComboBox x:Name="ModeBox" Grid.Row="1" Header="Body" HorizontalAlignment="Stretch" SelectionChanged="Mode_Changed" />
+                        <ComboBox x:Name="FormatBox" Grid.Row="1" Grid.Column="1" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled" />
+                        <ComboBox x:Name="ColorsBox" Grid.Row="2" Header="Paint colors" HorizontalAlignment="Stretch" SelectionChanged="Paint_Toggled"
+                                  ToolTipService.ToolTip="3MF only: paint the print in the ship's colors (and the paint picked above), ready for Bambu Studio's AMS. Off prints one color." />
+                        <ComboBox x:Name="PaintDetailBox" Grid.Row="2" Grid.Column="1" Header="Smallest paint detail" HorizontalAlignment="Stretch"
+                                  ToolTipService.ToolTip="Painted 3MF: color patches and slivers smaller than this take the color around them, for cleaner paint lines. Smaller keeps tiny lights and decals." />
+                    </Grid>
+                    <ToggleSwitch x:Name="PanelSwitch" Header="Panel details (seams, hatches, vents)" OnContent="On" OffContent="Off"
+                                  ToolTipService.ToolTip="Cuts the panel lines and hatches the game paints on into the surface. On filament, engines, guns and other bare parts get all of them, painted panels only the main lines. Resin gets everything" />
 
-                        <TextBlock Text="Pieces" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
-                        <ComboBox x:Name="PiecesBox" Header="Print" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
-                                  ToolTipService.ToolTip="Turrets (or guns too) print on their own, flat on the plate, so no supports pull on thin barrels. Each one gets a pin hole and a matching hole in the hull, and keeps its paint." />
-                        <ToggleSwitch x:Name="EnginesSwitch" Header="Large engines separate" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
-                                      ToolTipService.ToolTip="Engines that stand out on both sides of the ship, like the Cutter's, print on their own with their housings, so the hull needs less support. They pin back on" />
-                        <ToggleSwitch x:Name="FitSwitch" Header="Cut the hull to fit my printer" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
-                                      ToolTipService.ToolTip="Cuts a hull that is too big for the printer into as few pieces as possible, each on its own plate, with pins to line them up" />
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <ComboBox x:Name="PrinterBox" Header="Printer" HorizontalAlignment="Stretch" SelectionChanged="Printer_Changed"
-                                      ToolTipService.ToolTip="With Bambu Studio on this PC, a 3MF in pieces is a finished project for this printer: one painted piece per plate" />
-                            <ComboBox x:Name="PoseBox" Grid.Column="1" Header="Print direction" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
-                                      ToolTipService.ToolTip="How the hull stands on the plate. A cut piece turns over when it stands better on its flat cut" />
-                        </Grid>
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <NumberBox x:Name="BedWBox" Header="Width (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
-                            <NumberBox x:Name="BedDBox" Grid.Column="1" Header="Depth (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
-                            <NumberBox x:Name="BedHBox" Grid.Column="2" Header="Height (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
-                        </Grid>
-                        <Button x:Name="ItemsButton" AutomationProperties.Name="Choose what comes off" Click="Items_Click" HorizontalAlignment="Stretch">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xE71D;" FontSize="14" />
-                                <TextBlock Text="Choose what comes off…" />
-                            </StackPanel>
-                        </Button>
-                        <StackPanel x:Name="ItemsPanel" Spacing="6" Visibility="Collapsed">
-                            <TextBlock x:Name="ItemsSummary" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
-                            <StackPanel x:Name="ItemRows" Spacing="6" />
+                    <TextBlock Text="Pieces" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
+                    <ComboBox x:Name="PiecesBox" Header="Print" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
+                              ToolTipService.ToolTip="Turrets (or guns too) print on their own, flat on the plate, so no supports pull on thin barrels. Each one gets a pin hole and a matching hole in the hull, and keeps its paint." />
+                    <ToggleSwitch x:Name="EnginesSwitch" Header="Large engines separate" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
+                                  ToolTipService.ToolTip="Engines that stand out on both sides of the ship, like the Cutter's, print on their own with their housings, so the hull needs less support. They pin back on" />
+                    <ToggleSwitch x:Name="FitSwitch" Header="Cut the hull to fit my printer" OnContent="On" OffContent="Off" Toggled="Fit_Toggled"
+                                  ToolTipService.ToolTip="Cuts a hull that is too big for the printer into as few pieces as possible, each on its own plate, with pins to line them up" />
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="PrinterBox" Header="Printer" HorizontalAlignment="Stretch" SelectionChanged="Printer_Changed"
+                                  ToolTipService.ToolTip="With Bambu Studio on this PC, a 3MF in pieces is a finished project for this printer: one painted piece per plate" />
+                        <ComboBox x:Name="PoseBox" Grid.Column="1" Header="Print direction" HorizontalAlignment="Stretch" SelectionChanged="Pieces_Changed"
+                                  ToolTipService.ToolTip="How the hull stands on the plate. A cut piece turns over when it stands better on its flat cut" />
+                    </Grid>
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <NumberBox x:Name="BedWBox" Header="Width (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                        <NumberBox x:Name="BedDBox" Grid.Column="1" Header="Depth (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                        <NumberBox x:Name="BedHBox" Grid.Column="2" Header="Height (mm)" Minimum="50" Maximum="2000" ValueChanged="Bed_Changed" />
+                    </Grid>
+                    <Button x:Name="ItemsButton" AutomationProperties.Name="Choose what comes off" Click="Items_Click" HorizontalAlignment="Stretch">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE71D;" FontSize="14" />
+                            <TextBlock Text="Choose what comes off…" />
                         </StackPanel>
-
-                        <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
-                        <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <NumberBox x:Name="NozzleBox" Header="Nozzle (mm)" Maximum="1.2"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />
-                            <NumberBox x:Name="MinNBox" Grid.Column="1" Header="At least (nozzle widths)" Minimum="1" Maximum="10"
-                                       SmallChange="0.5" SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />
-                        </Grid>
-                        <TextBlock x:Name="MinMmText" Style="{StaticResource Secondary}" />
-                        <Button x:Name="ThinButton" AutomationProperties.Name="Find thin parts" Click="Thin_Click" HorizontalAlignment="Stretch">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xE71E;" FontSize="14" />
-                                <TextBlock Text="Find thin parts…" />
-                            </StackPanel>
-                        </Button>
-                        <StackPanel x:Name="ThinPanel" Spacing="6" Visibility="Collapsed">
-                            <TextBlock x:Name="ThinSummary" Style="{StaticResource Secondary}" />
-                            <StackPanel x:Name="ThinRows" Spacing="6" />
-                        </StackPanel>
-
-                        <TextBlock Text="Display" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
-                        <ComboBox x:Name="StandBox" Header="Stand" HorizontalAlignment="Stretch" SelectionChanged="Stand_Changed" />
-                        <Grid ColumnSpacing="12" RowSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <ComboBox x:Name="ShapeBox" Header="Base" HorizontalAlignment="Stretch" SelectionChanged="Stand_Changed" />
-                            <NumberBox x:Name="StandHBox" Grid.Column="1" Header="Stand height (mm)" Minimum="5" Maximum="300" SmallChange="5"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed" />
-                            <NumberBox x:Name="TiltBox" Grid.Row="1" Header="Incline (°)" Minimum="-45" Maximum="45" SmallChange="5"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Nose up (negative: nose down). The nose points to the right of the stand, seen from the front." />
-                            <NumberBox x:Name="RollBox" Grid.Row="1" Grid.Column="1" Header="Tilt (°)" Minimum="-60" Maximum="60" SmallChange="5"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Banks the ship: right wing down, toward the front of the stand (negative: left wing down, away from the front)" />
-                            <NumberBox x:Name="HollowBox" Grid.Row="3" Header="Hollow walls (mm)" Minimum="0" Maximum="10"
-                                       SmallChange="0.5" SpinButtonPlacementMode="Compact"
-                                       ToolTipService.ToolTip="For resin: leaves walls this thick. 0 keeps it solid." />
-                            <NumberBox x:Name="PegFwdBox" Grid.Row="2" Header="Peg forward (mm)" Minimum="-500" Maximum="500" SmallChange="2"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Moves the stand's peg toward the nose (negative: toward the tail) from where the app puts it, for example off a fin" />
-                            <NumberBox x:Name="PegSideBox" Grid.Row="2" Grid.Column="1" Header="Peg right (mm)" Minimum="-500" Maximum="500" SmallChange="2"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Moves the stand's peg to the right (negative: to the left)" />
-                            <ComboBox x:Name="PostsBox" Grid.Row="3" Grid.Column="1" Header="Posts" HorizontalAlignment="Stretch"
-                                      SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Two posts, fore and aft, for long or heavy prints" />
-                            <NumberBox x:Name="BaseWBox" Grid.Row="4" Header="Base width (mm)" Minimum="0" Maximum="600" SmallChange="5"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Base width along the ship (a round base's diameter). 0 sizes it from the model" />
-                            <NumberBox x:Name="BaseDBox" Grid.Row="4" Grid.Column="1" Header="Base depth (mm)" Minimum="0" Maximum="400" SmallChange="5"
-                                       SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
-                                       ToolTipService.ToolTip="Rectangular base depth, front to back. 0 sizes it from the model" />
-                            <ComboBox x:Name="BaseColorBox" Grid.Row="5" Header="Base color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF (Paint colors on): the base's filament" />
-                            <ComboBox x:Name="PostColorBox" Grid.Row="5" Grid.Column="1" Header="Peg color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF: the filament of the post that holds the ship up, peg included. Pick Clear and load a clear filament for it" />
-                            <ComboBox x:Name="LogoColorBox" Grid.Row="6" Header="Logo color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF: the logo's filament" />
-                            <ComboBox x:Name="TextColorBox" Grid.Row="6" Grid.Column="1" Header="Text color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF: the plate's first line" />
-                            <ComboBox x:Name="Text2ColorBox" Grid.Row="7" Header="Second line color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                      ToolTipService.ToolTip="Painted 3MF: the plate's second line" />
-                        </Grid>
-                        <ToggleSwitch x:Name="StandViewSwitch" Header="Show on stand" OnContent="On" OffContent="Off"
-                                      Toggled="StandView_Toggled"
-                                      ToolTipService.ToolTip="Shows the ship in the viewer on the stand these settings make, seen from the stand's front: base, post, height, incline and tilt. The viewer's stand is a simple stand-in: the exported one adds the name plate, lettering, logo and beveled front." />
-                        <Button x:Name="RefreshStandButton" Click="RefreshStand_Click" HorizontalAlignment="Stretch"
-                                ToolTipService.ToolTip="Builds the stand again with the current text, logo, colors and size and shows it in the viewer">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xE72C;" FontSize="14" />
-                                <TextBlock Text="Refresh stand" />
-                            </StackPanel>
-                        </Button>
-                        <TextBlock x:Name="PegNote" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
-                        <TextBox x:Name="PlateText" Header="Name plate text" MaxLength="60" PlaceholderText="Ship name" TextChanged="Plate_Changed" />
-                        <TextBox x:Name="PlateText2" Header="Second line (optional, smaller)" MaxLength="60" TextChanged="Plate_Changed"
-                                 PlaceholderText="Ship's own name, a motto, a date…" />
-                        <ComboBox x:Name="LogoBox" Header="Embossed logo" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
-                                  ToolTipService.ToolTip="The manufacturer's logo from the game, raised on the plate beside the text" />
-                        <ToggleSwitch x:Name="ScaleSwitch" Header="Scale on the plate" OffContent="Off" OnContent="On, like 1:85" Toggled="Plate_Toggled"
-                                      ToolTipService.ToolTip="Adds the print scale to the plate's second line" />
-
-                        <TextBlock x:Name="LastPrintText" Style="{StaticResource Secondary}" TextWrapping="Wrap" Visibility="Collapsed" />
-                        <Button x:Name="PrintButton" AutomationProperties.Name="Export printable file" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch"
-                                Margin="0,8,0,0" Click="Print_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xE749;" FontSize="14" />
-                                <TextBlock Text="Export printable file" />
-                            </StackPanel>
-                        </Button>
-                        <TextBlock Style="{StaticResource Secondary}" TextWrapping="Wrap"
-                                   Text="For personal use only. Don't share, upload or sell exported files, or prints made from them." />
-                        <StackPanel x:Name="PrintBusy" Spacing="6" Visibility="Collapsed">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <ProgressBar x:Name="PrintBusyBar" IsIndeterminate="True" VerticalAlignment="Center" />
-                                <TextBlock x:Name="PrintPercentText" Grid.Column="1" />
-                            </Grid>
-                            <TextBlock x:Name="PrintBusyText" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
-                        </StackPanel>
-                        <InfoBar x:Name="PrintResult" IsClosable="True" />
-                        <HyperlinkButton Content="Print history…" Padding="0" Click="History_Click"
-                                         ToolTipService.ToolTip="Everything you've exported for printing, with the scale of each" />
+                    </Button>
+                    <StackPanel x:Name="ItemsPanel" Spacing="6" Visibility="Collapsed">
+                        <TextBlock x:Name="ItemsSummary" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                        <StackPanel x:Name="ItemRows" Spacing="6" />
                     </StackPanel>
-                </Expander>
+
+                    <TextBlock Text="Strength" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
+                    <ToggleSwitch x:Name="ThickenSwitch" Header="Thicken thin parts (antennas, barrels, fins)" OnContent="On" OffContent="Off" />
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <NumberBox x:Name="NozzleBox" Header="Nozzle (mm)" Maximum="1.2"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />
+                        <NumberBox x:Name="MinNBox" Grid.Column="1" Header="At least (nozzle widths)" Minimum="1" Maximum="10"
+                                   SmallChange="0.5" SpinButtonPlacementMode="Compact" ValueChanged="Strength_Changed" />
+                    </Grid>
+                    <TextBlock x:Name="MinMmText" Style="{StaticResource Secondary}" />
+                    <Button x:Name="ThinButton" AutomationProperties.Name="Find thin parts" Click="Thin_Click" HorizontalAlignment="Stretch">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE71E;" FontSize="14" />
+                            <TextBlock Text="Find thin parts…" />
+                        </StackPanel>
+                    </Button>
+                    <StackPanel x:Name="ThinPanel" Spacing="6" Visibility="Collapsed">
+                        <TextBlock x:Name="ThinSummary" Style="{StaticResource Secondary}" />
+                        <StackPanel x:Name="ThinRows" Spacing="6" />
+                    </StackPanel>
+
+                    <TextBlock Text="Display" Style="{StaticResource SectionHeader}" Margin="0,8,0,0" />
+                    <ComboBox x:Name="StandBox" Header="Stand" HorizontalAlignment="Stretch" SelectionChanged="Stand_Changed" />
+                    <Grid ColumnSpacing="12" RowSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <ComboBox x:Name="ShapeBox" Header="Base" HorizontalAlignment="Stretch" SelectionChanged="Stand_Changed" />
+                        <NumberBox x:Name="StandHBox" Grid.Column="1" Header="Stand height (mm)" Minimum="5" Maximum="300" SmallChange="5"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed" />
+                        <NumberBox x:Name="TiltBox" Grid.Row="1" Header="Incline (°)" Minimum="-45" Maximum="45" SmallChange="5"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Nose up (negative: nose down). The nose points to the right of the stand, seen from the front." />
+                        <NumberBox x:Name="RollBox" Grid.Row="1" Grid.Column="1" Header="Tilt (°)" Minimum="-60" Maximum="60" SmallChange="5"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Banks the ship: right wing down, toward the front of the stand (negative: left wing down, away from the front)" />
+                        <NumberBox x:Name="HollowBox" Grid.Row="3" Header="Hollow walls (mm)" Minimum="0" Maximum="10"
+                                   SmallChange="0.5" SpinButtonPlacementMode="Compact"
+                                   ToolTipService.ToolTip="For resin: leaves walls this thick. 0 keeps it solid." />
+                        <NumberBox x:Name="PegFwdBox" Grid.Row="2" Header="Peg forward (mm)" Minimum="-500" Maximum="500" SmallChange="2"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Moves the stand's peg toward the nose (negative: toward the tail) from where the app puts it, for example off a fin" />
+                        <NumberBox x:Name="PegSideBox" Grid.Row="2" Grid.Column="1" Header="Peg right (mm)" Minimum="-500" Maximum="500" SmallChange="2"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Moves the stand's peg to the right (negative: to the left)" />
+                        <ComboBox x:Name="PostsBox" Grid.Row="3" Grid.Column="1" Header="Posts" HorizontalAlignment="Stretch"
+                                  SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Two posts, fore and aft, for long or heavy prints" />
+                        <NumberBox x:Name="BaseWBox" Grid.Row="4" Header="Base width (mm)" Minimum="0" Maximum="600" SmallChange="5"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Base width along the ship (a round base's diameter). 0 sizes it from the model" />
+                        <NumberBox x:Name="BaseDBox" Grid.Row="4" Grid.Column="1" Header="Base depth (mm)" Minimum="0" Maximum="400" SmallChange="5"
+                                   SpinButtonPlacementMode="Compact" ValueChanged="Peg_Changed"
+                                   ToolTipService.ToolTip="Rectangular base depth, front to back. 0 sizes it from the model" />
+                        <ComboBox x:Name="BaseColorBox" Grid.Row="5" Header="Base color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Painted 3MF (Paint colors on): the base's filament" />
+                        <ComboBox x:Name="PostColorBox" Grid.Row="5" Grid.Column="1" Header="Peg color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Painted 3MF: the filament of the post that holds the ship up, peg included. Pick Clear and load a clear filament for it" />
+                        <ComboBox x:Name="LogoColorBox" Grid.Row="6" Header="Logo color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Painted 3MF: the logo's filament" />
+                        <ComboBox x:Name="TextColorBox" Grid.Row="6" Grid.Column="1" Header="Text color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Painted 3MF: the plate's first line" />
+                        <ComboBox x:Name="Text2ColorBox" Grid.Row="7" Header="Second line color" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                                  ToolTipService.ToolTip="Painted 3MF: the plate's second line" />
+                    </Grid>
+                    <ToggleSwitch x:Name="StandViewSwitch" Header="Show on stand" OnContent="On" OffContent="Off"
+                                  Toggled="StandView_Toggled"
+                                  ToolTipService.ToolTip="Shows the ship in the viewer on the stand these settings make, seen from the stand's front: base, post, height, incline and tilt. The viewer's stand is a simple stand-in: the exported one adds the name plate, lettering, logo and beveled front." />
+                    <Button x:Name="RefreshStandButton" Click="RefreshStand_Click" HorizontalAlignment="Stretch"
+                            ToolTipService.ToolTip="Builds the stand again with the current text, logo, colors and size and shows it in the viewer">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                            <TextBlock Text="Refresh stand" />
+                        </StackPanel>
+                    </Button>
+                    <TextBlock x:Name="PegNote" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                    <TextBox x:Name="PlateText" Header="Name plate text" MaxLength="60" PlaceholderText="Ship name" TextChanged="Plate_Changed" />
+                    <TextBox x:Name="PlateText2" Header="Second line (optional, smaller)" MaxLength="60" TextChanged="Plate_Changed"
+                             PlaceholderText="Ship's own name, a motto, a date…" />
+                    <ComboBox x:Name="LogoBox" Header="Embossed logo" HorizontalAlignment="Stretch" SelectionChanged="StandSetting_Changed"
+                              ToolTipService.ToolTip="The manufacturer's logo from the game, raised on the plate beside the text" />
+                    <ToggleSwitch x:Name="ScaleSwitch" Header="Scale on the plate" OffContent="Off" OnContent="On, like 1:85" Toggled="Plate_Toggled"
+                                  ToolTipService.ToolTip="Adds the print scale to the plate's second line" />
+
+</StackPanel>
 
                 <!-- model export -->
-                <Expander x:Name="ExportExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                    <Expander.Header>
-                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,10">
-                            <FontIcon Glyph="&#xEDE1;" FontSize="16" />
-                            <StackPanel>
-                                <TextBlock Text="Export 3D model" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                                <TextBlock Text="GLB, FBX, OBJ, Blender and more" Style="{StaticResource Secondary}" />
-                            </StackPanel>
+                <StackPanel x:Name="ExportPart" Spacing="12" Visibility="Collapsed">
+                    <ComboBox x:Name="ExportFormatBox" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="ExportFormat_Changed" />
+                    <CheckBox x:Name="TexturesBox" Content="Textures and materials" IsChecked="True" />
+                    <Button x:Name="ExportButton" AutomationProperties.Name="Export model" HorizontalAlignment="Stretch" Click="Export_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xEDE1;" FontSize="14" />
+                            <TextBlock Text="Export model" />
                         </StackPanel>
-                    </Expander.Header>
-                    <StackPanel Spacing="12">
-                        <ComboBox x:Name="ExportFormatBox" Header="Format" HorizontalAlignment="Stretch" SelectionChanged="ExportFormat_Changed" />
-                        <CheckBox x:Name="TexturesBox" Content="Textures and materials" IsChecked="True" />
-                        <Button x:Name="ExportButton" AutomationProperties.Name="Export model" HorizontalAlignment="Stretch" Click="Export_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xEDE1;" FontSize="14" />
-                                <TextBlock Text="Export model" />
-                            </StackPanel>
-                        </Button>
-                        <TextBlock Style="{StaticResource Secondary}" TextWrapping="Wrap"
-                                   Text="For personal use only. Don't share, upload or sell exported files, or prints made from them." />
-                        <ProgressBar x:Name="ExportBusy" IsIndeterminate="True" Visibility="Collapsed" />
-                        <InfoBar x:Name="ExportResult" IsClosable="True" />
-                    </StackPanel>
-                </Expander>
+                    </Button>
+                    <TextBlock Style="{StaticResource Secondary}" TextWrapping="Wrap"
+                               Text="For personal use only. Don't share, upload or sell exported files, or prints made from them." />
+                    <ProgressBar x:Name="ExportBusy" IsIndeterminate="True" Visibility="Collapsed" />
+                    <InfoBar x:Name="ExportResult" IsClosable="True" />
+                </StackPanel>
             </StackPanel>
-        </ScrollViewer>
+            </ScrollViewer>
+
+            <!-- always in reach while the print settings scroll -->
+            <StackPanel x:Name="PrintFoot" Grid.Row="2" Padding="18,10,18,12" Spacing="8" Visibility="Collapsed"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+                <TextBlock x:Name="LastPrintText" Style="{StaticResource Secondary}" TextWrapping="Wrap" Visibility="Collapsed" />
+                <Button x:Name="PrintButton" AutomationProperties.Name="Export printable file" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch"
+                        Margin="0,8,0,0" Click="Print_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE749;" FontSize="14" />
+                        <TextBlock Text="Export printable file" />
+                    </StackPanel>
+                </Button>
+                <TextBlock Style="{StaticResource Secondary}" TextWrapping="Wrap"
+                           Text="For personal use only. Don't share, upload or sell exported files, or prints made from them." />
+                <StackPanel x:Name="PrintBusy" Spacing="6" Visibility="Collapsed">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ProgressBar x:Name="PrintBusyBar" IsIndeterminate="True" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PrintPercentText" Grid.Column="1" />
+                    </Grid>
+                    <TextBlock x:Name="PrintBusyText" Style="{StaticResource Secondary}" TextWrapping="Wrap" />
+                </StackPanel>
+                <InfoBar x:Name="PrintResult" IsClosable="True" />
+                <HyperlinkButton Content="Print history…" Padding="0" Click="History_Click"
+                                 ToolTipService.ToolTip="Everything you've exported for printing, with the scale of each" />
+            </StackPanel>
+        </Grid>
     </Grid>
 </UserControl>
