@@ -351,9 +351,10 @@ def test_a_gun_too_thin_for_a_pin_has_a_peg_of_its_own(on_necks):
         assert _overlap(piece.mesh, hull, j.axis) < 0.05 and hull.is_watertight
 
 
-def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0):
+def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0, fixed_arm=False):
     """A hull with an engine on an arm on each side, its nozzle a mount of its own, a wing that
-    carries a small thruster, and an engine in the tail that reaches across the middle."""
+    carries a small thruster, and an engine in the tail that reaches across the middle.
+    fixed_arm: the arms are part of the hull."""
     s = trimesh.Scene()
     s.add_geometry(_colored(trimesh.creation.box([4, 3, 20]), (200, 30, 30), "red"), node_name="body")
     for x, side in ((1, "left"), (-1, "right")):
@@ -367,7 +368,7 @@ def make_pod_ship(path, sunk=False, uneven=False, guns=False, panel=0.0):
         small.apply_translation([6 * x, 0.3, 3])
         wing = trimesh.creation.box([5, 0.5, 4])
         wing.apply_translation([4 * x, 0, 3])
-        for name, m, parent in ((f"arm_{side}", arm, f"Thruster_Main_Base_{side}"), (f"pod_{side}", pod, f"Thruster_Main_Base_{side}"),
+        for name, m, parent in ((f"arm_{side}", arm, "body" if fixed_arm else f"Thruster_Main_Base_{side}"), (f"pod_{side}", pod, f"Thruster_Main_Base_{side}"),
                                 (f"hardpoint_thruster_main_{side}", nozzle, f"pod_{side}"), (f"wing_{side}", wing, "body"),
                                 (f"hardpoint_thruster_aux_{side}", small, f"wing_{side}")):
             s.add_geometry(_colored(m, (30, 160, 30), "green"), node_name=name, parent_node_name=parent)
@@ -421,7 +422,7 @@ def test_an_engine_gets_two_pins_and_slides_out(tmp_path):
 
 def test_a_panel_on_an_engine_stays_on_it(tmp_path):
     """It sticks out past the flat cut, toward the hull but nowhere near it."""
-    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", panel=0.2), engines=True, pieces="one")
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", panel=0.2, fixed_arm=True), engines=True, pieces="one")
     pieces = _cut(plan, g, parts)
     assert len(plan.joints) == 2 and all(p.mesh.is_watertight and len(p.mesh.split()) == 1 for p in pieces)
     for j, piece in zip(plan.joints, pieces):
@@ -435,11 +436,30 @@ def test_a_panel_on_an_engine_stays_on_it(tmp_path):
         assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.1
 
 
-def test_both_engines_are_cut_off_alike(tmp_path):
-    _, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", uneven=True), engines=True, pieces="one")
+@pytest.mark.parametrize("uneven,pitch", [(False, 0.5), (False, 0.37), (True, 0.5), (True, 0.37)])
+def test_both_engines_are_cut_off_in_the_same_place(tmp_path, uneven, pitch):
+    """Mirrored to the last digit, also when there is more hull around one of them."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb", uneven=uneven, panel=0.2), engines=True, pieces="one", voxel_mm=pitch)
     a, b = plan.joints
-    assert abs(a.offset - b.offset) <= 2 * g.pitch and a.pin.r == b.pin.r and len(a.pins) == len(b.pins)
     assert {j.item["label"] for j in plan.joints} == {"Engine main left", "Engine main right"}
+    over = np.array([1, -1, 1])
+    middle = sum(m.bounds[:, 1].sum() for n, m in parts if n.startswith("pod_")) / 4
+    assert np.allclose(a.axis * over, b.axis) and np.allclose(a.down * over, b.down) and len(a.pins) == len(b.pins)
+    assert abs((a.offset - 2 * middle * a.axis[1]) - b.offset) < 1e-6
+    for p, q in zip(a.pins, b.pins):
+        assert np.allclose(p.at * over + [0, 2 * middle, 0], q.at) and (p.r, p.up, p.down, p.cones) == (q.r, q.up, q.down, q.cones)
+
+
+def test_an_engine_stays_on_when_the_other_cannot_come_off(tmp_path):
+    """A spot has to do for both sides, so one that is built in keeps its twin on the hull."""
+    path = make_pod_ship(tmp_path / "s.glb")
+    s = trimesh.load(path)
+    block = trimesh.creation.box([3.6, 2.6, 6.5])
+    block.apply_translation([3.7, 0, -5])
+    s.add_geometry(_colored(block, (200, 30, 30), "red"), node_name="cowl", parent_node_name="body")
+    s.export(str(path))
+    _, _, plan = _planned(path, engines=True, pieces="one")
+    assert not plan.joints and len(plan.kept) == 2
 
 
 def test_a_gun_comes_off_the_engine_it_sits_on(tmp_path):
@@ -862,3 +882,85 @@ def test_a_hollow_hull_stays_hollow_when_it_comes_in_pieces(ship, tmp_path):
     hull = trimesh.load(next(f for f in files if "Hull" in f), force="mesh")
     out, cavity = sorted(hull.split(only_watertight=False), key=lambda b: -abs(b.volume))
     assert hull.is_watertight and out.volume > 0 > cavity.volume      # the cavity's wall faces inward
+
+
+def test_a_pin_hole_keeps_a_skin_over_its_end():
+    """A plate thinner than the coarse look at it said: the hole gets shorter, on both sides of a pair."""
+    from types import SimpleNamespace
+    v = np.ones((60, 120, 60), bool)
+    v[:, :60, :22], v[:, 60:, :18] = False, False       # the cut is at 15 mm; the plates start at 11 and 9 mm
+    g = SimpleNamespace(pitch=0.5, origin=np.array([0, -30.0, 0]), v=v)
+    pin = split.Pin(np.array([15, 10.0, 15.2]), np.array([0, 0, 1.0]), 1.5, 6.0, 5.8, cones=(1.4, 1.4))
+    best = [0, pin.axis, 15.0, pin, False, None, None]
+    split._settle(g, best)
+    one = best[3]
+    split._settle(g, best, split._Mirror(np.array([0, 1.0, 0]), 0.0))
+    assert one.at[2] == 15 and one.up == 6 and abs(one.down - 5.5) <= 0.5
+    assert abs(best[3].down - 3.5) <= 0.5 and best[3].cones[1] <= 1.4
+
+
+@pytest.mark.parametrize("start", [0, 1, 2, 3])
+def test_an_item_reaches_its_cut_whatever_cell_the_coarse_look_starts_at(start):
+    from types import SimpleNamespace
+    p = 0.25
+    g = SimpleNamespace(pitch=p, origin=np.zeros(3), v=np.ones((20, 20, 40), bool))
+    box = (slice(0, 20), slice(0, 20), slice(start, 40))
+    mask = np.zeros((20, 20, 40 - start), bool)
+    low = start + 2 * int(np.ceil((5.1 / p - 1 - start) / 2))     # the first block of two with its middle over the cut
+    mask[4:16, 4:16, low - start:] = True
+    split._down_to(g, box, mask, np.zeros_like(mask), np.array([0, 0, 1.0]), 5.1, 2)
+    first = np.argmax(mask[10, 10]) + start
+    assert 0 <= (first + 0.5) * p - 5.1 < p and mask[10, 10, first - start:].all() and not mask[2, 2].any()
+
+
+@pytest.mark.parametrize("pitch", [0.5, 0.43])
+def test_an_engine_leaves_no_slice_on_the_hull_and_sits_flat_on_it(tmp_path, pitch):
+    """Its arm comes off with it, where it meets the hull, and the hull has no rim around the seat."""
+    parts, g, plan = _planned(make_pod_ship(tmp_path / "s.glb"), engines=True, pieces="one", voxel_mm=pitch)
+    pieces = _cut(plan, g, parts)
+    side = max(m.bounds[1][1] for n, m in parts if n.startswith("body"))
+    assert len(plan.joints) == 2
+    for j, piece in zip(plan.joints, pieces):
+        assert 0 <= j.offset - side < 1.5 * g.pitch + 0.3
+        assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.01
+
+
+def test_two_short_pins_rather_than_one_deep_one(tmp_path):
+    """The hull is thin under most of the engine's seat: one pin alone would let it turn."""
+    path = make_pod_ship(tmp_path / "s.glb")
+    s = trimesh.load(path)
+    name = s.graph["body"][1]
+    pocket = trimesh.creation.box([3.1, 3, 3.1])
+    pocket.apply_translation([0, -0.5, -6.45])              # open at the bottom, its walls 3 mm thick
+    s.geometry[name] = _colored(s.geometry[name].difference(pocket), (200, 30, 30), "red")
+    s.export(str(path))
+    _, _, plan = _planned(path, engines=True, pieces="one")
+    assert len(plan.joints) == 2
+    for j in plan.joints:
+        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 4 * j.pins[0].r
+        assert min(p.down for p in j.pins) >= 1.5
+
+
+def test_an_engine_lies_on_its_flat_side():
+    """Round on top, flat below: about the same air under it, but only one side holds on to the plate."""
+    x, z = np.meshgrid(np.arange(31) - 15, np.arange(20), indexing="ij")
+    t = np.repeat(((x ** 2 + (z - 4) ** 2 < 15.2 ** 2) & (abs(x) < 14))[:, None], 90, axis=1)
+    assert np.allclose(split._best_side(t, np.eye(3), flat=False), [0, 0, -1])
+    assert np.allclose(split._best_side(t[:, :, ::-1], np.eye(3), flat=False), [0, 0, 1])
+
+
+def test_a_crevice_under_an_engine_stays_shut_around_both_pins():
+    """The hull has a groove 2 mm deep under the seat. It opens up again, but not into a pin's hole."""
+    n, p = 60, 0.5
+    x, y, z = np.meshgrid(*[(np.arange(n) + 0.5) * p] * 3, indexing="ij")
+    solid = (abs(x - 15) < 13) & (abs(y - 15) < 5) & (z > 3) & (z < 25)
+    item, groove = solid & (z > 15), solid & (z > 13) & (z < 15) & (abs(y - 15) < 2.5)
+    hull = solid & ~item & ~groove
+    near = split._Near(np.zeros(3), p, solid, item & (z < 15.5), item, np.zeros_like(solid), np.full(solid.shape, 1.0),
+                       ~solid, hull, hull | item, np.zeros_like(solid))
+    up = np.array([0, 0, 1.0])
+    a, b = [split.Pin(np.array([c, 15, 15.0]), up, 0.875, 4.5, 4.5) for c in (8.0, 22.0)]
+    _, gap, *_ = split._take_off(near, up, 15.0, a, 0.8, True, b)
+    assert (gap & groove).sum() > 0.3 * groove.sum()
+    for pin in (a, b):
+        assert not gap[np.hypot(x - pin.at[0], y - pin.at[1]) < pin.bore(split.FILAMENT_GAP) + 0.5].any()
