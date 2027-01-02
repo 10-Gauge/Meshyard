@@ -652,6 +652,51 @@ def test_the_base_reaches_under_the_balance_point(more):
     assert s.middle is None and (s.tippy or s.balance < 0) and said
 
 
+def _belly(rail_mm=0.0):
+    """A flat hull, 200 x 60 x 24 mm at its printed size; with rails along the middle of its belly."""
+    boxes = [trimesh.creation.box((6, 2.4, 20), trimesh.transformations.translation_matrix([0, 1.2, 0]))]
+    for x in (-0.55, 0.55):
+        if rail_mm:
+            boxes.append(trimesh.creation.box((0.15, rail_mm / 10 + 0.5, 20),
+                                              trimesh.transformations.translation_matrix([x, 0.25 - rail_mm / 20, 0])))
+    return trimesh.Scene(boxes)
+
+
+@pytest.mark.parametrize("posts", [1, 2])
+@pytest.mark.parametrize("incline, tilt", [(0, 0), (15, 20), (-30, 0)])
+def test_a_post_ends_along_the_slope_of_the_hull(tmp_path, incline, tilt, posts):
+    """Cut off flat, the Asgard's post met the hull 5.7 mm early at an incline of 15 and a tilt of
+    20 degrees, and its 10 mm pin went in about half way."""
+    glb = tmp_path / "ship.glb"
+    _belly().export(glb)
+    opts = printprep.PrintOptions(size_mm=200, stand="peg", tilt_deg=incline, roll_deg=tilt, stand_posts=posts)
+    parts = printprep.load_parts(glb, [])
+    _, move = printprep._orient_and_scale(parts, 200, incline, 0, tilt)
+    s, _ = printprep._shown_stand(parts, opts)
+    m = printprep.make_stand_mesh(s, opts.stand_height_mm, True)
+    assert m.is_watertight and m.body_count == 1
+    v = m.vertices + [0, 0, s.top_z - opts.stand_height_mm - s.base_t]
+    under = trimesh.transform_points(v, np.linalg.inv(move))[:, 1] * np.linalg.norm(move[:3, 0])    # mm over the belly
+    for x, y, top_z, _ in printprep.all_posts(s):
+        rim = np.abs(np.hypot(v[:, 0] - x, v[:, 1] - y) - s.post_r) < 0.05
+        end = under[rim & (v[:, 2] > top_z - 0.9 * opts.stand_height_mm)]
+        assert len(end) > 20 and -2.0 < end.min() and end.max() <= 0.05
+        assert under[np.hypot(v[:, 0] - x, v[:, 1] - y) < s.peg_r + 0.01].max() > 0.8 * s.peg_depth * math.cos(math.radians(35))
+
+
+def test_low_rails_beside_the_middle_do_not_push_the_peg_away(tmp_path):
+    """The Asgard's are 1.5 mm high: its peg went 10 mm ahead of them, and beside them from 10 degrees on."""
+    glb = tmp_path / "ship.glb"
+    _belly(1.5).export(glb)
+    for incline in (0, 5, 10, 15):
+        opts = printprep.PrintOptions(size_mm=200, stand="peg", tilt_deg=incline)
+        parts = printprep.load_parts(glb, [])
+        printprep._orient_and_scale(parts, 200, incline)
+        s, g = printprep._shown_stand(parts, opts)
+        com = g.origin + (np.argwhere(g.v).mean(axis=0) + 0.5) * g.pitch
+        assert np.hypot(s.x - com[0], s.y - com[1]) < 2.0 and s.in_way == 0
+
+
 def test_solid_glow_trim_prints_but_flat_glow_sheets_do_not(tmp_path):
     """The Alpha Wolf's nozzle rims are glow-named solid parts; light strips are flat."""
     sc = trimesh.Scene()

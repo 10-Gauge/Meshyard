@@ -648,9 +648,14 @@ async function loadCharSlots() {
       row.innerHTML = `<label></label><input type="search" placeholder="Filter…"><select><option value="">(none)</option></select>`;
       row.querySelector("label").textContent = s.label;
       const input = row.querySelector("input"), sel = row.querySelector("select");
-      sel.onchange = () => { chars.picks[s.id] = sel.value; };
+      sel.onchange = () => {
+        chars.picks[s.id] = sel.value;
+        if (TORSO.includes(s.id)) $("c-slots").querySelector('[data-slot="backpack"]')?.refill();
+      };
       let t;
       input.oninput = () => { clearTimeout(t); t = setTimeout(() => fillSlot(s.id, sel, input.value), 250); };
+      row.dataset.slot = s.id;
+      row.refill = () => fillSlot(s.id, sel, input.value);
       box.append(row);
       fillSlot(s.id, sel, "");
     }
@@ -658,10 +663,13 @@ async function loadCharSlots() {
   } catch (e) { $("c-status").textContent = e.message; }
 }
 
+const TORSO = ["core", "suit", "undersuit"];    // a backpack hangs on one of these
+
 async function fillSlot(slot, sel, q) {
   const keep = chars.picks[slot] || "";
+  const on = slot === "backpack" ? TORSO.map((t) => chars.picks[t]).find(Boolean) || "" : "";
   try {
-    const d = await api("/api/character/items?" + qs({ channel: state.channel, body: $("c-body").value, slot, q }));
+    const d = await api("/api/character/items?" + qs({ channel: state.channel, body: $("c-body").value, slot, q, on }));
     sel.innerHTML = '<option value="">(none)</option>';
     for (const it of d.items) sel.append(new Option(it.name, it.id));
     if ([...sel.options].some((o) => o.value === String(keep))) sel.value = keep;

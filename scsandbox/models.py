@@ -119,6 +119,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                     complete_weapon(out, install, settings, asset, log)
                 place_interiors(out, install, asset, log)
                 fix_interior_hulls(out, log)
+                trim_interiors(out, asset, log)
                 fix_floating_parts(out, log)
                 reattach_orphans(out, log)
                 fix_port_parts(out, log)
@@ -152,6 +153,7 @@ def glb_for(install: Install, settings: dict, asset: dict, variant: str = "previ
                 if out.exists():
                     place_interiors(out, install, asset, log)
                     fix_interior_hulls(out, log)
+                    trim_interiors(out, asset, log)
                     fix_floating_parts(out, log)
                     reattach_orphans(out, log)
                     fix_port_parts(out, log)
@@ -586,7 +588,8 @@ def hang_interiors(doc: dict, containers: dict[str, list[tuple[str, list[float]]
     included. The Corsair's cabin belongs on the ship's "body", but its wing guns have a
     "body" too, and the whole cabin hung on one of them. And where the bone is a few
     centimeters off the listed position (the Galaxy's rear lifts), it adds that position
-    to the bone's, which puts the interior twice as far out. Returns interiors moved."""
+    to the bone's, which puts the interior twice as far out. The Constellation Phoenix even
+    lists rooms where the shorter Andromeda has them. Returns interiors moved."""
     import numpy as np
     nodes = doc.get("nodes", [])
     parent = {c: i for i, nd in enumerate(nodes) for c in nd.get("children", [])}
@@ -634,12 +637,36 @@ def hang_interiors(doc: dict, containers: dict[str, list[tuple[str, list[float]]
                 changed = True
             here = _node_matrix(nodes[i])
             if (np.abs(here[:3, 3]).max() > BONE_AT_M and np.abs(here[:3, 3] - pos).max() < BONE_AT_M
-                    and not fit(parent[i])[0]):
+                    and np.linalg.norm(on_ship(parent[i]) - pos) < np.linalg.norm(on_ship(parent[i]))):
                 for k in ("translation", "rotation", "scale"):
                     nodes[i].pop(k, None)
                 nodes[i]["matrix"] = list(_IDENTITY)
                 changed = True
             moved += changed
+    return moved
+
+
+def nest_interiors(doc: dict, listed) -> int:
+    """Put rooms that belong to another room in there. Returns how many.
+
+    The Constellation Aquila's record lists the cockpit "..._aquila_cockpit", which brings the
+    one all Constellations share along, "..._base_cockpit". StarBreaker 0.4.0 writes that one
+    right after the room it belongs to, but leaves it in the middle of the ship."""
+    nodes = doc.get("nodes", [])
+    top = {r for scene in doc.get("scenes", []) for r in scene.get("nodes", [])}
+    top |= {c for r in top for c in nodes[r].get("children", [])}
+    room, moved = None, 0
+    for i, nd in enumerate(nodes):
+        name = nd.get("name", "").lower()
+        if name in listed:
+            room = i
+        elif room is not None and i in top and name.startswith("interior_"):
+            for other in [*nodes, *doc.get("scenes", [])]:
+                key = "children" if "children" in other else "nodes"
+                if i in other.get(key, []):
+                    other[key].remove(i)
+            nodes[room].setdefault("children", []).append(i)
+            moved += 1
     return moved
 
 
@@ -681,7 +708,7 @@ def place_interiors(glb: Path, install: Install, asset: dict, log=print) -> int:
 
     def edit(doc) -> bool:
         nonlocal moved
-        moved = hang_interiors(doc, bones)
+        moved = hang_interiors(doc, bones) + nest_interiors(doc, offsets.keys() | bones.keys())
         nodes = doc.get("nodes", [])
         for scene in doc.get("scenes", []):
             for root in scene.get("nodes", []):
@@ -1667,6 +1694,19 @@ def fix_interior_hulls(glb: Path, log=print) -> int:
     if removed:
         log(f"removed {removed} stray copies of the hull from the interior")
     return removed
+
+
+def trim_interiors(glb: Path, asset: dict, log=print) -> int:
+    """Leave out the walls of a ship's rooms that reach through its hull (interiors.py)."""
+    if asset.get("category") not in VEHICLES:
+        return 0
+    from . import interiors
+    try:
+        return interiors.hide(glb, log)
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
+        log(f"couldn't look for rooms that reach out of the hull: {e}")
+        return 0
 
 
 def reattach_orphans(glb: Path, log=print) -> int:

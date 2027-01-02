@@ -322,3 +322,37 @@ def test_one_big_triangle_holds_its_ends_together():
     doc["meshes"].append({"name": "fin", "primitives": [{"attributes": {"POSITION": 2}}]})
     doc["nodes"].append({"name": "fin", "mesh": 1})
     assert models.detached_bits(doc, bin_) == {}
+
+
+def test_interior_listed_where_a_shorter_ship_has_it_goes_on_its_bone():
+    # the Constellation Phoenix's cockpit is 3.5 m farther out than its record says
+    at = [0.0, 19.75, 3.0]
+    doc = _cabin_ship(2, {"translation": at}, body_at=(0.0, 23.25, 3.25))
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", at)]}) == 1
+    assert np.allclose(_world(doc, 6)[:3, 3], [0.0, 23.25, 3.25])
+
+
+def test_interior_off_a_bone_in_the_middle_of_the_ship_keeps_its_place():
+    at = [0.0, 6.0, 3.0]
+    doc = _cabin_ship(2, {"translation": at}, body_at=(0.0, 0.0, 0.0))
+    assert models.hang_interiors(doc, {"interior_cabin": [("body", at)]}) == 0
+
+
+def test_shared_rooms_go_with_the_room_they_belong_to():
+    at = {"translation": [0.0, 19.75, 3.0]}
+    nodes = [
+        {"name": "Z_up", "children": [1, 4, 6, 7]},
+        {"name": "Ship", "children": [2, 5]},
+        {"name": "hardpoint_cockpit", **at, "children": [3]},
+        {"name": "interior_bird_red_cockpit"},
+        {"name": "interior_bird_base_cockpit", "translation": [0.0, 0.5, 0.0]},
+        {"name": "interior_cargo"},
+        {"name": "interior_bird_base_cargo"},
+        {"name": "lights"},
+    ]
+    doc = {"scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes}
+    listed = {"interior_bird_red_cockpit", "interior_cargo"}
+    assert models.nest_interiors(doc, listed) == 2
+    assert nodes[0]["children"] == [1, 7] and nodes[3]["children"] == [4] and nodes[5]["children"] == [6]
+    assert np.allclose(_world(doc, 4)[:3, 3], [0.0, 20.25, 3.0])
+    assert models.nest_interiors(doc, listed) == 0
