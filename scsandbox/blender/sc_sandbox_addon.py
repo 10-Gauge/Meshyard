@@ -322,6 +322,25 @@ def _without_number(name):
     return re.sub(r"\.\d{3,}$", "", name)
 
 
+def _keep_part_name(o, name):
+    """StarBreaker finds the parts a clip moves by name, and a part whose name is taken in the
+    sandbox, as by a second ship of the same kind, gets a number: leave it its own name."""
+    if o.name != name and not o.get("starbreaker_source_node_name"):
+        o["starbreaker_source_node_name"] = name
+
+
+def _finish_ship(root):
+    """What StarBreaker does to a ship that came into a scene with other things in it: its
+    lamps and glow depend on what else is there. An opened ship gets it by itself."""
+    if root is None or not root.get("starbreaker_package_root"):
+        return
+    try:
+        from starbreaker_addon.ui import _complete_packages
+        _complete_packages(bpy.context, [root], appended=True)
+    except Exception:  # the ship is there, only not finished
+        traceback.print_exc()
+
+
 def link_package_scene(blend):
     """Bring the ship into the open file in seconds. Appending has Blender go over everything
     in the file for each block it makes local. Linking doesn't, and neither does a full copy
@@ -358,6 +377,7 @@ def link_package_scene(blend):
             if _without_number(old.name) != _without_number(own.name) or own.library is not None:
                 raise RuntimeError("the copied ship doesn't match")
             twins[old] = own
+            _keep_part_name(own, old.name)
             for a, b in zip(old.material_slots, own.material_slots):
                 if a.material is not None and a.material != b.material:
                     twins[a.material] = b.material
@@ -465,12 +485,15 @@ def append_package_scene(blend, label):
         with bpy.data.libraries.load(blend, link=False) as (src, dst):
             dst.collections = [c for c in src.collections if c.startswith("StarBreaker")]
         colls = [c for c in dst.collections if c is not None]
+        for o in {o for c in colls for o in c.all_objects}:
+            _keep_part_name(o, _without_number(o.name))
     if not colls:
         raise RuntimeError(f"No StarBreaker collection found in {blend}")
     # Opening a file from a timer leaves Blender without a current window until the timer ends.
     with bpy.context.temp_override(**_view3d_override()):
         root = place_package(colls, blend, label)
         if not opened:
+            _finish_ship(root)
             _undo_step(f"Spawn {label}")
         return root
 
