@@ -12,6 +12,7 @@ bl_info = {
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
 import array
+import functools
 import hashlib
 import json
 import math
@@ -935,16 +936,57 @@ def door_rows(animations, listed):
     return sorted(rows, key=lambda row: row[0].lower())
 
 
+def _same_end(a, b):
+    """Whether two clips leave a bone in the same place. A bone that several parts have can
+    come with one move for each of them."""
+    a, b = (c if isinstance(c, list) else [c] for c in (a, b))
+    known = False
+    for one, two in zip(a, b):
+        for kind in ("position", "rotation"):
+            p, q = ((c.get(kind) or [None])[-1] for c in (one, two))
+            if p is None and q is None:
+                continue
+            known = True
+            signs = (1, -1) if kind == "rotation" else (1,)  # a rotation with all signs turned is the same
+            if p is None or q is None or len(p) != len(q) or not any(
+                    all(abs(x - sign * y) < 1e-3 for x, y in zip(p, q)) for sign in signs):
+                return False
+    return known and len(a) == len(b)
+
+
+def doors_once(rows, moves):
+    """Leave out the second row of a door that has both a clip of its own and one of the
+    hull's. The name comes from the hull, which says where the door is, and the clip from
+    the door, which moves all of it. `moves` gives how a clip moves each bone."""
+    own = [r for r in rows if r[1].startswith("item_") and "__" in r[1]]
+    names, twice = {}, set()
+    for hull in [r for r in rows if r not in own and r[1]] if own else ():
+        bones = moves(hull[1])
+        for door in own:
+            if door in names or not bones:
+                continue
+            parts = moves(door[1])
+            if all(b in parts and _same_end(m, parts[b]) for b, m in bones.items()):
+                names[door] = hull[0]
+                twice.add(hull)
+                break
+    rows = [(names.get(r, r[0]), *r[1:]) for r in rows if r not in twice]
+    return sorted(rows, key=lambda row: row[0].lower())
+
+
 def package_doors(root):
+    """The ship's door rows, and every clip they stand for."""
     path = root.get("starbreaker_scene_path", "")
     if path not in _door_cache:
         try:
             with open(path, encoding="utf-8") as f:
                 animations = (json.load(f).get("root_entity") or {}).get("animations") or []
-            _door_cache[path] = door_rows(animations, {clip_name(c[0]) for c in package_clips(root)})
+            rows = door_rows(animations, {clip_name(c[0]) for c in package_clips(root)})
+            read = functools.cache(lambda clip: clip_moves(root, clip))
+            _door_cache[path] = doors_once(rows, read), {clip for _, *pair in rows for clip in pair}
         except Exception as e:
             print("Meshyard: could not read the doors:", e)
-            _door_cache[path] = []
+            _door_cache[path] = [], set()
     return _door_cache[path]
 
 
@@ -989,22 +1031,28 @@ def _bone_keys(bones):
     return keys
 
 
+def clip_moves(root, key):
+    """How a clip moves each of its bones, read from the export."""
+    path = root.get("starbreaker_scene_path", "")
+    try:
+        with open(path, encoding="utf-8") as f:
+            listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+        clip = next((c for c in listed if c.get("name") == clip_name(key)), {})
+        bones = clip.get("bones")
+        if not isinstance(bones, dict) and clip.get("sidecar"):
+            with open(os.path.join(os.path.dirname(path), clip["sidecar"]), encoding="utf-8") as f:
+                bones = json.load(f).get("bones")
+        return bones if isinstance(bones, dict) else {}
+    except (OSError, ValueError, AttributeError) as e:
+        print("Meshyard: could not read the clip:", e)
+        return {}
+
+
 def clip_bones(root, key):
-    """The bones a clip moves, read from the export."""
+    """The bones a clip moves."""
     path = root.get("starbreaker_scene_path", "")
     if (path, key) not in _bone_cache:
-        bones = None
-        try:
-            with open(path, encoding="utf-8") as f:
-                listed = (json.load(f).get("root_entity") or {}).get("animations") or []
-            clip = next((c for c in listed if c.get("name") == clip_name(key)), {})
-            bones = clip.get("bones")
-            if not isinstance(bones, dict) and clip.get("sidecar"):
-                with open(os.path.join(os.path.dirname(path), clip["sidecar"]), encoding="utf-8") as f:
-                    bones = json.load(f).get("bones")
-        except (OSError, ValueError, AttributeError) as e:
-            print("Meshyard: could not read the clip:", e)
-        _bone_cache[path, key] = _bone_keys(bones)
+        _bone_cache[path, key] = _bone_keys(clip_moves(root, key))
     return _bone_cache[path, key]
 
 
@@ -1284,8 +1332,7 @@ class SC_PT_panel(bpy.types.Panel):
         col.prop(st, "watch", icon="LINKED")
         root = package_root_for_panel(context)
         if root is not None:
-            doors = package_doors(root)
-            in_rows = {clip for _, *pair in doors for clip in pair}
+            doors, in_rows = package_doors(root)
             clips = [c for c in package_clips(root) if clip_name(c[0]) not in in_rows]
             box = col.box()
             box.label(text=f"Animations: {root.get('starbreaker_package_name', root.name)}", icon="ARMATURE_DATA")

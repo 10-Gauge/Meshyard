@@ -7,7 +7,7 @@ import zlib
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "scsandbox/blender/sc_sandbox_addon.py"
-USED = ("_bone_keys", "_stored", "clip_name", "clip_bones", "gear_clips", "part_bones",
+USED = ("_bone_keys", "_stored", "clip_name", "clip_moves", "clip_bones", "gear_clips", "part_bones",
         "standing_parts")
 
 
