@@ -57,11 +57,36 @@ export function createViewer(el, { onMessage } = {}) {
   let dirty = true;
   const redraw = () => { dirty = true; };
   controls.addEventListener("change", redraw);
+  // The nearest distance drawn grows with the distance to the ship: what lies just under the
+  // hull is then told from the hull from afar too (the 890 Jump's damage layer, 3 cm below
+  // its skin, came through in black patches). The floor's grid counts, or it would be cut off.
+  let reach = null;   // everything drawn on and around the ship
+  const edge = new THREE.Vector3();
+  function fitNear() {
+    if (!current) return;
+    if (!reach) {
+      reach = new THREE.Box3();
+      current.updateMatrixWorld(true);
+      current.traverse((o) => {
+        if (!o.isMesh || !o.geometry || !o.visible) return;
+        const t = tightGeometryBounds(o.geometry);
+        reach.union(t ? t.clone().applyMatrix4(o.matrixWorld) : new THREE.Box3().setFromObject(o));
+      });
+    }
+    const size = camera.far / 100, half = gridSize / 2, p = camera.position;
+    const ship = reach.distanceToPoint(p);
+    const ground = edge.set(Math.min(Math.max(p.x, -half), half), 0, Math.min(Math.max(p.z, -half), half)).distanceTo(p);
+    const near = Math.max(size / 2000, Math.min(ship / 2, size / 1000), Math.min(ship, ground) / 2);
+    if (Math.abs(near - camera.near) < 0.01 * camera.near) return;
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
   (function loop() {
     requestAnimationFrame(loop);
     if (controls.update()) dirty = true;  // still easing after a drag
     if (!dirty) return;
     dirty = false;
+    fitNear();
     renderer.render(scene, camera);
   })();
 
@@ -144,6 +169,7 @@ export function createViewer(el, { onMessage } = {}) {
       if (meshes > MERGE_MIN_MESHES) current = mergeByMaterial(current);
       current.traverse((o) => { if (o.isMesh) { o.castShadow = ![].concat(o.material).some((m) => m.userData.emblem); o.receiveShadow = true; } });
       scene.add(current);
+      reach = null;
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
       floorY = box.min.y;
       peg = null;
@@ -208,6 +234,7 @@ export function createViewer(el, { onMessage } = {}) {
   function setPeg(p) {
     if (loading) { pendingPeg = p; return; }  // drawn once the model is in
     if (peg) { peg.removeFromParent(); peg = null; }
+    reach = null;
     lastPeg = p;
     unturn();
     if (!p || !p.top || !current) { redraw(); return; }
@@ -323,6 +350,7 @@ export function createViewer(el, { onMessage } = {}) {
         gltf.scene.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
         simple.removeFromParent();
         mine.add(gltf.scene);
+        reach = null;
         renderer.shadowMap.needsUpdate = true;
         redraw();
       });
@@ -539,6 +567,17 @@ const GLOW = 4;   // matched to the 600i's intake strips in the game
 // decals and plating can carry a faint glow too (the 890 Jump's black grilles went gray with
 // it turned up), so only what is named like a light gets it; the name starts after the ship's
 const LAMP = /glow|light|lamp|emis|screen|holo|button|display|(^|_)(led|ui|hud)s?(_|$)/i;
+// Where a light's texture is see-through, the game doesn't make it glow (AlphaGlowCutoff): the
+// pale line on the 600i's nose came out white.
+function shineWhereMarked(m) {
+  const more = Math.max(1, GLOW / Math.max(m.emissiveIntensity, 1e-3)).toFixed(3);
+  m.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace("#include <emissivemap_fragment>",
+      `#include <emissivemap_fragment>
+      if (texture2D(emissiveMap, vEmissiveMapUv).a > 0.0172) totalEmissiveRadiance *= ${more};`);
+  };
+  m.customProgramCacheKey = () => `shine ${more}`;
+}
 const RAW_METAL =/(^|[_/ ])(steel|chrome|aluminium|aluminum|copper|brass|titanium|bare_metal|raw_steel|metal_raw)/i;
 function tune(m) {
   if (!m.isMeshStandardMaterial || m.userData.tuned) return;
@@ -573,8 +612,14 @@ function tune(m) {
   }
   // glowing strips come through no brighter than paint (the teal in the 600i's intakes looked
   // dark blue), so turn them up; black emissive stays black
-  if (!isGlass(m) && LAMP.test(m.name.replace(/^.*_mtl_/i, ""))) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
-  if (ud.sheen) sheen(m, ud.sheen);
+  const name = m.name.replace(/^.*_mtl_/i, ""), least = Math.min(m.color.r, m.color.g, m.color.b), most = Math.max(m.color.r, m.color.g, m.color.b);
+  if (isGlass(m)) { /* windows don't glow */ }
+  else if (/(thruster|engine)s?_glow/i.test(name) && !m.emissive.getHex() && least < 0.8 * most) {
+    // nozzles the game lights only in flight: deep in their holes the blue grids were black
+    m.emissive.copy(m.color).multiplyScalar(0.1);
+    m.emissiveMap = null;
+  } else if (LAMP.test(name) && m.emissiveMap) shineWhereMarked(m);
+  else if (LAMP.test(name)) m.emissiveIntensity = Math.max(m.emissiveIntensity, GLOW);
   m.needsUpdate = true;
 }
 

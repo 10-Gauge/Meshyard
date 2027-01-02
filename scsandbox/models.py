@@ -1265,6 +1265,7 @@ def _touching_groups(lo, hi, gap: float):
 
 # a piece of a part has to be further off than a whole part before it counts as stray
 PIECE_GAP_M = 2.0
+BITS_SHARE = 0.01       # stray triangles are less than this share of the model's
 
 
 def detached_pieces(doc: dict, bin_: bytes) -> dict[int, list[int]]:
@@ -1324,6 +1325,92 @@ def detached_parts(doc: dict, bin_: bytes) -> list[int]:
         if c < max(5, 0.05 * len(boxes)) and extent < 0.2 * main_size:
             out += [boxes[k][0] for k in mem]
     return out
+
+
+def detached_bits(doc: dict, bin_: bytes, skip=()) -> dict[tuple[int, int], object]:
+    """Triangles far off the ship inside a piece that otherwise sits in it: some lamps in the
+    890 Jump's cargo bay have a copy 23 m below the hull. The model is sorted into coarse
+    cells; what has an empty one all around it and is small counts as astray. Returns
+    {(mesh, piece): which of its triangles go}. skip: nodes that are going anyway."""
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    nodes, meshes, worlds = doc.get("nodes", []), doc.get("meshes", []), _world_matrices(doc)
+    boxes = [b for b in part_boxes(doc, bin_) if b[0] not in skip]
+    if len(boxes) < 20:
+        return {}
+    low, high = np.min([b[1] for b in boxes], 0), np.max([b[2] for b in boxes], 0)
+    gap = max(PIECE_GAP_M, 0.03 * float(np.linalg.norm(high - low)))
+    dims = np.floor((high - low) / gap).astype(np.int64) + 3      # (an empty cell on every side)
+
+    def cells(node, prim):
+        """(triangle, cell) wherever the piece's triangles reach."""
+        pos = _accessor(doc, bin_, prim["attributes"]["POSITION"])
+        idx = _accessor(doc, bin_, prim["indices"]).ravel() if "indices" in prim else np.arange(len(pos))
+        w = worlds[node]
+        tri = pos[idx[:len(idx) // 3 * 3]].reshape(-1, 3) @ w[:3, :3].T + w[:3, 3]
+        tri = tri.reshape(-1, 3, 3)
+        # big triangles are looked at in steps of half a cell
+        steps = np.ceil(2 * np.ptp(tri, axis=1).max(axis=1, initial=0) / gap).astype(int).clip(1)
+        cell, found = int(np.prod(dims)), [np.zeros(0, np.int64)]
+        for n in np.unique(steps):
+            every = np.flatnonzero(steps == n)
+            u, v = (x.ravel() for x in np.meshgrid(np.arange(n + 1), np.arange(n + 1)))
+            on = u + v <= n
+            bary = np.column_stack([n - u - v, u, v])[on] / n
+            for ids in np.array_split(every, 1 + len(every) * len(bary) // 1_000_000):
+                pts = np.einsum("pk,tkc->tpc", bary, tri[ids])
+                c = (np.floor((pts - low) / gap).astype(np.int64) + 1).clip(0, dims - 1)
+                c = (c[..., 0] * dims[1] + c[..., 1]) * dims[2] + c[..., 2]
+                found.append(np.unique(ids[:, None] * cell + c))
+        both = np.concatenate(found)
+        return (both // cell, both % cell), len(tri)
+
+    # which cells the ship fills, and how much is in each
+    found, filled = [], {}
+    for i, _, _ in boxes:
+        m = nodes[i]["mesh"]
+        for n, prim in enumerate(meshes[m].get("primitives", [])):
+            if "POSITION" not in prim.get("attributes", {}) or prim.get("mode", 4) != 4:
+                continue
+            (_, c), _ = cells(i, prim)
+            keys, counts = np.unique(c, return_counts=True)
+            for k, x in zip(keys.tolist(), counts.tolist()):
+                filled[k] = filled.get(k, 0) + x
+            found.append((i, m, n, keys))
+    if not filled:
+        return {}
+    keys = np.array(sorted(filled))
+    counts = np.array([filled[k] for k in keys.tolist()], float)
+    rows, cols = [], []
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                near = keys + (dx * dims[1] + dy) * dims[2] + dz
+                at = np.searchsorted(keys, near).clip(max=len(keys) - 1)
+                hit = np.flatnonzero(keys[at] == near)
+                rows.append(hit)
+                cols.append(at[hit])
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    lab = connected_components(coo_matrix((np.ones(len(rows), bool), (rows, cols)), shape=(len(keys),) * 2), directed=False)[1]
+    size = np.bincount(lab, weights=counts)
+    main = int(np.argmax(size))
+    place = np.column_stack([keys // (dims[1] * dims[2]), keys // dims[2] % dims[1], keys % dims[2]])
+    across = lambda g: float(np.linalg.norm(np.ptp(place[lab == g], axis=0) + 1)) * gap  # noqa: E731
+    away = [g for g in range(len(size)) if g != main and size[g] < BITS_SHARE * size.sum() and across(g) < 0.2 * across(main)]
+    astray = keys[np.isin(lab, away)]
+    if not len(astray):
+        return {}
+    at_home = {(m, n) for _, m, n, own in found if not np.isin(own, astray).any()}   # somewhere it's in place, so it stays
+    out: dict = {}
+    for i, m, n, _ in found:
+        if (m, n) in at_home or "skin" in nodes[i]:     # (bones place a skinned part, not its node)
+            continue
+        (tri, c), count = cells(i, meshes[m]["primitives"][n])
+        gone = np.zeros(count, bool)
+        gone[tri[np.isin(c, astray)]] = True
+        out[m, n] = gone & out.get((m, n), True)
+    return {k: g for k, g in out.items() if g.any() and not g.all()}
 
 
 # Decals are painted onto a surface. One this far from every other surface hangs in
@@ -1502,9 +1589,10 @@ def _point_triangle_distance(p, t):
 
 def fix_floating_parts(glb: Path, log=print) -> int:
     """Drop parts floating free of the ship, once per model file (it reads the whole model)."""
+    import numpy as np
     mark = glb.with_name(glb.name + ".floating")
     try:
-        if mark.exists() and mark.read_text().strip() == f"4:{glb.stat().st_mtime_ns}":
+        if mark.exists() and mark.read_text().strip() == f"5:{glb.stat().st_mtime_ns}":
             return 0
     except OSError:
         pass
@@ -1514,31 +1602,49 @@ def fix_floating_parts(glb: Path, log=print) -> int:
         strays = set(stray_decals(doc, bin_)) - drop
         drop |= strays
         pieces = detached_pieces(doc, bin_)
+        bits = {(m, n): gone for (m, n), gone in detached_bits(doc, bin_, drop).items() if n not in pieces.get(m, ())}
     except (OSError, ValueError, KeyError, IndexError) as e:
         log(f"couldn't check {glb.name} for floating parts: {e}")
         return 0
-    if drop or pieces:
+    if drop or pieces or bits:
+        added = bytearray()
+
         def edit(d) -> bool:
             for i in drop:
                 d["nodes"][i].pop("mesh", None)
+            for (m, n), gone in bits.items():
+                prim = d["meshes"][m]["primitives"][n]
+                idx = (_accessor(doc, bin_, prim["indices"]).ravel() if "indices" in prim
+                       else np.arange(d["accessors"][prim["attributes"]["POSITION"]]["count"]))
+                left = idx[:len(gone) * 3].reshape(-1, 3)[~gone].ravel().astype("<u4")
+                d["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_) + len(added), "byteLength": left.nbytes})
+                d["accessors"].append({"bufferView": len(d["bufferViews"]) - 1, "componentType": 5125, "count": len(left), "type": "SCALAR"})
+                prim["indices"] = len(d["accessors"]) - 1
+                added.extend(left.tobytes())
+            if added:
+                d["buffers"][0]["byteLength"] = len(bin_) + len(added)
             for m, gone in pieces.items():
                 d["meshes"][m]["primitives"] = [p for n, p in enumerate(d["meshes"][m]["primitives"]) if n not in gone]
             return True
         try:
             _edit_glb_json(glb, edit)
+            if added:
+                _append_bin(glb, bytes(added))
         except OSError:
             glb.with_name(glb.name + ".tmp").unlink(missing_ok=True)
             return 0
+        if bits:
+            log(f"removed {sum(int(g.sum()) for g in bits.values())} stray triangle(s), far off the ship")
         if drop:
             log(f"removed {len(drop)} part(s) floating free of the ship"
                 + (f" ({len(strays)} decal(s) lying on nothing)" if strays else ""))
         if pieces:
             log(f"removed {sum(map(len, pieces.values()))} stray piece(s) of parts, far off the ship")
     try:
-        mark.write_text(f"4:{glb.stat().st_mtime_ns}")
+        mark.write_text(f"5:{glb.stat().st_mtime_ns}")
     except OSError:
         pass
-    return len(drop) + sum(map(len, pieces.values()))
+    return len(drop) + sum(map(len, pieces.values())) + len(bits)
 
 
 def fix_interior_hulls(glb: Path, log=print) -> int:

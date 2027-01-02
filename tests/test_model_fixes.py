@@ -284,3 +284,41 @@ def test_interior_on_its_own_bone_stays():
     # the bone sits a little off the listed spot, as on the X1
     doc = _cabin_ship(2, {}, body_at=(0.0, 0.4, 0.0))
     assert models.hang_interiors(doc, {"interior_cabin": [("body", [0.0, 0.0, 0.0])]}) == 0
+
+
+def test_stray_triangles_in_a_piece_go_and_the_rest_of_it_stays(tmp_path):
+    """The 890 Jump's cargo bay lamps: two of them have a copy 23 m under the hull, in the same piece."""
+    import struct
+    import numpy as np
+    doc, bin_ = _cube_doc([(k, 0, 0) for k in range(30)])
+    lamps = [(4, 1, 0), (5, 1, 0), (4, 1, 1), (4, -23, 0), (5, -23, 0), (4, -23, 1), (6, 1, 0), (7, 1, 0), (6, 1, 1)]
+    doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": 108})
+    doc["accessors"].append({"bufferView": 2, "componentType": 5126, "count": 9, "type": "VEC3"})
+    bin_ += struct.pack("<27f", *[c for p in lamps for c in p])
+    doc["meshes"].append({"name": "cargobay", "primitives": [{"attributes": {"POSITION": 2}}]})
+    doc["nodes"].append({"name": "cargobay", "mesh": 1})
+    assert models.detached_parts(doc, bin_) == [] and models.detached_pieces(doc, bin_) == {}
+    assert {k: list(v) for k, v in models.detached_bits(doc, bin_).items()} == {(1, 0): [False, True, False]}
+    twice = {**doc, "nodes": [*doc["nodes"], {"mesh": 1, "translation": [0, 24, 0]}]}     # there its copy is in place
+    assert models.detached_bits(twice, bin_) == {}
+    doc.update(asset={"version": "2.0"}, buffers=[{"byteLength": len(bin_)}])
+    glb = tmp_path / "ship.glb"
+    models._write_glb(glb, doc, bin_)
+    assert models.fix_floating_parts(glb, log=lambda *_: None) == 1
+    new, data, _ = models._read_glb(glb)
+    left = models._accessor(new, data, new["meshes"][1]["primitives"][0]["indices"]).ravel()
+    assert np.array_equal(left, [0, 1, 2, 6, 7, 8]) and new["buffers"][0]["byteLength"] <= len(data)
+    assert models.fix_floating_parts(glb, log=lambda *_: None) == 0
+
+
+def test_one_big_triangle_holds_its_ends_together():
+    """A long plain panel has no corner near its middle; what hangs on its far end is no stray."""
+    import struct
+    doc, bin_ = _cube_doc([(k, 0, 0) for k in range(30)])
+    panel = [(4, 1, 0), (5, 1, 0), (4, 25, 0), (4, 25, 0), (5, 25, 0), (4, 25, 1)]
+    doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": 72})
+    doc["accessors"].append({"bufferView": 2, "componentType": 5126, "count": 6, "type": "VEC3"})
+    bin_ += struct.pack("<18f", *[c for p in panel for c in p])
+    doc["meshes"].append({"name": "fin", "primitives": [{"attributes": {"POSITION": 2}}]})
+    doc["nodes"].append({"name": "fin", "mesh": 1})
+    assert models.detached_bits(doc, bin_) == {}
