@@ -12,6 +12,7 @@ bl_info = {
 # extraction. Nothing here touches the network beyond 127.0.0.1.
 
 import array
+import functools
 import hashlib
 import json
 import math
@@ -143,6 +144,7 @@ def import_glb(path, label):
     bpy.context.view_layer.objects.active = root
     bpy.context.view_layer.update()
     frame_view(new)
+    _undo_step(f"Spawn {label}")
     return root
 
 
@@ -175,6 +177,8 @@ def can_open_package(blend):
     bringing the sandbox into that one takes seconds, as long as the sandbox is the smaller."""
     if bpy.data.filepath:  # a file of the user's own, which has to stay the open one
         return False
+    if any(o.get("starbreaker_package_root") for o in bpy.data.objects):
+        return False  # bringing a ship over that way takes minutes: link_package_scene() doesn't
     if bpy.context.mode != "OBJECT" or any(i.is_dirty and i.type == "IMAGE" for i in bpy.data.images):
         return False  # painted pictures that aren't saved would be lost
     with bpy.data.libraries.load(blend, link=True) as (src, _):
@@ -211,6 +215,13 @@ def _mark_changed():
         settings.edit.undo_steps = steps
         settings.is_dirty = dirty
     return None
+
+
+def _undo_step(message):
+    """What runs from a timer leaves no steps of its own to go back to."""
+    with bpy.context.temp_override(**_view3d_override()):
+        if bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message=message)
 
 
 def _sidebar_tabs():
@@ -307,19 +318,184 @@ def open_package_scene(blend):
             pass
 
 
+def _without_number(name):
+    return re.sub(r"\.\d{3,}$", "", name)
+
+
+def _keep_part_name(o, name):
+    """StarBreaker finds the parts a clip moves by name, and a part whose name is taken in the
+    sandbox, as by a second ship of the same kind, gets a number: leave it its own name."""
+    if o.name != name and not o.get("starbreaker_source_node_name"):
+        o["starbreaker_source_node_name"] = name
+
+
+def _finish_ship(root):
+    """What StarBreaker does to a ship that came into a scene with other things in it: its
+    lamps and glow depend on what else is there. An opened ship gets it by itself."""
+    if root is None or not root.get("starbreaker_package_root"):
+        return
+    try:
+        from starbreaker_addon.ui import _complete_packages
+        _complete_packages(bpy.context, [root], appended=True)
+    except Exception:  # the ship is there, only not finished
+        traceback.print_exc()
+
+
+def link_package_scene(blend):
+    """Bring the ship into the open file in seconds. Appending has Blender go over everything
+    in the file for each block it makes local. Linking doesn't, and neither does a full copy
+    of the linked scene, which makes local copies of its objects and materials in one go.
+    Returns the ship's collections, or None with the file as it was."""
+    window = bpy.context.window_manager.windows[0]
+    shown, layer = window.scene, window.view_layer
+    edit, was_dirty = bpy.context.preferences.edit, bpy.context.preferences.is_dirty
+    copies = {p: getattr(edit, p) for p in dir(edit) if p.startswith("use_duplicate_")}
+    before = {lib.as_pointer() for lib in bpy.data.libraries}
+    linked = new = None
+    done = False
+    try:
+        with bpy.data.libraries.load(blend, link=True) as (src, dst):
+            dst.scenes = list(src.scenes)
+        linked = next((s for s in dst.scenes if any(
+            c.name.startswith("StarBreaker") for c in s.collection.children)), None)
+        if linked is None:
+            return None
+        library = linked.library
+        for p in copies:  # the meshes stay in the export's own files
+            setattr(edit, p, p != "use_duplicate_mesh")
+        window.scene = linked
+        with bpy.context.temp_override(window=window):
+            bpy.ops.scene.new(type="FULL_COPY")
+        new = window.scene
+        window.scene = shown
+        window.view_layer = layer
+        if new in (shown, linked) or len(new.objects) != len(linked.objects):
+            raise RuntimeError("the scene wasn't copied")
+        # What is kept on the side, such as StarBreaker's paint list, still names the linked ones
+        twins = {}
+        for old, own in zip(linked.objects, new.objects):
+            if _without_number(old.name) != _without_number(own.name) or own.library is not None:
+                raise RuntimeError("the copied ship doesn't match")
+            twins[old] = own
+            _keep_part_name(own, old.name)
+            for a, b in zip(old.material_slots, own.material_slots):
+                if a.material is not None and a.material != b.material:
+                    twins[a.material] = b.material
+        ship = list(new.objects)
+        colls = [c for c in new.collection.children if c.name.startswith("StarBreaker")]
+        keep = {c: c.use_fake_user for c in colls}
+        for c in colls:
+            c.use_fake_user = True  # keeps it until it is linked into the sandbox
+        for s in [new, *(s for s in dst.scenes if s is not None)]:
+            world = s.world
+            bpy.data.scenes.remove(s)
+            if world is not None and not world.users:
+                bpy.data.worlds.remove(world)
+        new = linked = None
+        _own_the_rest(library, twins, ship)
+        done = True
+        return list(keep)
+    except (RuntimeError, ReferenceError, TypeError):
+        traceback.print_exc()
+        return None
+    finally:
+        for p, value in copies.items():
+            setattr(edit, p, value)
+        bpy.context.preferences.is_dirty = was_dirty
+        if not done:
+            if window.scene != shown:
+                new, window.scene = window.scene, shown
+            if new is not None and new.library is None:
+                bpy.data.scenes.remove(new)
+            for lib in [b for b in bpy.data.libraries if b.as_pointer() not in before]:
+                bpy.data.libraries.remove(lib)
+            bpy.data.orphans_purge(do_recursive=True)
+
+
+def _own_the_rest(library, twins, ship):
+    """Make local what the copied ship still takes from the linked file, by hand: there are
+    thousands of blocks, and for each make_local() Blender goes over the whole scene.
+
+    Node groups and pictures stay linked, like the meshes in the export's part files: a ship
+    has tens of thousands of nodes that name one, and Blender checks every node tree of the
+    scene after each change to a node."""
+    own, todo = dict(twins), list(ship)
+
+    def linked(block):
+        return (isinstance(block, bpy.types.ID) and block.library == library
+                and not isinstance(block, (bpy.types.NodeTree, bpy.types.Image)))
+
+    def mine(block):
+        if block not in own:
+            if isinstance(block, bpy.types.Collection):  # what a lamp shines on, or what shades it
+                new = own[block] = bpy.data.collections.new(block.name)
+                for o in block.objects:
+                    new.objects.link(own.get(o, o))
+                for c in block.children:
+                    new.children.link(mine(c))
+                for key, value in block.items():
+                    new[key] = value
+            else:
+                own[block] = block.copy()
+            todo.append(own[block])
+        return own[block]
+
+    while todo:
+        block = todo.pop()
+        for key, value in list(block.items()):
+            if linked(value):
+                block[key] = mine(value)
+        if isinstance(block, bpy.types.Object):
+            if linked(block.data):
+                block.data = mine(block.data)
+            for slot in block.material_slots:
+                if slot.link == "OBJECT" and linked(slot.material):
+                    slot.material = mine(slot.material)
+            light = getattr(block, "light_linking", None)
+            for kind in ("receiver_collection", "blocker_collection") if light is not None else ():
+                if linked(getattr(light, kind)):
+                    setattr(light, kind, mine(getattr(light, kind)))
+        elif hasattr(block, "materials"):
+            for i, material in enumerate(block.materials):
+                if linked(material):
+                    block.materials[i] = mine(material)
+
+    # Take out what nothing uses any more: the linked ship itself
+    rest = {b for _, blocks in _data_lists() for b in blocks if b.library == library}
+    users = bpy.data.user_map()
+    kept = {b for b in rest if any(u.library != library for u in users.get(b, ()))}
+    while True:
+        more = {b for b in rest - kept if users.get(b, set()) & kept}
+        if not more:
+            break
+        kept |= more
+    bpy.data.batch_remove(rest - kept)
+    if not kept:
+        bpy.data.libraries.remove(library)
+
+
 def append_package_scene(blend, label):
     """StarBreaker 0.3+ writes each package as a ready Blender scene (scene.blend, with
     meshes linked from per-part .blend files). Bring in its "StarBreaker ..." collection."""
     colls = open_package_scene(blend) if can_open_package(blend) else None
+    opened = colls is not None
+    if not opened:
+        colls = link_package_scene(blend)
     if colls is None:
         with bpy.data.libraries.load(blend, link=False) as (src, dst):
             dst.collections = [c for c in src.collections if c.startswith("StarBreaker")]
         colls = [c for c in dst.collections if c is not None]
+        for o in {o for c in colls for o in c.all_objects}:
+            _keep_part_name(o, _without_number(o.name))
     if not colls:
         raise RuntimeError(f"No StarBreaker collection found in {blend}")
     # Opening a file from a timer leaves Blender without a current window until the timer ends.
     with bpy.context.temp_override(**_view3d_override()):
-        return place_package(colls, blend, label)
+        root = place_package(colls, blend, label)
+        if not opened:
+            _finish_ship(root)
+            _undo_step(f"Spawn {label}")
+        return root
 
 
 def lowest_point(objects, up=(0, 0, 1, 0)):
@@ -532,6 +708,7 @@ def start_sandbox():
         bpy.data.objects.remove(cube)  # Blender's default cube would sit inside the first ship
     with bpy.context.temp_override(**_view3d_override()):
         bpy.ops.sc_sandbox.build_scene()
+    _undo_step("Build sandbox scene")
     bpy.context.window_manager.sc_sandbox.watch = True
 
 
@@ -803,16 +980,57 @@ def door_rows(animations, listed):
     return sorted(rows, key=lambda row: row[0].lower())
 
 
+def _same_end(a, b):
+    """Whether two clips leave a bone in the same place. A bone that several parts have can
+    come with one move for each of them."""
+    a, b = (c if isinstance(c, list) else [c] for c in (a, b))
+    known = False
+    for one, two in zip(a, b):
+        for kind in ("position", "rotation"):
+            p, q = ((c.get(kind) or [None])[-1] for c in (one, two))
+            if p is None and q is None:
+                continue
+            known = True
+            signs = (1, -1) if kind == "rotation" else (1,)  # a rotation with all signs turned is the same
+            if p is None or q is None or len(p) != len(q) or not any(
+                    all(abs(x - sign * y) < 1e-3 for x, y in zip(p, q)) for sign in signs):
+                return False
+    return known and len(a) == len(b)
+
+
+def doors_once(rows, moves):
+    """Leave out the second row of a door that has both a clip of its own and one of the
+    hull's. The name comes from the hull, which says where the door is, and the clip from
+    the door, which moves all of it. `moves` gives how a clip moves each bone."""
+    own = [r for r in rows if r[1].startswith("item_") and "__" in r[1]]
+    names, twice = {}, set()
+    for hull in [r for r in rows if r not in own and r[1]] if own else ():
+        bones = moves(hull[1])
+        for door in own:
+            if door in names or not bones:
+                continue
+            parts = moves(door[1])
+            if all(b in parts and _same_end(m, parts[b]) for b, m in bones.items()):
+                names[door] = hull[0]
+                twice.add(hull)
+                break
+    rows = [(names.get(r, r[0]), *r[1:]) for r in rows if r not in twice]
+    return sorted(rows, key=lambda row: row[0].lower())
+
+
 def package_doors(root):
+    """The ship's door rows, and every clip they stand for."""
     path = root.get("starbreaker_scene_path", "")
     if path not in _door_cache:
         try:
             with open(path, encoding="utf-8") as f:
                 animations = (json.load(f).get("root_entity") or {}).get("animations") or []
-            _door_cache[path] = door_rows(animations, {clip_name(c[0]) for c in package_clips(root)})
+            rows = door_rows(animations, {clip_name(c[0]) for c in package_clips(root)})
+            read = functools.cache(lambda clip: clip_moves(root, clip))
+            _door_cache[path] = doors_once(rows, read), {clip for _, *pair in rows for clip in pair}
         except Exception as e:
             print("Meshyard: could not read the doors:", e)
-            _door_cache[path] = []
+            _door_cache[path] = [], set()
     return _door_cache[path]
 
 
@@ -857,22 +1075,28 @@ def _bone_keys(bones):
     return keys
 
 
+def clip_moves(root, key):
+    """How a clip moves each of its bones, read from the export."""
+    path = root.get("starbreaker_scene_path", "")
+    try:
+        with open(path, encoding="utf-8") as f:
+            listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+        clip = next((c for c in listed if c.get("name") == clip_name(key)), {})
+        bones = clip.get("bones")
+        if not isinstance(bones, dict) and clip.get("sidecar"):
+            with open(os.path.join(os.path.dirname(path), clip["sidecar"]), encoding="utf-8") as f:
+                bones = json.load(f).get("bones")
+        return bones if isinstance(bones, dict) else {}
+    except (OSError, ValueError, AttributeError) as e:
+        print("Meshyard: could not read the clip:", e)
+        return {}
+
+
 def clip_bones(root, key):
-    """The bones a clip moves, read from the export."""
+    """The bones a clip moves."""
     path = root.get("starbreaker_scene_path", "")
     if (path, key) not in _bone_cache:
-        bones = None
-        try:
-            with open(path, encoding="utf-8") as f:
-                listed = (json.load(f).get("root_entity") or {}).get("animations") or []
-            clip = next((c for c in listed if c.get("name") == clip_name(key)), {})
-            bones = clip.get("bones")
-            if not isinstance(bones, dict) and clip.get("sidecar"):
-                with open(os.path.join(os.path.dirname(path), clip["sidecar"]), encoding="utf-8") as f:
-                    bones = json.load(f).get("bones")
-        except (OSError, ValueError, AttributeError) as e:
-            print("Meshyard: could not read the clip:", e)
-        _bone_cache[path, key] = _bone_keys(bones)
+        _bone_cache[path, key] = _bone_keys(clip_moves(root, key))
     return _bone_cache[path, key]
 
 
@@ -937,6 +1161,9 @@ def standing_parts(root):
     posed = [name for name, mode in _stored(root, POSED, {}).items() if mode != "none"]
     legs = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) in gear))
     others = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) not in gear)) - legs
+    children = {}  # o.children goes over everything in the file, for each part
+    for o in root.children_recursive:
+        children.setdefault(o.parent, []).append(o)
     parts, todo = [], [(root, True)]
     while todo:
         o, counts = todo.pop()
@@ -944,7 +1171,7 @@ def standing_parts(root):
         counts = bool(bones & legs) or (counts and not bones & others)
         if counts:
             parts.append(o)
-        todo += [(c, counts) for c in o.children]
+        todo += [(c, counts) for c in children.get(o, ())]
     return parts
 
 
@@ -1152,8 +1379,7 @@ class SC_PT_panel(bpy.types.Panel):
         col.prop(st, "watch", icon="LINKED")
         root = package_root_for_panel(context)
         if root is not None:
-            doors = package_doors(root)
-            in_rows = {clip for _, *pair in doors for clip in pair}
+            doors, in_rows = package_doors(root)
             clips = [c for c in package_clips(root) if clip_name(c[0]) not in in_rows]
             box = col.box()
             box.label(text=f"Animations: {root.get('starbreaker_package_name', root.name)}", icon="ARMATURE_DATA")

@@ -17,7 +17,7 @@ def _functions(*names):
 
 
 def test_bones_come_from_the_clip_or_its_own_file(tmp_path):
-    clip_bones = _functions("_bone_keys", "clip_name", "clip_bones")["clip_bones"]
+    clip_bones = _functions("_bone_keys", "clip_name", "clip_moves", "clip_bones")["clip_bones"]
     (tmp_path / "door.json").write_text(json.dumps({"bones": {"0x0000000A": {}, "0x0000000b": {}}}))
     (tmp_path / "scene.json").write_text(json.dumps({"root_entity": {"animations": [
         {"name": "gear", "bones": {"12": {}}}, {"name": "door_open", "sidecar": "door.json"}]}}))
