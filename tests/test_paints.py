@@ -485,6 +485,25 @@ def _metal(**snap):
                                                         {"name": "TintColor", "value": "0.012,0.007,0.006"}]}]}
 
 
+def test_chrome_toned_down_by_its_own_material_is_dark_steel():
+    """The lattice around the Prowler's cockpit was white."""
+    sm = _metal(specular=[1.0] * 3, metallic=1.0)
+    sm["layer_manifest"][0]["authored_attributes"][1]["value"] = "0.305,0.305,0.305"
+    assert paints._tinted_chrome(sm) is None        # (a tint alone says nothing)
+    sm["authored_attributes"] = [{"name": "Specular", "value": "1,1,1"}]
+    assert paints._tinted_chrome(sm) is None
+    sm["authored_attributes"][0]["value"] = "0.305,0.305,0.305"
+    assert paints._tinted_chrome(sm) == pytest.approx([0.305] * 3)
+
+
+def test_a_faint_pure_shine_on_metal_is_the_paint():
+    """The Luminary's teal panels were almost black."""
+    teal = paints._metal_color([0.0027, 0.0194, 0.0409], [0.0021, 0.0222, 0.0296])
+    assert 0.05 < teal[1] < teal[2] < 0.25 and teal[0] < 0.02
+    for color, spec in (([0.0] * 3, [0.3, 0.02, 0.005]), ([0.02] * 3, [0.04] * 3), ([0.11, 0.04, 0.04], [0.33, 0.024, 0.0056])):
+        assert paints._metal_color(color, spec) == pytest.approx(spec)
+
+
 def test_bare_metal_shows_its_spec_not_its_dark_tint_or_grease_texture():
     pal = _pal([255, 255, 255], [0, 0, 0], [0, 0, 0])
     for sm in (_metal(), _metal(metallic=1.0)):      # exports often leave "metallic" out

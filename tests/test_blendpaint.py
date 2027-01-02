@@ -1,3 +1,5 @@
+import io
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -91,6 +93,39 @@ def test_layers_that_look_alike_stay_as_exported(tmp_path):
     del pbr["baseColorTexture"]
     assert paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)[0] is True
     assert np.allclose(pbr["baseColorFactor"][:3], blendpaint.layered_look(doc, bin_, 0, sm, tmp_path)[0], atol=0.05)
+
+
+def test_an_atlas_of_chrome_and_paint_is_drawn_spot_by_spot(tmp_path):
+    """The Cyclone's dark steps and bumper were as light as the chrome on the same sheet."""
+    sm = _panel(tmp_path, BlendFactor=9, BlendLayer2DiffuseColor="1,1,1", BlendLayer2SpecularColor="1,1,1")
+    sm["texture_slots"].append({"slot": "TexSlot10", "export_path": "shine.png"})
+    paint, shine = np.zeros((8, 8, 3), np.uint8), np.full((8, 8, 3), 220, np.uint8)
+    paint[:, 4:], shine[:, 4:] = 40, 50
+    Image.fromarray(paint).save(tmp_path / "over.png")
+    Image.fromarray(shine).save(tmp_path / "shine.png")
+    doc, bin_ = _model(255)
+    uv = np.array([[0.9, 0.1]] * 3, np.float32).tobytes()
+    doc["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": len(uv)})
+    doc["accessors"].append({"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2"})
+    bin_ += uv
+    doc["meshes"][0]["name"] = "chrome"
+    prim = doc["meshes"][0]["primitives"][0]
+    doc["meshes"].append({"name": "step", "primitives": [{**prim, "attributes": {**prim["attributes"], "TEXCOORD_0": 3}}]})
+    m = doc["materials"][0]
+    done, out = paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)
+    assert done and len(out) == len(bin_) and "baseColorTexture" not in m["pbrMetallicRoughness"]
+    tones = m["extras"][models.TONE]        # a print has no pictures: each part's own color
+    assert min(tones["chrome"]) > 0.6 and max(tones["step"]) < 0.06
+    m["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 7}
+    done, out = paints._second_layer(doc, bin_, 0, sm, sm, tmp_path)
+    pbr = m["pbrMetallicRoughness"]
+    assert done and len(out) > len(bin_) and pbr["baseColorTexture"]["index"] != 7
+
+    def picture(key):
+        v = doc["bufferViews"][doc["images"][doc["textures"][pbr[key]["index"]]["source"]]["bufferView"]]
+        return np.asarray(Image.open(io.BytesIO(out[v["byteOffset"]:v["byteOffset"] + v["byteLength"]])))
+    color, metal = picture("baseColorTexture"), picture("metallicRoughnessTexture")[..., 2]
+    assert color[0, 0].min() > 200 and color[0, 7].max() < 70 and metal[0, 0] == 255 and metal[0, 7] == 0
 
 
 def test_a_plain_white_atlas_shows_its_layers_picture(tmp_path):

@@ -32,6 +32,7 @@ METAL_SPEC = 0.2
 # a pure color that shows in the shine alone is at least this bright (luminance): stored for
 # the game's strong lights, the Luminary's red trims would be black brown here
 PURE_LIGHT = 0.05
+METAL_LIGHT = 0.07    # the same on a metal layer, which mirrors more of the light (picked by eye)
 # the share of a two-tone paint's second color that shows: the viewer's lights are all around
 # the ship, the game's in spots (1 would be a shine as stored, 0.04 is plain gloss)
 GLOSS_LIGHT = 0.5
@@ -62,7 +63,7 @@ STENCIL_TONE = 0.45
 MASK_MARGIN = 0.006
 LIGHT_RELIEF = 0.2     # the darkest average (linear) of a panel picture that only adds relief
 GLASS_TINT = 0.3      # how much of the palette glass color the pane shows
-LIVERY_VERSION = 52   # bump to repaint cached painted models
+LIVERY_VERSION = 53   # bump to repaint cached painted models
 DEFAULT = "default"
 VEHICLES = models.VEHICLES
 # an exported color counts as the ship's default paint when every channel is this close
@@ -795,6 +796,23 @@ def _finish_color(color: list[float], spec: list[float]) -> list[float]:
     return out
 
 
+def _tinted_chrome(sm: dict | None) -> list[float] | None:
+    """The color of a white chrome layer toned down on purpose: the material's own shine is
+    the same gray as the layer's tint (the lattice around the Prowler's cockpit, dark steel
+    in the game and white without this). None for other panels."""
+    layer = ((sm or {}).get("layer_manifest") or [{}])[0]
+    tint, spec = _layer_tint(sm), _layer_spec(sm)
+    own = next((a.get("value") for a in (sm or {}).get("authored_attributes") or [] if a.get("name") == "Specular"), None)
+    try:
+        own = [float(v) for v in str(own).split(",")]
+        black = max(float(v) for v in layer["layer_snapshot"]["diffuse"][:3]) < 0.01
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not black or not tint or not spec or min(spec) < 0.9 or len(own) != 3 or not 0.05 < max(tint) < 0.9:
+        return None
+    return list(tint) if max(abs(a - b) for a, b in zip(own, tint)) < 0.005 else None
+
+
 def _layer_spec(sm: dict | None) -> list[float] | None:
     """The main layer's spec color (linear rgb): what bare metal shows."""
     layers = (sm or {}).get("layer_manifest") or []
@@ -1182,11 +1200,27 @@ def stencil_flecks(mask_png: Path, base: list[float], colors: list[list[float]],
     return png(col, "RGB"), buf.getvalue()
 
 
+def _metal_color(color: list[float], spec: list[float]) -> list[float]:
+    """What a paint looks like on a layer of bare metal: its shine. A faint shine of a pure
+    color over a tint of the same is no dark mirror but the paint itself, polished: the
+    Luminary ships are a bright teal in the game."""
+    hi = max(spec)
+    if hi <= 0.0 or max(color) <= 0.003:
+        return list(spec)
+    size = lambda c: max(sum(v * v for v in c) ** 0.5, 1e-9)  # noqa: E731
+    same = sum(c * s for c, s in zip(color, spec)) / (size(color) * size(spec))
+    pure = min(_ramp(_saturation(c), 0.8, 0.9) for c in (color, spec)) * _ramp(same, 0.9, 0.95) \
+        * _ramp(hi, 0.02, 0.025) * (1.0 - _ramp(hi, 0.06, 0.1))
+    both = [c + s for c, s in zip(color, spec)]
+    light = max(1.0, METAL_LIGHT / (0.2126 * both[0] + 0.7152 * both[1] + 0.0722 * both[2]))
+    return [s + (min(1.0, b * light) - s) * pure for s, b in zip(spec, both)]
+
+
 def _set_paint(pbr: dict, color: list[float], spec: list[float] | None, metal: bool = False) -> None:
     base = pbr.get("baseColorFactor") or [1.0, 1.0, 1.0, 1.0]
     alpha = base[3] if len(base) > 3 else 1.0
     if spec and metal:
-        pbr["baseColorFactor"] = [*spec, alpha]   # bare metal: its color is its spec
+        pbr["baseColorFactor"] = [*_metal_color(color, spec), alpha]
     else:
         pbr["baseColorFactor"] = [*(_finish_color(color, spec) if spec else color), alpha]
     if spec and (metal or _metal_paint(color, spec)):
@@ -1573,12 +1607,64 @@ def _plain_white(doc: dict, bin_: bytes, m: dict) -> bool:
         return False
 
 
+def _bake_atlas(doc: dict, bin_: bytes, mi: int, sm: dict, root: Path | None) -> tuple[bool, bytes]:
+    """Draw both layers of an older panel whose pictures are an atlas: chrome, dark paint and
+    straps side by side. One color for all of it made the Cyclone's dark steps and bumper as
+    light as its chrome. Returns (done, binary)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    layers = blendpaint.atlas_layers(doc, bin_, mi, sm, root)
+    if layers is None:
+        return False, bin_
+    paint, shine = layers
+    # (colors a hair apart look the same: a picture has millions of spots, but few colors)
+    code = lambda a: np.round(np.clip(a, 0.0, 1.0) ** (1 / 2.2) * 63).astype(np.int64)  # noqa: E731
+    both = np.concatenate([code(paint), code(shine)], axis=2).reshape(-1, 6)
+    _, first, where = np.unique(both @ (64 ** np.arange(6)), return_index=True, return_inverse=True)
+    flat = paint.reshape(-1, 3), shine.reshape(-1, 3)
+    looks = [(_finish_color(p, s), _metal_paint(p, s)) for p, s in zip(flat[0][first].tolist(), flat[1][first].tolist())]
+    shape = paint.shape[:2]
+    color = np.array([c for c, _ in looks])[where.reshape(-1)].reshape(*shape, 3)
+    metal = np.array([float(m) for _, m in looks])[where.reshape(-1)].reshape(shape)
+    m = doc["materials"][mi]
+    pbr = m["pbrMetallicRoughness"]
+    plain = "baseColorTexture" not in pbr       # a print's model has no pictures
+    pbr["baseColorFactor"], pbr["metallicFactor"] = [1.0, 1.0, 1.0, 1.0], 1.0
+    # for prints, what each part shows of it on average (see models.true_colors)
+    tones = {}
+    for mesh in [None, *doc.get("meshes", [])]:
+        at = blendpaint.spots(doc if mesh is None else {**doc, "meshes": [mesh]}, bin_, mi, 4000)
+        if at is not None:
+            tones[mesh.get("name") or "" if mesh else ""] = \
+                [round(float(v), 4) for v in blendpaint.picked(color, at).mean(axis=0)]
+    m.setdefault("extras", {})[models.TONE] = tones
+    if plain:
+        return True, bin_
+    srgb = np.where(color <= 0.0031308, color * 12.92, 1.055 * np.clip(color, 0.0, 1.0) ** (1 / 2.4) - 0.055)
+
+    def png(a) -> bytes:
+        out = io.BytesIO()
+        Image.fromarray(np.round(np.clip(a, 0.0, 1.0) * 255).astype(np.uint8)).save(out, "PNG")
+        return out.getvalue()
+
+    bin_, ti = _add_texture(doc, bin_, png(srgb))
+    pbr["baseColorTexture"] = {"index": ti, "texCoord": 0}
+    bin_, ti = _add_texture(doc, bin_, png(np.stack([np.ones(shape), np.ones(shape), metal], axis=2)))
+    pbr["metallicRoughnessTexture"] = {"index": ti, "texCoord": 0}
+    return True, bin_
+
+
 def _second_layer(doc: dict, bin_: bytes, mi: int, b: dict | None, sm: dict, root: Path | None) -> tuple[bool, bytes]:
     """Draw the second paint layer of an older panel (see blendpaint) where it changes the
     panel's look. The picture stays when it can carry the new color. Returns (done, binary)."""
     look = blendpaint.layered_look(doc, bin_, mi, sm, root)
     if look is None:
         return False, bin_
+    done, bin_ = _bake_atlas(doc, bin_, mi, sm, root)
+    if done:
+        return True, bin_
     paint, shine, picture = look
     color = _finish_color(paint, shine)
     metal = _metal_paint(paint, shine)
@@ -1996,7 +2082,7 @@ def repaint(doc: dict, bin_: bytes, old: dict, new: dict, sources=None, root: Pa
             if done:
                 changed += 1
                 continue
-        metal = models.bare_metal_color(sm) if ch is None else None
+        metal = (_tinted_chrome(sm) or models.bare_metal_color(sm)) if ch is None else None
         spec = metal or (_layer_spec(sm) if ch is None and _bare_metal(sm) else None)
         # no paint color and a map that is dark by itself: that is its color
         keep = ch is None and (not spec or not metal and _filler_metal(sm)) and _dark_by_itself(b or sm, root, dark)

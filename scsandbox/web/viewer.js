@@ -597,8 +597,9 @@ function sheen(m, { size, rgb, strength, reach, deep }) {
         float headOn = saturate(dot(normal, normalize(vViewPosition)));
         vec3 glow = pow(texture2D(sheenColors, clamp(headOn * sheenReach, 0.03, 0.97)).rgb, vec3(2.2));
         vec3 turned = pow(glow / 0.2176, vec3(sheenDepth));
+        vec3 own = diffuseColor.rgb / max(max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b)), 1e-4);
         diffuseColor.rgb *= max(vec3(0.0), mix(vec3(1.0), turned, sheenStrength));
-        diffuseColor.rgb += 0.06 * sheenStrength * (glow - min(glow.r, min(glow.g, glow.b)));
+        diffuseColor.rgb += 0.06 * sheenStrength * own * (glow - min(glow.r, min(glow.g, glow.b)));
         #include <lights_physical_fragment>`);
   };
   m.customProgramCacheKey = () => "sheen";
@@ -616,6 +617,9 @@ const GLASS_NAME = /glass|windshield|windscreen|(^|[_ ])windows?([_ ]|$)/i;   //
 const NOT_GLASS = /frit|frame|trim|seal|rubber|decal|glassfib|fib(er|re)glass|around|paint/i;
 // what can't be seen from outside says nothing about the hull (HIDDEN_SURFACE in printprep.py)
 const INSIDE = /internal|interior|(^|[_\s])dmg|damage|_int_|\/int_|cockpit_int/i;
+// ships with a separate material file for the outside (the 600i): the rooms behind the glass are
+// in the other one, and their floors and furniture turned its black nose window blue
+const OUTSIDE = /_exterior_mtl_/i;
 const NOT_WINDOW = /mirror|(^|[^d])screen|holo|(^|_)hud(_|$)|monitor|rtt_/i;
 function isGlass(m) {
   const family = (m.userData.semantic && m.userData.semantic.shader_family) || "";
@@ -641,6 +645,8 @@ function tintGlass(root) {
     else if (!small && !o.material.transparent && !INSIDE.test(`${o.name} ${o.material.name}`)) rest.push(o);
   });
   if (!panes.length) return;
+  if (panes.some((o) => OUTSIDE.test(o.material.name)))
+    for (const list of [panes, rest]) list.splice(0, list.length, ...list.filter((o) => OUTSIDE.test(o.material.name)));
   const cell = (v) => `${Math.floor(v.x / GLASS_AROUND)},${Math.floor(v.y / GLASS_AROUND)},${Math.floor(v.z / GLASS_AROUND)}`;
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), mid = new THREE.Vector3();
   // every so many triangles of a mesh is plenty: visit(corner a, middle, area)
