@@ -6,9 +6,9 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1] / "scsandbox/blender/sc_sandbox_addon.py"
 _ns = {"re": re}
 for _node in ast.parse(SOURCE.read_text(encoding="utf-8")).body:
-    if isinstance(_node, ast.FunctionDef) and _node.name in ("door_rows", "clip_name"):
+    if isinstance(_node, ast.FunctionDef) and _node.name in ("door_rows", "clip_name", "_same_end", "doors_once"):
         exec(compile(ast.Module([_node], []), str(SOURCE), "exec"), _ns)
-door_rows = _ns["door_rows"]
+door_rows, doors_once = _ns["door_rows"], _ns["doors_once"]
 
 
 def clip(name, *fragments, label=None):
@@ -58,3 +58,22 @@ def test_names_fit_the_panel():
     names = ["Objects/ships/red/drak_Cutlass_Red_Bh_Door_A.cga", "Door RN RoomConnector Breachable OpenReverse Cutlass Ramp", "Door"]
     rows = door_rows([c for n, name in enumerate(names) for c in item_door(n, name)], set())
     assert [r[0] for r in rows] == ["Cutlass Ramp", "Door", "drak Cutlass Red Bh Door A"]
+
+
+def test_a_door_with_a_clip_of_its_own_and_one_of_the_hull_is_there_once():
+    def end(x, turn=(1, 0, 0, 0)):
+        return {"position": [[0, 0, 0], [x, 0, 0]], "rotation": [[1, 0, 0, 0], list(turn)]}
+    moves = {
+        "item_1__door_open": {"a": end(2), "b": end(3), "helper": end(1)},
+        "item_2__door_open": {"a": end(-2), "b": end(3)},
+        "item_3__door_open": {"c": end(1)}, "item_4__door_open": {"c": end(1)},
+        "hull/left_open.caf": {"a": end(2, (-1, 0, 0, 0)), "b": [end(3)]},
+        "hull/right_open.caf": {"a": end(-2), "b": end(3)},
+        "hull/hatch_open.caf": {"d": end(1)}, "hull/odd_open.caf": {"c": {}}, "hull/none_open.caf": {}}
+    rows = [(name, clip, clip.replace("open", "close")) for name, clip in zip(
+        ["Collar", "Collar (2)", "Lift", "Lift (2)", "Left", "Right", "Hatch", "Odd", "None"], moves)]
+    once = doors_once(rows, moves.get)
+    assert [r[:2] for r in once] == [
+        ("Hatch", "hull/hatch_open.caf"), ("Left", "item_1__door_open"), ("Lift", "item_3__door_open"),
+        ("Lift (2)", "item_4__door_open"), ("None", "hull/none_open.caf"), ("Odd", "hull/odd_open.caf"),
+        ("Right", "item_2__door_open")]
