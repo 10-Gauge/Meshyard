@@ -1755,7 +1755,7 @@ def peg_preview(glb: Path, opts: PrintOptions, log=print) -> dict:
     return result
 
 
-STAND_PREVIEW_VERSION = 7
+STAND_PREVIEW_VERSION = 8
 STAND_GREY, PLATE_GREY = "#5D636B", "#C9CED6"
 
 
@@ -2678,7 +2678,9 @@ class StandSpec:
     balance: float | None = None  # mm the model's balance point sits inside the base edge
                                   # (negative: outside, it would tip over)
     tippy: bool = False           # inside, but so close to the edge that a nudge tips it over
-    in_way: float = 0.0           # mm of hull hanging lower than a post's end, in its path
+    in_way: float = 0.0           # mm of hull hanging lower beside the pin, when that is a lot
+    seats: list = field(default_factory=list)   # where each post ends under the hull: (x, y, z at its
+                                  # axis, rise per mm along x, along y). Without one it ends flat at its top_z
     middle: tuple | None = None   # what the base is centered on (None: the posts)
     feet: bool = False            # a figure's: it stands on the base itself, without a post
     pins: int = 0                 # and has this many pins up into its feet (the posts, then)
@@ -2766,12 +2768,28 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
     # Measured from the ship's own level as well: inclined 10 degrees, one side of the post's
     # footprint on a flat belly is over 1 mm lower, so no spot on the belly was good enough any
     # more and the post went 70 mm off to some slope that the pose had turned level.
-    sides = [uneven(level) for level in ([np.zeros(any_z.shape)] + _ships_level(opts, any_z.shape))]
+    levels = [np.zeros(any_z.shape)] + _ships_level(opts, any_z.shape)
+    sides = [uneven(level) for level in levels]
+    # the post ends under what hangs lower (seat), so a little of that only shows as a gap
+    step_mm = max(1.0, POST_STEP * post_r)
 
     def trouble(i: int, j: int) -> float:
         """How badly a post would sit at a column, 0 when it sits fine: mm of hull hanging
         lower than its end, there or anywhere else in its path."""
-        return min(min(down[i, j] + up[i, j], 25.0) if up[i, j] > post_r or down[i, j] > 1.0 else 0.0 for down, up in sides)
+        return min(min(down[i, j] + up[i, j], 25.0) if up[i, j] > post_r or down[i, j] > step_mm else 0.0 for down, up in sides)
+
+    def gap(i: int, j: int) -> float:
+        """How far the end of a post stays away from the hull around its pin, mm."""
+        return min(float(down[i, j]) for down, _ in sides)
+
+    def seat(i: int, j: int) -> tuple[float, float, float]:
+        """The end of a post at a column: right under the hull, level or along the ship's own
+        level, whichever leaves less of a gap. Ending flat at the pin's socket, a post under
+        an inclined belly met the hull on its low side first and kept the pin half out.
+        Returns its height at the post's axis, and how it rises per mm along x and y."""
+        level, (down, _) = min(zip(levels, sides), key=lambda both: both[1][0][i, j])
+        a, b = (float(level[1, 0] - level[0, 0]), float(level[0, 1] - level[0, 0])) if min(level.shape) > 1 else (0.0, 0.0)
+        return g.origin[2] + low[i, j] * g.pitch - float(down[i, j]) - SEAT_GAP_MM, a, b
 
     def pick(cx: int, cy: int, rad: int) -> tuple[int, int]:
         best, best_score = None, -1e18
@@ -2781,8 +2799,7 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
                 if low[i, j] < 0:
                     continue
                 col = g.v[i, j, low[i, j]:]
-                gap = np.argmin(col) if not col.all() else len(col)
-                run[i, j] = gap
+                run[i, j] = gap_up = np.argmin(col) if not col.all() else len(col)
                 # sideways moves count triple: a fin under the middle pushes the peg in front
                 # of or behind it on the centerline before off to one side, where the fin
                 # hides the post from the stand's front
@@ -2791,8 +2808,8 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
                 # a deep one up a fin), then columns that fit the socket, then close to the
                 # target, then low. With nothing broad around, the least bad spot
                 bad = trouble(i, j)
-                score = (1e6 if gap >= need else gap * 100) - (3e6 + 3e4 * bad if bad else 0) \
-                    - d * 10 - low[i, j] * g.pitch + (cy - j) * g.pitch  # ties: the front side
+                score = (1e6 if gap_up >= need else gap_up * 100) - (3e6 + 3e4 * bad if bad else 0) \
+                    - (d + STEP_COSTS * max(gap(i, j) - 1.0, 0.0)) * 10 - low[i, j] * g.pitch + (cy - j) * g.pitch  # ties: the front side
                 if score > best_score:
                     best, best_score = (i, j), score
         if best is None:
@@ -2806,10 +2823,10 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         best, best_score = None, -math.inf
         for i, j in close:
             col = g.v[i, j, low[i, j]:]
-            run[i, j] = gap = np.argmin(col) if not col.all() else len(col)
+            run[i, j] = gap_up = np.argmin(col) if not col.all() else len(col)
             bad = trouble(i, j)
             d = math.hypot(*(g.origin[:2] + (np.array([i, j]) + 0.5) * g.pitch - at))
-            score = (1e6 if gap >= need else gap * 100) - (1e3 + 30 * bad if bad else 0) - d * 10
+            score = (1e6 if gap_up >= need else gap_up * 100) - (1e3 + 30 * bad if bad else 0) - d * 10
             if score > best_score:
                 best, best_score = (int(i), int(j)), score
         if run[best] * g.pitch < LEAST_PEG_MM + 1.0:
@@ -2826,8 +2843,8 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         want = np.array([i + opts.stand_forward_mm / g.pitch, j - opts.stand_side_mm / g.pitch])
         for a, b in cols[np.argsort(((cols - want) ** 2).sum(axis=1), kind="stable")]:
             col = g.v[a, b, low[a, b]:]
-            run[a, b] = gap = np.argmin(col) if not col.all() else len(col)
-            if gap * g.pitch >= LEAST_PEG_MM + 1.0:
+            run[a, b] = gap_up = np.argmin(col) if not col.all() else len(col)
+            if gap_up * g.pitch >= LEAST_PEG_MM + 1.0:
                 break
         else:
             return i, j
@@ -2888,12 +2905,19 @@ def plan_stand(g: Grid, opts: PrintOptions, log=print, at: list[tuple[float, flo
         spec.base_r = max(spec.base_r, spread / 2 + post_r + 10.0)
         if opts.stand_base_w_mm > 0:
             spec.base_r = max(opts.stand_base_w_mm / 2, spread / 2 + post_r + 2.0)
-    spec.in_way = max(min(float(down[i, j]) for down, _ in sides) for i, j in cells)
-    if spec.in_way <= 1.0:
+    spec.in_way = max(gap(i, j) for i, j in cells)
+    if spec.in_way <= step_mm:
         spec.in_way = 0.0
+    spec.seats = [(g.origin[0] + (i + 0.5) * g.pitch, g.origin[1] + (j + 0.5) * g.pitch, *seat(i, j)) for i, j in cells]
     _steady(spec, g, com, opts, room)
     _balance(spec, g, com, log, opts.stand_height_mm)
     return spec
+
+
+POST_STEP = 0.35          # of a post's radius: how far its end may stay away from the hull around its pin
+STEP_COSTS = 3.0          # how many mm farther from the balance point a mm less of that is worth
+SEAT_GAP_MM = 0.1         # left under the hull, so the pin goes all the way in
+LEAST_POST_MM = 3.0       # what stays of a post's low side above the base
 
 
 TIPPY = 0.15              # closer than this to the edge gets a warning
@@ -3509,13 +3533,23 @@ def _stand_solid(s: StandSpec, height: float, peg: bool):
     for px, py, ptz, _ in all_posts(s):
         top = s.base_t + height + (ptz - s.top_z)
         # posts start inside the base, so its underside stays one flat face
+        end = low = top         # of the post: at its axis, and its lowest edge
+        seat = min(s.seats, key=lambda q: math.hypot(q[0] - px, q[1] - py), default=None) if peg and not s.feet else None
+        if seat is not None:    # a post that isn't separate goes into the hull, so it isn't cut
+            slope = math.hypot(seat[3], seat[4])
+            end = min(top, max(seat[2] - s.top_z + s.base_t + height, s.base_t + LEAST_POST_MM + slope * s.post_r))
+            low = end - slope * s.post_r
         if not s.feet:
-            add(Manifold.cylinder(top - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
-                .translate((px, py, s.base_t / 2)), "post")
+            high = end + (end - low)
+            post = Manifold.cylinder(high - s.base_t / 2, s.post_r, quality=_circle_segments(s.post_r))
+            if high > low:
+                n = math.sqrt(1 + slope * slope)
+                post = post.trim_by_plane((seat[3] / n, seat[4] / n, -1 / n), (s.base_t / 2 - end) / n)
+            add(post.translate((px, py, s.base_t / 2)), "post")
         if peg:
             r, seg = s.peg_r, _circle_segments(s.peg_r)
             tip = top + s.peg_depth - 0.4
-            pin = Manifold.cylinder(tip - 0.4 - (top - 1), r, quality=seg).translate((0, 0, top - 1))
+            pin = Manifold.cylinder(tip - 0.4 - (low - 1), r, quality=seg).translate((0, 0, low - 1))
             point = Manifold.cylinder(0.4, r, r - 0.4, quality=seg).translate((0, 0, tip - 0.4))
             pin = Manifold.batch_hull([pin, point])         # the tip finds the socket
             if s.roof is not None:                          # and stays under the socket's cone

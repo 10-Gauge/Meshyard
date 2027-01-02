@@ -653,7 +653,7 @@ public sealed partial class Inspector : UserControl
                         : $" Balance point {b:0} mm inside the base edge."
             : "";
         if (r["in_way"]?.GetValue<double>() is double w && w > 0)
-            balance += $" Warning: {Math.Ceiling(w):0} mm of hull hangs in the post's way here. Move the peg a little.";
+            balance += $" Warning: the hull hangs {Math.Ceiling(w):0} mm lower beside the peg here, so the post ends below it and the pin shows. Move the peg a little.";
         return $"Seen from the stand's front (the light edge): nose to the right, {pitch}, {bank}. " + stand + balance;
     }
 
