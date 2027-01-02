@@ -7,6 +7,7 @@ run as background jobs the client polls.
 
 from __future__ import annotations
 
+import base64
 import json
 import mimetypes
 import re
@@ -21,8 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import (bambu, blendertools, catalog, characters, config, exporters, gear, installs, loadout, logos, models, paints,
-               printlog, printprep, progress, rig, sandbox, shipfacts, split, tools)
+from . import (bambu, blendertools, browse, catalog, characters, config, exporters, gear, installs, library, loadout, logos,
+               models, paints, patches, printlog, printprep, progress, rig, sandbox, shipfacts, split, tools)
 
 WEB = Path(__file__).parent / "web"
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -40,6 +41,7 @@ class App:
         self._cons: dict[tuple, object] = {}
         self._installs: tuple[float, list] = (0.0, [])
         self.index_state: dict[str, dict] = {}  # channel -> {state, error}
+        self._shelves: dict[tuple, browse.Shelf] = {}
 
     # installs are re-scanned at most every 10 s so a patch landing while the
     # server runs is picked up without a restart
@@ -63,6 +65,87 @@ class App:
             if key not in self._cons:
                 self._cons[key] = catalog.connect(inst)
             return self._cons[key]
+
+    def shelf(self, inst: installs.Install) -> browse.Shelf:
+        """The Browse list of a build. The ships' facts are worked out behind it: until they
+        are there, the list has no roles or sizes to filter by."""
+        db = catalog.db_path(inst)
+        if not db.exists():
+            raise FileNotFoundError(f"{inst.channel} is not indexed yet")
+        key = (inst.channel, inst.build_id, db.stat().st_mtime)
+        with self.lock:
+            shelf = self._shelves.get(key)
+            if shelf is None:
+                con = catalog.connect(inst)     # its own: the shared one may be busy elsewhere
+                try:
+                    shelf = browse.Shelf(inst, con)
+                finally:
+                    con.close()
+                self._shelves = {k: v for k, v in self._shelves.items() if k[0] != inst.channel}
+                self._shelves[key] = shelf
+                threading.Thread(target=self._quietly, args=(self._get_ready, inst, shelf), daemon=True).start()
+        return shelf
+
+    @staticmethod
+    def _get_ready(inst: installs.Install, shelf: browse.Shelf) -> None:
+        shelf.facts()
+        # what this build holds, for Compare builds after it has left the cache
+        patches.snapshot(inst, shelf, log=lambda *_: None)
+
+    @staticmethod
+    def _quietly(fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001  extras: the app works without them
+            traceback.print_exc()
+
+    def listed(self, inst: installs.Install, q: dict) -> dict:
+        """One page of the Browse list (/api/browse)."""
+        shelf = self.shelf(inst)
+        faves = library.favorites()
+        only = {"favorites": faves, "recent": library.recent()}.get(q.get("list", ""))
+        everything = q.get("everything") == "1"
+        out = shelf.query(q.get("q", ""), q.get("group", ""), q.get("maker", ""), q.get("role", ""), q.get("crew", ""),
+                          q.get("size", ""), records=only, everything=everything, sort=q.get("sort", ""),
+                          offset=max(int(q.get("offset", 0)), 0), limit=min(int(q.get("limit", 100)), 500))
+        loved = {r.lower() for r in faves}
+        for it in out["items"]:
+            it["picture"] = library.picture_url(it["record"])
+            it["favorite"] = it["record"].lower() in loved
+        here = lambda rows: sum(1 for r in rows if r.lower() in shelf.by_record)  # noqa: E731
+        return out | {"groups": shelf.groups(everything), "favorites": here(faves), "recent": here(library.recent()),
+                      "facts_ready": bool(shelf.facts_now())}
+
+    def side_by_side(self, inst: installs.Install, records: list[str]) -> list[dict]:
+        shelf = self.shelf(inst)
+        facts = shelf.facts()
+        return [shelf.public(it) | {"facts": facts.get(it["record"]) or shipfacts.facts(inst, {"record_path": it["path"]}),
+                                    "picture": library.picture_url(it["record"])}
+                for r in records[:6] if (it := shelf.by_record.get(r.lower()))]
+
+    def job_compare(self, a: str, b: str):
+        along = progress.Progress()
+
+        def fn(log):
+            along.plan({"first": 1, "second": 1, "compare": 0.02})
+            old = patches.of(a, log, lambda s: along.step("first", s))
+            new = patches.of(b, log, lambda s: along.step("second", s))
+            along.step("compare")
+            return patches.compare(old, new)
+        return self.submit("Compare builds", fn, along)
+
+    def save_capture(self, name: str, ending: str, data: bytes) -> dict:
+        """A picture or turntable video from the 3D view, saved with the exports."""
+        if ending not in ("png", "webm", "mp4") or not data:
+            raise ValueError("nothing to save")
+        folder = config.home() / "exports" / "pictures"
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")[:80] or "model"
+        with self.lock:
+            f = exporters.unused(folder / stem, "", "." + ending)
+            f = f.with_name(f.name + "." + ending)
+            f.write_bytes(data)
+        return {"path": str(f), "url": f"/files/export/pictures/{quote(f.name)}"}
 
     def submit(self, label: str, fn, along: progress.Progress | None = None) -> str:
         """Run fn(log) in the background. along: tells how far it is, for jobs that know."""
@@ -115,6 +198,7 @@ class App:
                 self.index_state[inst.channel] = {"state": "error", "error": str(e)}
                 raise
             self.index_state[inst.channel] = {"state": "done", "error": None}
+            self.shelf(inst)
             return {"channel": inst.channel, "build": inst.build_id}
         return self.submit(f"Index {inst.channel} {inst.version}", fn)
 
@@ -608,6 +692,16 @@ def make_handler(app: App):
                                                  limit=min(int(q.get("limit", 60)), 200),
                                                  offset=int(q.get("offset", 0)))
                     return self.json({"total": total, "items": rows, "categories": catalog.categories(con, copies)})
+                if p == "/api/browse":
+                    return self.json(app.listed(app.install(q.get("channel")), q))
+                if p == "/api/sidebyside":
+                    return self.json({"items": app.side_by_side(app.install(q.get("channel")), q.get("records", "").split(","))})
+                if p == "/api/builds":
+                    return self.json({"items": patches.builds()})
+                if p == "/api/builds/details":
+                    return self.json({"items": patches.details(q.get("a", ""), q.get("b", ""), q.get("record", ""))})
+                if p.startswith("/files/picture/"):
+                    return self.file(library.pictures_dir(), p[len("/files/picture/"):])
                 m = re.fullmatch(r"/api/assets/(\d+)", p)
                 if m:
                     inst = app.install(q.get("channel"))
@@ -619,7 +713,10 @@ def make_handler(app: App):
                     a = catalog.get(app.con(inst), int(m.group(1)))
                     if not a:
                         return self.json({"error": "not found"}, 404)
-                    return self.json({"items": paints.ship_paints(inst, app.settings, a, log=lambda *_: None)})
+                    items = paints.ship_paints(inst, app.settings, a, log=lambda *_: None)
+                    colors = browse.swatches(inst, a) if items else {}
+                    return self.json({"items": [i | {"colors": colors.get(i["id"]) or [],
+                                                     "picture": library.picture_url(a["record"], i["id"])} for i in items]})
                 m = re.fullmatch(r"/api/assets/(\d+)/facts", p)
                 if m:  # role, crew, speed and components, from the game data
                     inst = app.install(q.get("channel"))
@@ -666,6 +763,10 @@ def make_handler(app: App):
             if origin and not re.fullmatch(r"https?://(127\.0\.0\.1|localhost)(:\d+)?", origin):
                 return self.json({"error": "forbidden"}, 403)
             try:
+                if p == "/api/capture":     # the picture or video itself, not JSON
+                    q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                    n = int(self.headers.get("Content-Length") or 0)
+                    return self.json(app.save_capture(q.get("name", ""), q.get("ending", ""), self.rfile.read(n)))
                 b = self.body()
                 app.asked.id = str(b.pop("asked", ""))
                 if p == "/api/update":
@@ -677,6 +778,17 @@ def make_handler(app: App):
                                                            vtol=bool(b.get("vtol")), flight=bool(b.get("flight")),
                                                            fins=bool(b.get("fins")),
                                                            paint=str(b.get("paint") or ""), picks=_picks(b))})
+                if p == "/api/library/favorite":
+                    return self.json({"items": library.set_favorite(str(b["record"]), bool(b.get("on", True)))})
+                if p == "/api/library/viewed":
+                    library.viewed(str(b["record"]))
+                    return self.json({"ok": True})
+                if p == "/api/picture":     # the 3D view's small picture of the model it shows
+                    paint = str(b.get("paint") or "")
+                    library.save_picture(str(b["record"]), paint, base64.b64decode(str(b["data"]).partition(",")[2]))
+                    return self.json({"url": library.picture_url(str(b["record"]), paint)})
+                if p == "/api/builds/compare":
+                    return self.json({"job": app.job_compare(str(b.get("a") or ""), str(b.get("b") or ""))})
                 if p == "/api/character/build":
                     return self.json({"job": app.job_character(b.get("channel"), b)})
                 if p == "/api/print":

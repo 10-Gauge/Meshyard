@@ -74,5 +74,6 @@ def test_facts_come_from_the_records_and_unset_numbers_stay_out(inst):
     assert shipfacts.facts(inst, ship) == {
         "career": "Combat", "role": "Dropship", "crew": 2, "speed": {"combat": 203.0, "boost": 425.0},
         "turn": {"pitch": 32.5, "yaw": 27.5, "roll": 95.0}, "shield": 200.0,
-        "parts": [{"kind": "Shields", "name": "FullStop", "count": 2}, {"kind": "Coolers", "name": "ACME Arctic", "count": 1}]}
+        "parts": [{"kind": "Shields", "name": "FullStop", "size": 1, "count": 2}, {"kind": "Coolers", "name": "ACME Arctic", "size": 1, "count": 1}],
+            "arms": [], "fuel": {}, "size": None}
     assert shipfacts.facts(inst, {"record_path": cooler}) == {}
