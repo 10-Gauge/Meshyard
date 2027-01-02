@@ -361,6 +361,7 @@ def link_package_scene(blend):
             for a, b in zip(old.material_slots, own.material_slots):
                 if a.material is not None and a.material != b.material:
                     twins[a.material] = b.material
+        ship = list(new.objects)
         colls = [c for c in new.collection.children if c.name.startswith("StarBreaker")]
         keep = {c: c.use_fake_user for c in colls}
         for c in colls:
@@ -371,7 +372,7 @@ def link_package_scene(blend):
             if world is not None and not world.users:
                 bpy.data.worlds.remove(world)
         new = linked = None
-        _own_the_rest(library, twins, older)
+        _own_the_rest(library, twins, older, ship)
         done = True
         return list(keep)
     except (RuntimeError, ReferenceError, TypeError):
@@ -391,34 +392,51 @@ def link_package_scene(blend):
             bpy.data.orphans_purge(do_recursive=True)
 
 
-def _own_the_rest(library, twins, older):
-    """Make local what the copied ship still takes from the linked file. Pictures and node
-    groups, which a full copy leaves, are copied and put into the nodes by hand: there are
-    hundreds, and for each make_local() Blender goes over the whole scene."""
-    trees = [b.node_tree for kind in ("materials", "lights", "worlds") for b in getattr(bpy.data, kind)
-             if b.library is None and b.as_pointer() not in older and b.node_tree is not None]
-    own = {}
-    while trees:
-        for node in trees.pop().nodes:
+def _own_the_rest(library, twins, older, objects):
+    """Make local what the copied ship still takes from the linked file: a full copy leaves
+    pictures, node groups, texts and the meshes. They are copied and put in place by hand:
+    there are thousands, and for each make_local() Blender goes over the whole scene."""
+    own, todo = dict(twins), []
+
+    def mine(block):
+        if block not in own:
+            own[block] = block.copy()
+            todo.append(own[block])
+        return own[block]
+
+    def linked(block):
+        return isinstance(block, bpy.types.ID) and block.library == library
+
+    todo += [b for kind in ("materials", "lights", "worlds") for b in getattr(bpy.data, kind)
+             if b.library is None and b.as_pointer() not in older]
+    todo += objects
+    while todo:
+        block = todo.pop()
+        for key, value in list(block.items()):
+            if linked(value):
+                block[key] = mine(value)
+        tree = block if isinstance(block, bpy.types.NodeTree) else getattr(block, "node_tree", None)
+        for node in tree.nodes if tree is not None else ():
             for kind in ("image", "node_tree"):
-                block = getattr(node, kind, None)
-                if block is None or block.library != library:
-                    continue
-                if block not in own:
-                    own[block] = block.copy()
-                    if kind == "node_tree":
-                        trees.append(own[block])
-                setattr(node, kind, own[block])
-    for text in [b for b in bpy.data.texts if b.library == library]:
-        text = text.make_local()
-        for key in list(text.keys()):
-            value = text[key]
-            if isinstance(value, bpy.types.Material) and value in twins:
-                text[key] = twins[value]
+                if linked(getattr(node, kind, None)):
+                    setattr(node, kind, mine(getattr(node, kind)))
+        if isinstance(block, bpy.types.Object):
+            if linked(block.data):
+                block.data = mine(block.data)
+            for slot in block.material_slots:
+                if slot.link == "OBJECT" and linked(slot.material):
+                    slot.material = mine(slot.material)
+            for modifier in block.modifiers:
+                if linked(getattr(modifier, "node_group", None)):
+                    modifier.node_group = mine(modifier.node_group)
+        elif hasattr(block, "materials"):
+            for i, material in enumerate(block.materials):
+                if linked(material):
+                    block.materials[i] = mine(material)
 
     def rest():
         return {b for _, blocks in _data_lists() for b in blocks if b.library == library}
-    todo = rest()
+    todo = rest()  # what is left is rare: anything only an unusual export has
     used, later = bpy.data.user_map(), set()
     for b, users in used.items():  # what the ship uses, straight or by way of other linked blocks
         if b in todo and any(u.library != library for u in users):
@@ -430,6 +448,8 @@ def _own_the_rest(library, twins, older):
             break
         reached |= more
     bpy.data.batch_remove(todo - reached)
+    if reached:
+        print(f"Meshyard: making {len(reached)} more blocks local:", sorted({b.id_type for b in reached}))
     for b in reached:
         b.make_local()
     bpy.data.libraries.remove(library)
