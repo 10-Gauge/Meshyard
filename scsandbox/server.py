@@ -568,7 +568,8 @@ def make_handler(app: App):
                 if p == "/api/character/items":
                     inst = app.install(q.get("channel"))
                     return self.json({"items": characters.items(app.con(inst), q.get("slot", ""),
-                                                                q.get("body", "male"), q.get("q", ""))})
+                                                                q.get("body", "male"), q.get("q", ""),
+                                                                install=inst, on=q.get("on") or None)})
                 if p == "/api/installs":
                     out = []
                     for i in app.installs():

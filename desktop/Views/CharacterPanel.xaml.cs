@@ -13,7 +13,11 @@ public sealed partial class CharacterPanel : UserControl
     string? _loadedChannel;
     readonly Dictionary<string, Choice?> _picks = [];
     readonly List<Picker> _slots = [];
-    Picker? _weapon;
+    Picker? _weapon, _backpack;
+
+    /// <summary>The armor a backpack hangs on; its list shows what fits there.</summary>
+    static readonly string[] TorsoSlots = ["core", "suit", "undersuit"];
+    string Torso => TorsoSlots.Select(t => _picks.GetValueOrDefault(t)?.Id).FirstOrDefault(i => i != null) ?? "";
 
     public CharacterPanel() => InitializeComponent();
 
@@ -74,8 +78,13 @@ public sealed partial class CharacterPanel : UserControl
             {
                 var id = slot.Str("id");
                 var box = new AutoSuggestBox { Header = slot.Str("label"), PlaceholderText = "(none)", QueryIcon = new SymbolIcon(Symbol.Find) };
-                var picker = new Picker(box, q => Fetch("api/character/items", ("slot", id), ("q", q)), id);
-                picker.Changed += c => _picks[id] = c;
+                var picker = new Picker(box, q => Fetch("api/character/items", ("slot", id), ("q", q), ("on", id == "backpack" ? Torso : "")), id);
+                picker.Changed += c =>
+                {
+                    _picks[id] = c;
+                    if (TorsoSlots.Contains(id)) _backpack?.Forget();
+                };
+                if (id == "backpack") _backpack = picker;
                 if (_picks.GetValueOrDefault(id) is { } keep) picker.Set(keep);
                 Slots.Children.Add(box);
                 _slots.Add(picker);
@@ -205,6 +214,9 @@ public sealed partial class CharacterPanel : UserControl
             }
             else _box.Text = Value.Label;
         }
+
+        /// <summary>Look the suggestions up again next time.</summary>
+        public void Forget() => _box.ItemsSource = null;
 
         public void Set(Choice? c)
         {
