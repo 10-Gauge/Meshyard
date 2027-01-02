@@ -900,6 +900,8 @@ def _settle(g, best: list, flip: _Mirror | None = None) -> None:
     """Move a cut's pins to its plane, and keep the ends of their holes inside what is there:
     a thin plate looks thicker than it is on the coarse copy. Of a pair, on both sides."""
     axis, offset = best[1], best[2]
+    if best[6] is not None:
+        _off_the_edge(g, best, flip)
     for n in (3, 6):
         if best[n] is None:
             continue
@@ -909,6 +911,38 @@ def _settle(g, best: list, flip: _Mirror | None = None) -> None:
         up, down = (min(d) for d in zip(*(_room_for(g, p) for p in (pin, flip and flip.pin(pin)) if p)))
         cones = tuple(min(cone, max(0.0, new - 0.5 * (old - cone))) for cone, old, new in zip(pin.cones, (pin.up, pin.down), (up, down)))
         best[n] = replace(pin, up=up, down=down, cones=cones)
+
+
+def _off_the_edge(g, best: list, flip: _Mirror | None) -> None:
+    """Move the two pins of a cut toward each other where the wall around a hole isn't whole:
+    the coarse copy can miss a groove beside it. They stay far enough apart."""
+    for n, m in ((3, 6), (6, 3)):
+        pin = best[n]
+        way = best[m].at - pin.at
+        far = float(np.linalg.norm(way))
+        found = None
+        for t in np.arange(0.0, min(2.5, far - max(4 * pin.r, PINS_APART)) + 1e-6, 0.25):
+            moved = replace(pin, at=pin.at + way / far * t)
+            whole = min(_wall_around(g, p) for p in (moved, flip and flip.pin(moved)) if p)
+            if found is None or whole > found[0] + 0.005:
+                found = whole, moved
+            if whole > 0.999:
+                break
+        if found:
+            best[n] = found[1]
+
+
+def _wall_around(g, pin: Pin) -> float:
+    """How much of the material next to a pin's holes is there, on the print's own grid."""
+    F, R = _frame(pin.axis), pin.bore(FILAMENT_GAP)
+    ang = np.arange(24) * math.pi / 12
+    ring = np.cos(ang)[:, None] * F[:, 0] + np.sin(ang)[:, None] * F[:, 1]
+    spots = np.vstack([pin.at + way * t * pin.axis + (R + w) * ring
+                       for way, depth, cone in zip((1, -1), (pin.up, pin.down), pin.cones)
+                       for t in np.arange(0.5, max(0.6, depth - cone), 0.5 * g.pitch) for w in (0.25, HOLE_SKIN)])
+    i = np.floor((spots - g.origin) / g.pitch).astype(int)
+    ok = ((i >= 0) & (i < np.array(g.v.shape))).all(axis=1)
+    return float(g.v[tuple(i[ok].T)].sum() / len(spots))
 
 
 def _room_for(g, pin: Pin) -> tuple[float, float]:

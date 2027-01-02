@@ -998,3 +998,18 @@ def test_an_engine_stands_on_its_cut_face_rather_than_a_round_side():
     t = ((x / 11.5) ** 2 + (y / 20) ** 2 + ((z - 15) / 11.5) ** 2 < 1) | (z < 8) & (abs(x) < 3) & (abs(y) < 5)
     assert not np.allclose(split._best_side(t, np.eye(3)), [0, 0, -1])
     assert np.allclose(split._best_side(t, np.eye(3), steady=True), [0, 0, -1])
+
+
+def test_a_pin_moves_away_from_a_groove_beside_its_hole():
+    """On either side of the ship: the two of a pair keep mirrored pins."""
+    from types import SimpleNamespace
+    v = np.ones((100, 120, 60), bool)
+    v[:12, 60:, 33:36] = False                  # a groove 6 mm deep, 1.5 mm above the cut, on the left side only
+    g = SimpleNamespace(pitch=0.5, origin=np.array([0, -30.0, 0]), v=v)
+    up = np.array([0, 0, 1.0])
+    a, b = [split.Pin(np.array([x, 10.0, 15.0]), up, 0.875, 4.5, 4.5) for x in (7.0, 20.0)]
+    best = [0, up, 15.0, a, False, None, b]
+    flip = split._Mirror(np.array([0, 1.0, 0]), 0.0)
+    for first, other in ((best, flip), ([0, up, 15.0, flip.pin(a), False, None, flip.pin(b)], flip)):
+        split._settle(g, first, other)
+        assert 7.5 < first[3].at[0] < 8.6 and first[6].at[0] == 20 and first[3].up == 4.5
