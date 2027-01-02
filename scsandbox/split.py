@@ -1016,7 +1016,7 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
     # nor does a large engine on a thin plate, and on one pin it can turn
     tries = [(1.6, ()), (1.2, ())]
     if two:
-        tries = [(3.0, (), 0.05), (1.6, (), 0.1), (3.0, ()), *tries]
+        tries = [(3.0, (), 0.03), (1.6, (), 0.1), (3.0, ()), *tries]
     if pegs:
         strong = tuple(r for r in pegs if r > 0.7) or pegs
         thin = (THIN_PEG,) if THIN_PEG >= wall else ()
@@ -1419,7 +1419,7 @@ def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = T
             if best is None or cost < best[0]:
                 best = (cost, -sign * F[:, ax])
     if not flat:
-        return max((side for side in sides if side[0] < best[0] + 0.15), key=lambda side: side[1])[2]
+        return max((side for side in sides if side[0] < best[0] + 0.2), key=lambda side: side[1])[2]
     return best[1]
 
 
