@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from . import catalog, models, skinpaint, tools, undercloth, wearpaint
+from . import backpack, catalog, models, skinpaint, tools, undercloth, wearpaint
 from .installs import Install
 
 BODIES = {
@@ -37,6 +37,8 @@ SLOTS = {
     "core": ("Torso armor", ["characters/human/armor/pu_armor/%/core"]),
     "arms": ("Arm armor", ["characters/human/armor/pu_armor/%/arms"]),
     "legs": ("Leg armor", ["characters/human/armor/pu_armor/%/legs"]),
+    "backpack": ("Backpack", ["characters/human/armor/pu_armor/%backpack", "characters/human/starwear/bag%",
+                              "characters/human/clothing/pu_clothing/clothing_backpack"]),
     "torso": ("Shirt / jacket", ["characters/human/clothing/pu_clothing/clothing_torso0",
                                   "characters/human/clothing/pu_clothing/clothing_torso1"]),
     "pants": ("Pants", ["characters/human/clothing/pu_clothing/clothing_legs"]),
@@ -62,8 +64,15 @@ def worn_skins(asset: dict, body: str) -> list[str]:
     return out
 
 
-def items(con, slot: str, body: str, q: str = "", limit: int = 400) -> list[dict]:
-    """Items for a slot that have a worn mesh for this body, by name."""
+def _shapes(slot: str, asset: dict, body: str) -> list[str]:
+    """What an item of this slot looks like on this body: worn meshes, or a pack's stiff one."""
+    return backpack.meshes(asset) if slot == "backpack" else worn_skins(asset, body)
+
+
+def items(con, slot: str, body: str, q: str = "", limit: int = 400, install: Install | None = None,
+          on: int | None = None) -> list[dict]:
+    """Items for a slot that have a worn mesh for this body, by name. on: the torso armor or
+    suit that is picked, for the backpacks that fit it."""
     if slot not in SLOTS:
         raise LookupError(f"unknown slot {slot}")
     pats = SLOTS[slot][1]
@@ -75,11 +84,15 @@ def items(con, slot: str, body: str, q: str = "", limit: int = 400) -> list[dict
         args += [f"%{q}%", f"%{q}%"]
     sql += " order by name"
     out, seen = [], set()
-    for row in con.execute(sql, args):
-        a = dict(row)
-        if "UNINITIALIZED" in (a.get("name") or "") or not worn_skins(a, body):
+    found = [dict(row) for row in con.execute(sql, args)]
+    torso = catalog.get(con, int(on)) if on and install and slot == "backpack" else None
+    if torso:
+        fits = backpack.fitting(catalog.build_dir(install), torso, found)
+        found = [a for a in found if a["id"] in fits]
+    for a in found:
+        if "UNINITIALIZED" in (a.get("name") or "") or not _shapes(slot, a, body):
             continue
-        key = (a["name"], tuple(worn_skins(a, body)))
+        key = (a["name"], tuple(_shapes(slot, a, body)))
         if key in seen:  # color variants that share the same mesh and name
             continue
         seen.add(key)
@@ -312,8 +325,9 @@ def stance_clips(install: Install, settings: dict, body: str, log=print):
         return None
 
 
-def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, rest_body=None, items=None):
-    """Pose the assembled pieces (in place) and return the placed weapon mesh or None."""
+def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, rest_body=None, items=None, pack=None):
+    """Pose the assembled pieces (in place) and return the placed weapon mesh or None.
+    pack: a Pack to put on the posed back."""
     from scipy.spatial import cKDTree
 
     from . import rig
@@ -388,9 +402,17 @@ def _pose_meshes(install, settings, con, body, meshes, pose, weapon_id, log, res
         undercloth.hang(meshes, items, {l for l in items if l.split("_")[0] in SOFT}, [v for v, _, _, _ in rigged],
                         [lambda at, J=J, W=W, r=r: rig.turns(J[at], W[at], r.names, D if r is body_rig else
                                                              rig.expand(D, r, body_rig.parent)) for _, J, W, r in rigged])
+    if pack:
+        pack.put_on(rig.expand(D, pack.rig, body_rig.parent), meshes)
     if weapon is None:
         return None
     w = weapon.mesh.copy()
+    if pack and pose == "relaxed" and weapon.kind != "pistol":
+        place = pack.place_for(models._record(install, a), wpath)
+        if place is not None:
+            w.apply_transform(place)
+            w.apply_translation(backpack.onto(w.vertices, pack.now()))
+            return w
     w.apply_transform(M_w)
     if pose == "relaxed" and weapon.kind != "pistol":
         _rest_on_back(w, np.vstack([m.vertices for _, _, m in meshes]))
@@ -504,6 +526,48 @@ def _rest_on_back(w, body_v, overlap=0.004):
     w.vertices[:, 2] -= g[:, 1].min() + overlap
 
 
+class Pack:
+    """A backpack on a figure. at: where its model goes, known once the figure is posed."""
+
+    def __init__(self, install, settings, asset: dict, torso: dict, body: str, log):
+        self.record, self.asset = models._record(install, asset), asset
+        worn_on = models._record(install, torso)
+        self.port = backpack.port_for(self.record, worn_on)
+        if self.port is None:
+            raise LookupError(backpack.why_not(self.record, asset["name"], worn_on, torso["name"]))
+        rigs = (export_rig(install, settings, s, log) for s in worn_skins(torso, body))
+        self.rig = next((r for r in rigs if r is not None and self.port["bone"] in r.rest), None)
+        self.glb = export_worn(install, settings, asset, body, log, stiff=True)
+        if self.rig is None or self.glb is None:
+            raise tools.ToolError(f"could not put {asset['name']} on {torso['name']}: "
+                                  + ("its model can't be read" if self.glb is None else "no bone for it"))
+        self.parts, self.at = _worn_parts(self.glb), np.eye(4)
+        if not self.parts:
+            raise tools.ToolError(f"the model of {asset['name']} can't be read")
+
+    def now(self) -> np.ndarray:
+        return trimesh.transform_points(np.vstack([p.vertices for p in self.parts]), self.at)
+
+    def put_on(self, moved: dict, meshes: list) -> None:
+        """Hang it on its bone, moved like this, and let it reach the back."""
+        bone = self.port["bone"]
+        self.at = backpack.on_bone(self.glb, moved.get(bone, np.eye(4)) @ self.rig.rest[bone], self.port["point"])
+        # the models lie on their back: up in the file is away from the one who wears it
+        step = backpack.into_back(self.now(), np.vstack([m.vertices for _, _, m in meshes]), self.at[:3, 1])
+        self.at[:3, 3] += step
+
+    def place_for(self, weapon: dict, glb: Path) -> np.ndarray | None:
+        """Where a long gun hangs on this pack, or None."""
+        about = backpack._about(weapon)
+        at = backpack.points(self.glb)[1]
+        for p in sorted(backpack.ports(self.record, (about.get("Type"),)), key=lambda p: p["bone"]):
+            if p["least"] <= (about.get("Size") or 0) <= p["most"] and p["bone"].lower() in at:
+                place = backpack.on_point(glb, p["point"], self.at @ at[p["bone"].lower()])
+                if place is not None:
+                    return place
+        return None
+
+
 _last_dressed: tuple[str, bytes] | None = None
 
 
@@ -601,6 +665,39 @@ def _dress(install, settings, body: str, head: str | None, pieces: list, worn_it
     return meshes, painted, painter.looks, rest_n, own_n, rest_body, under, items
 
 
+def _with_own_pieces(install, con, body: str, picks: dict) -> dict:
+    """The picks with what comes with an armor: the superheavy suit's record has arms and legs
+    in its ports. What is picked for those slots goes first."""
+    out = dict(picks)
+    for slot in ("suit", "core"):
+        a = catalog.get(con, int(picks[slot])) if picks.get(slot) else None
+        for name in backpack.own_pieces(models._record(install, a)) if a else []:
+            row = con.execute("select * from assets where kind='entity' and record=? collate nocase", (name,)).fetchone()
+            own = dict(row) if row else {}
+            place = next((s for s in ("arms", "legs") if re.fullmatch(
+                SLOTS[s][1][0].replace("%", ".*"), own.get("subcategory") or "")), None)
+            if place and not out.get(place) and worn_skins(own, body):
+                out[place] = own["id"]
+    return out
+
+
+def _carried(install, con, picks: dict) -> tuple[dict, dict] | None:
+    """(the backpack, what it hangs on), or None when none is picked."""
+    if not picks.get("backpack"):
+        return None
+    a = catalog.get(con, int(picks["backpack"]))
+    if not a:
+        raise LookupError(f"item {picks['backpack']} not found")
+    worn = [w for w in (catalog.get(con, int(picks[s])) for s in backpack.WORN_ON if picks.get(s)) if w]
+    if not worn:
+        raise LookupError("A backpack needs torso armor or a full suit to hang on")
+    record = models._record(install, a)
+    torso = next((w for w in worn if backpack.port_for(record, models._record(install, w))), worn[0])
+    if not backpack.port_for(record, models._record(install, torso)):
+        raise LookupError(backpack.why_not(record, a["name"], models._record(install, torso), torso["name"]))
+    return a, torso
+
+
 def build(install: Install, settings: dict, con, body: str, picks: dict, head: str | None,
           log=print, pose: str | None = None, weapon: int | None = None) -> tuple[Path, str]:
     """Assemble the figure; returns (glb path, figure name). Cached by its contents."""
@@ -614,9 +711,10 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         pieces.append(("head", head))
     labels = []
     worn_items: dict[str, dict] = {}
+    picks = _with_own_pieces(install, con, body, picks)
     for slot in SLOTS:
         aid = picks.get(slot)
-        if not aid:
+        if not aid or slot == "backpack":
             continue
         a = catalog.get(con, int(aid))
         if not a:
@@ -630,7 +728,12 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
         worn_items[f"{slot}_{a['record']}"] = a
         pieces += [(f"{slot}_{a['record']}", s) for s in skins]
     pose_key = [pose or "", int(weapon) if (weapon and pose) else 0, POSE_VERSION if pose else 0]
-    key = hashlib.sha1(json.dumps([body, pieces, pose_key, PAINT_VERSION]).encode()).hexdigest()[:12]
+    about = [body, pieces, pose_key, PAINT_VERSION]
+    carried = _carried(install, con, picks)
+    if carried:
+        labels.append(carried[0]["name"])
+        about += [carried[0]["record"], carried[1]["record"], PACK_VERSION, WORN_VERSION]
+    key = hashlib.sha1(json.dumps(about).encode()).hexdigest()[:12]
     name = f"figure_{key}"
     out = models.models_dir(install) / "figures" / f"{name}.glb"
     out.parent.mkdir(exist_ok=True)
@@ -639,11 +742,14 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
     dressed = _dressed(install, settings, body, head, pieces, worn_items, log)
     meshes, painted, looks, rest_n, own_n, rest_body, under, items = dressed
     extra = []
+    pack = Pack(install, settings, *carried, body, log) if carried else None
     if pose:
         log(f"posing: {rig.POSES[pose]}")
-        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body, items)
+        w = _pose_meshes(install, settings, con, body, meshes, pose, weapon, log, rest_body, items, pack)
         if w is not None:
             extra.append(("weapon", None, w))
+    elif pack:
+        pack.put_on({}, meshes)
     undercloth.settle(under, meshes, items, posed=bool(pose))
     for label, m in [(l, m) for l, _, m in meshes if l in ("body", "head") and l not in painted]:
         _plain_paint(m, SKIN_TONE)
@@ -670,6 +776,15 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
             skinpaint.set_normals(part, normals @ turn[:3, :3].T)
             scene.add_geometry(part, node_name=f"{label}_{i}", geom_name=f"{label}_{i}")
             added += 1
+    for i, part in enumerate(pack.parts if pack else []):
+        looks.ready(part)
+        looks.keep(part)
+        at = turn @ pack.at
+        normals = np.array(part.vertex_normals) @ at[:3, :3].T
+        part.apply_transform(at)
+        skinpaint.set_normals(part, normals)
+        scene.add_geometry(part, node_name=f"backpack_{i}", geom_name=f"backpack_{i}")
+        added += 1
     tmp = out.with_name(out.stem + ".part.glb")
     scene.export(str(tmp))
     looks.write(tmp)
@@ -682,6 +797,7 @@ def build(install: Install, settings: dict, con, body: str, picks: dict, head: s
 KEPT_VERSION = 1    # bump when what _keep() keeps changes
 PAINT_VERSION = 6   # bump when figure colors change, so cached figures are rebuilt
 WORN_VERSION = wearpaint.VERSION
+PACK_VERSION = 1    # bump when where a backpack or a gun on it goes changes
 # A painted part belongs to the worn mesh when nearly all its points sit on it (meters).
 MATCH_M = 0.002
 SKIN_TONE = (0.55, 0.36, 0.26)   # sRGB, for a body or head whose own materials can't be read
@@ -810,19 +926,20 @@ def _worn_raw(install, settings, asset: dict, body: str) -> None:
     raw = _worn_file(install, asset, body).with_suffix(".raw.glb")
     raw.parent.mkdir(exist_ok=True)
     part = raw.with_suffix(".part.glb")
-    tools.run(settings, "export_worn", install, name=asset["record"], out=str(part), extra=["--geometry-tag", _worn_tag(install, asset, body)])
+    tag = _worn_tag(install, asset, body)
+    tools.run(settings, "export_worn", install, name=asset["record"], out=str(part), extra=["--geometry-tag", tag] if tag else [])
     if part.exists() and part.stat().st_size > 0:
         part.replace(raw)
 
 
-def export_worn(install: Install, settings: dict, asset: dict, body: str, log=print) -> Path | None:
+def export_worn(install: Install, settings: dict, asset: dict, body: str, log=print, stiff: bool = False) -> Path | None:
     """The item as worn on this body, with its materials and the colors of its own color
     version (cached per build), or None when the item or the tools can't give one.
 
     Armor and clothing records keep a loot crate as their main model. The worn piece and
     its tint palette are the record's Male or Female sub-geometry, which StarBreaker 0.4.0
-    and later export with --geometry-tag."""
-    if not _worn_tag(install, asset, body):
+    and later export with --geometry-tag. stiff: an item whose main model is the worn one (backpacks)."""
+    if not (stiff or _worn_tag(install, asset, body)):
         return None
     out = _worn_file(install, asset, body)
     out.parent.mkdir(exist_ok=True)
