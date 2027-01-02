@@ -987,7 +987,8 @@ def test_an_engine_on_a_small_seat_gets_two_thin_pins(tmp_path):
     pieces = _cut(plan, g, parts)
     assert len(plan.joints) == 2
     for j, piece in zip(plan.joints, pieces):
-        assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 6
+        # as far apart as the 8.8 mm seat allows with half a millimeter of wall on the outside
+        assert len(j.pins) == 2 and 5.2 < np.linalg.norm(j.pins[0].at - j.pins[1].at) < 5.8
         assert min(p.down for p in j.pins) >= 3 and j.offset > max(m.bounds[1][1] for n, m in parts if n.startswith("body"))
         assert _overlap(piece.mesh, pieces[-1].mesh, j.axis) < 0.05
 

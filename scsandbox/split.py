@@ -933,13 +933,14 @@ def _off_the_edge(g, best: list, flip: _Mirror | None) -> None:
 
 
 def _wall_around(g, pin: Pin) -> float:
-    """How much of the material next to a pin's holes is there, on the print's own grid."""
+    """How much of the material next to a pin's holes is there, on the print's own grid (a cell
+    half full counts as full, so a little further out than the skin has to be)."""
     F, R = _frame(pin.axis), pin.bore(FILAMENT_GAP)
     ang = np.arange(24) * math.pi / 12
     ring = np.cos(ang)[:, None] * F[:, 0] + np.sin(ang)[:, None] * F[:, 1]
     spots = np.vstack([pin.at + way * t * pin.axis + (R + w) * ring
                        for way, depth, cone in zip((1, -1), (pin.up, pin.down), pin.cones)
-                       for t in np.arange(0.5, max(0.6, depth - cone), 0.5 * g.pitch) for w in (0.25, HOLE_SKIN)])
+                       for t in np.arange(0.5, max(0.6, depth - cone), 0.5 * g.pitch) for w in (0.25, HOLE_SKIN + min(g.pitch, 0.25))])
     i = np.floor((spots - g.origin) / g.pitch).astype(int)
     ok = ((i >= 0) & (i < np.array(g.v.shape))).all(axis=1)
     return float(g.v[tuple(i[ok].T)].sum() / len(spots))
