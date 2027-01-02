@@ -23,6 +23,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+import zlib
 
 import bpy
 from mathutils import Vector
@@ -30,6 +31,7 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 
 COLL = "SC Sandbox"
 SPAWN_COLL = "SC Spawned"
+STANDS = "meshyard_stands"  # on a ship: which way is up for it, and how high its lowest point was
 
 
 def prefs():
@@ -320,13 +322,16 @@ def append_package_scene(blend, label):
         return place_package(colls, blend, label)
 
 
-def lowest_point(objects):
+def lowest_point(objects, up=(0, 0, 1, 0)):
     """Height of the lowest visible point. A turned part's box reaches lower than the part,
-    so the real points count, looked up only for boxes that could still hold a lower one."""
+    so the real points count, looked up only for boxes that could still hold a lower one.
+    `up` turns a point into its height: how much each coordinate counts, and what to add."""
+    up = Vector(up)
     boxes = []
     for o in objects:
         if o.type == "MESH" and len(o.data.vertices) and o.visible_get():
-            boxes.append((min((o.matrix_world @ Vector(c)).z for c in o.bound_box), o.name, o))
+            row = up @ o.matrix_world
+            boxes.append((min(row @ Vector((*c, 1)) for c in o.bound_box), o.name, o))
     depsgraph = bpy.context.evaluated_depsgraph_get()
     low = None
     for box_low, _, o in sorted(boxes, key=lambda b: b[:2]):
@@ -335,7 +340,7 @@ def lowest_point(objects):
         shown = o.evaluated_get(depsgraph)
         if shown.type != "MESH" or not len(shown.data.vertices):
             continue
-        row = shown.matrix_world[2]
+        row = up @ shown.matrix_world
         points = array.array("f", bytes(12 * len(shown.data.vertices)))
         shown.data.vertices.foreach_get("co", points)
         z = min(row[0] * points[i] + row[1] * points[i + 1] + row[2] * points[i + 2]
@@ -360,6 +365,11 @@ def place_package(colls, blend, label):
     low = lowest_point([o for c in colls for o in c.all_objects])
     if low is not None:  # a ship's origin is in its middle: stand it on its landing gear
         offset.z -= low
+        for r in roots:
+            if r.get("starbreaker_package_root"):
+                turned = r.matrix_world.inverted()
+                up = (turned.to_3x3() @ Vector((0, 0, 1))).normalized()
+                r[STANDS] = [*up, up.dot(turned @ Vector((0, 0, low)))]
     for o in bpy.context.selected_objects:
         o.select_set(False)
     # The package root stores its scene.json relative to an export root it leaves blank,
@@ -721,6 +731,7 @@ class SC_OT_spawn(bpy.types.Operator):
 _clip_cache = {}
 _door_cache = {}
 _bone_cache = {}
+_gear_cache = {}
 
 
 def package_root_for_panel(context):
@@ -891,6 +902,113 @@ def stop_played(root, key):
     root[PLAYED] = json.dumps([p for p in played if p.get("id") not in gone])
 
 
+def gear_clips(root):
+    """Names of the ship's clips that move its landing gear."""
+    path = root.get("starbreaker_scene_path", "")
+    if path not in _gear_cache:
+        names = set()
+        try:
+            with open(path, encoding="utf-8") as f:
+                listed = (json.load(f).get("root_entity") or {}).get("animations") or []
+            for clip in listed:
+                words = [str(clip.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1]]
+                words += [str(f.get("fragment") or "") for f in clip.get("fragments") or []]
+                if any(re.search(r"(?i)gear", w) for w in words):
+                    names.add(clip.get("name"))
+        except (OSError, ValueError, AttributeError) as e:
+            print("Meshyard: could not read the landing gear:", e)
+        _gear_cache[path] = names
+    return _gear_cache[path]
+
+
+def part_bones(o):
+    """The bones a part answers to, in the spelling of clip_bones()."""
+    try:  # most parts only carry theirs in their name, which StarBreaker knows how to read
+        from starbreaker_addon.runtime.package_ops import _object_bone_hash_keys
+        return _bone_keys(_object_bone_hash_keys(o))
+    except (ImportError, AttributeError):
+        return {zlib.crc32(str(o.get("starbreaker_source_node_name") or "").encode())}
+
+
+def standing_parts(root):
+    """The parts that say how high the ship stands: all but open doors, ramps and the like,
+    which would otherwise lift a ship off its feet."""
+    gear = gear_clips(root)
+    posed = [name for name, mode in _stored(root, POSED, {}).items() if mode != "none"]
+    legs = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) in gear))
+    others = set().union(*(clip_bones(root, n) for n in posed if clip_name(n) not in gear)) - legs
+    parts, todo = [], [(root, True)]
+    while todo:
+        o, counts = todo.pop()
+        bones = part_bones(o)
+        counts = bool(bones & legs) or (counts and not bones & others)
+        if counts:
+            parts.append(o)
+        todo += [(c, counts) for c in o.children]
+    return parts
+
+
+def _linear(action):
+    bags = [action] if hasattr(action, "fcurves") else [
+        bag for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
+    for bag in bags:
+        for curve in bag.fcurves:
+            for key in curve.keyframe_points:
+                key.interpolation = "LINEAR"
+
+
+def stand_on_gear(root):
+    """Raise or lower the ship so it stands on its feet again after its gear moved, all along
+    the way while a gear clip plays. It goes in the ship's delta location, which leaves the
+    location itself to the user: a ship that was moved stands as high as it was put."""
+    stands = root.get(STANDS)
+    if stands is None:  # spawned by an older version
+        return
+    scene, name = bpy.context.scene, f"Meshyard {root.name} on its gear"
+    parts = standing_parts(root)
+
+    def height():
+        up = Vector((*stands[:3], 0)) @ root.matrix_world.inverted()
+        low = lowest_point(parts, up)
+        return 0.0 if low is None else (stands[3] - low) * root.matrix_world.median_scale
+
+    if root.animation_data is not None:
+        for track in [t for t in root.animation_data.nla_tracks if any(
+                s.action is not None and s.action.get(STANDS) for s in t.strips)]:
+            actions = {s.action for s in track.strips}
+            root.animation_data.nla_tracks.remove(track)
+            bpy.data.batch_remove(actions)
+    gear = gear_clips(root)
+    played = [p for p in _stored(root, PLAYED, []) if clip_name(str(p.get("animation_name"))) in gear]
+    if not played:
+        bpy.context.view_layer.update()
+        root.delta_location.z = height()
+        return
+    now = scene.frame_current
+    first = math.floor(min(p["start_frame"] for p in played))
+    last = math.ceil(max(p["start_frame"] + p["duration_frames"] for p in played))
+    step = max(1, math.ceil((last - first) / 40))
+    keys = []
+    for frame in [*range(first, last, step), last]:
+        scene.frame_set(frame)
+        keys.append((frame, height()))
+    data = root.animation_data_create()
+    own, data.action = data.action, None  # a move of the user's own stays
+    for frame, z in keys:
+        root.delta_location.z = z
+        root.keyframe_insert("delta_location", index=2, frame=frame)
+    action, data.action = data.action, own
+    action.name = name
+    action[STANDS] = True
+    # goes along when the clip is taken off the timeline, here or in StarBreaker's own tab
+    action["starbreaker_animation_instance_id"] = played[-1]["id"]
+    _linear(action)
+    track = data.nla_tracks.new()
+    track.name = f"{played[-1]['animation_name']}@{round(played[-1]['start_frame'])}"
+    track.strips.new(name, first, action).extrapolation = "HOLD"  # also when playback starts over
+    scene.frame_set(now)
+
+
 class SC_OT_pose(bpy.types.Operator):
     bl_idname = "sc_sandbox.pose"
     bl_label = "Pose"
@@ -929,6 +1047,8 @@ class SC_OT_pose(bpy.types.Operator):
         context.scene.frame_set(context.scene.frame_current)  # what is playing goes back to its place
         if "FINISHED" not in res:
             return {"CANCELLED"}
+        if clip_name(self.clip) in gear_clips(root):
+            stand_on_gear(root)
         if self.mode == "play":
             if not context.screen.is_animation_playing:
                 bpy.ops.screen.animation_play()
