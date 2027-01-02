@@ -1013,15 +1013,17 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
     first = min((w[0] for w in ways), default=0.0)
     radii = tuple(r for r in (*PIN_RADII, FILAMENT_R) if like is None or r <= like[1] + 1e-6)
     # a peg goes deeper where that costs little: a short one hardly holds
-    # nor does a large engine on a thin plate
-    tries = [*([(3.0, ())] if two else []), (1.6, ()), (1.2, ())]
+    # nor does a large engine on a thin plate, and on one pin it can turn
+    tries = [(1.6, ()), (1.2, ())]
+    if two:
+        tries = [(3.0, (), 0.05), (1.6, (), 0.1), (3.0, ()), *tries]
     if pegs:
         strong = tuple(r for r in pegs if r > 0.7) or pegs
         thin = (THIN_PEG,) if THIN_PEG >= wall else ()
         tries = [(3.0, strong), (1.6, strong), (1.6, pegs), *([(1.6, thin)] if thin else []), (1.2, pegs), *tries]
-    for least, some in tries:
+    for least, some, *both in tries:       # both: with two pins, where that costs no more than this
         for rank, k, room, middle in sorted(ways, key=lambda w: w[:2]):
-            if (some and least > 1.2 or least > 2) and rank > first + 0.1:
+            if (some and least > 1.2 or least > 2 or both) and rank > first + (both or [0.1])[0]:
                 break
             if k not in rooms:
                 for mine, all_ in sides:
@@ -1047,17 +1049,15 @@ def _best_cut(sites: list[_Site], flip: _Mirror | None, axis, joint, bonus: floa
                 second = None
                 if pin and two:
                     pin, second = _two_pins(pin, rooms[k], t, s, k, step, view, axis, offset, least, holes)
-                    if second is None and least > 1.6:      # two shorter ones are better than one: it can't turn
-                        short = _seat_pin(rooms[k], t, s, k, step, view, axis, offset, at, spot, 1.6, *holes, some, not some, radii)
-                        pair = _two_pins(short, rooms[k], t, s, k, step, view, axis, offset, 1.6, holes) if short else (None, None)
-                        pin, second = pair if pair[1] else (pin, None)
+                if both and second is None:
+                    continue
                 if pin is not None:
                     if pin.peg:
                         down = _best_side(t[:, :, k:], view.F, lying=True)
                     rank += 0.3 if pegs and pin.boss else 0.0
                     rank += 0.0 if pegs else behind(k)      # only against other directions
-                    if two and min(p.down for p in (pin, second) if p) < 2.9:
-                        rank += 0.05                        # nor do two short ones win over a direction with deep ones
+                    if two:     # a direction with two deep pins goes before one with short ones, and that before one pin
+                        rank += 0.05 * (min(p.down for p in (pin, second) if p) < 2.9) + 0.1 * (second is None) + 0.1 * pin.boss
                     return (rank, axis, offset, pin, at is not None, down, second), True
     return None, bool(ways)
 
@@ -1397,11 +1397,12 @@ def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = T
     """Which side of an item faces the plate: the one that leaves the least air to hold up
     under it and a fair footprint, without standing a long barrel on end (it would snap
     between layers). lying: not on either end, where its peg would be in the way or snap.
-    flat: the low end of F's last axis is a cut face."""
+    flat: the low end of F's last axis is a cut face. If not, of sides about as good the one
+    with the most on the plate."""
     idx = np.argwhere(t)
     t = t[tuple(slice(a, b + 1) for a, b in zip(idx.min(axis=0), idx.max(axis=0)))]
     ext = np.array(t.shape, float)
-    vol, best = float(t.sum()), None
+    vol, best, sides = float(t.sum()), None, []
     for ax in range(2 if lying else 3):
         for sign in (1, -1):            # sign 1: the low end of the axis is down
             a = np.moveaxis(t, ax, 2)
@@ -1414,8 +1415,11 @@ def _best_side(t: np.ndarray, F: np.ndarray, lying: bool = False, flat: bool = T
             cost = air - 1.2 * foot + (2.5 * (tall - 0.8) if tall > 0.8 else 0)
             if flat and ax == 2 and sign == 1:
                 cost -= 0.35            # the cut face itself is flat
+            sides.append((cost, int(a[:, :, 0].sum()), -sign * F[:, ax]))
             if best is None or cost < best[0]:
                 best = (cost, -sign * F[:, ax])
+    if not flat:
+        return max((side for side in sides if side[0] < best[0] + 0.15), key=lambda side: side[1])[2]
     return best[1]
 
 

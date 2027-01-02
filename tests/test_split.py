@@ -939,3 +939,11 @@ def test_two_short_pins_rather_than_one_deep_one(tmp_path):
     for j in plan.joints:
         assert len(j.pins) == 2 and np.linalg.norm(j.pins[0].at - j.pins[1].at) >= 4 * j.pins[0].r
         assert min(p.down for p in j.pins) >= 1.5
+
+
+def test_an_engine_lies_on_its_flat_side():
+    """Round on top, flat below: about the same air under it, but only one side holds on to the plate."""
+    x, z = np.meshgrid(np.arange(31) - 15, np.arange(20), indexing="ij")
+    t = np.repeat(((x ** 2 + (z - 4) ** 2 < 15.2 ** 2) & (abs(x) < 14))[:, None], 90, axis=1)
+    assert np.allclose(split._best_side(t, np.eye(3), flat=False), [0, 0, -1])
+    assert np.allclose(split._best_side(t[:, :, ::-1], np.eye(3), flat=False), [0, 0, 1])
